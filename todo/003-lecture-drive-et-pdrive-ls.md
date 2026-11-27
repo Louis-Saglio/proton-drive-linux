@@ -1,0 +1,60 @@
+# 003 — Lecture du Drive : partage « Mes fichiers », nœuds, noms, xattr, `pdrive ls`
+
+Depends on: 002
+
+## Objectif
+
+`pdrive ls [/chemin]` liste un dossier de « Mes fichiers » : nom déchiffré, type, taille réelle,
+date de modification, SHA-1 du contenu (depuis les attributs étendus), `RevisionID` actif, état des
+signatures. Aucun contenu de fichier n'est téléchargé.
+
+## Contexte
+
+- `ARCHITECTURE.md` § 4.4, 4.5.
+- Note 02 : § 4 (hiérarchie de clés), § 5 (amorçage `GET drive/v2/shares/my-files`), § 6 (lecture :
+  `folders/{id}/children` puis `POST drive/v2/volumes/{v}/links` par lots), § 7 (noms et `Hash`),
+  § 8 (xattr), § 10 (UID), § 12 (codes d'erreur), § 14 (divergences entre SDK).
+- Note 12 § 4.1 (B212 : nœud indéchiffrable omis → lu comme supprimé ; à ne jamais reproduire),
+  § 4.3 (taille chiffrée vs réelle, lots de 150 au plus).
+
+## Travail
+
+1. Types de domaine : `VolumeId`, `ShareId`, `LinkId`, `RevisionId`, `NodeName` (UTF-8),
+   `NameHash`, `Sha1Digest`, `NodeKind { File, Folder }`, `NodeState { Active, Trashed, Draft }`,
+   `RemoteNode { link_id, parent, name: Result<NodeName, NameError>, kind, state, revision, size,
+   sha1, mtime, signature: VerificationResult }`.
+2. Amorçage : `GET drive/v2/shares/my-files` → volume, partage (clé de partage déverrouillée par la
+   clé d'adresse), nœud racine (clé de nœud). 2501 → erreur explicite « pas de volume Drive »
+   (**ne pas créer** de volume).
+3. Listing d'un dossier : toutes les pages d'IDs (tout ou rien : une page en échec fait échouer le
+   listing entier), métadonnées par lots de ≤ 100, déchiffrement de la clé de chaque nœud (chaîne
+   parent → enfant), du nom, des xattr. **Un nœud indéchiffrable est rendu avec son erreur, jamais
+   omis.** Les signatures invalides sont signalées, pas bloquantes.
+4. Résolution d'un chemin d'affichage (`/a/b`) par listings successifs (comparaison exacte des noms).
+5. Fonction `name_hash(hash_key_du_parent, nom)` = HMAC-SHA256 hexadécimal minuscule (servira aux
+   écritures).
+6. Faux serveur : routes `drive/v2/shares/my-files`, `folders/{id}/children` (pagination
+   `AnchorID`), `drive/v2/volumes/{v}/links` ; la fabrique de comptes sait créer un arbre chiffré
+   (dossiers, fichiers avec xattr) directement avec `proton-rpgp`, y compris un nœud dont le nom est
+   corrompu.
+7. `pdrive ls [--long] [/chemin]`.
+
+## Critères d'acceptation
+
+- Contre le faux serveur : un arbre de test de 3 niveaux est listé avec les bons noms, tailles,
+  mtimes, SHA-1 ; pagination sur > 1 page d'enfants ; > 100 enfants (plusieurs lots) ; le nœud au
+  nom corrompu apparaît avec une erreur, n'est pas omis ; une page en 503 permanent fait échouer le
+  listing (pas de listing partiel).
+- `name_hash` vérifié sur un vecteur calculé indépendamment (implémentation de référence JS ou
+  donnée de test documentée).
+- `pdrive ls` de bout en bout (binaire + faux serveur).
+- `./gate.sh` vert.
+
+## Fichiers concernés
+
+`crates/proton/src/{drive.rs,crypto.rs,ids.rs}`, `crates/fake-proton/src/`,
+`crates/pdrive/src/`, `crates/pdrive/tests/`.
+
+## Hors périmètre
+
+Écritures, téléchargement, événements. L'essai réel de cette couche est le ticket 004.

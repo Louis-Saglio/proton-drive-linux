@@ -1,0 +1,38 @@
+# 009 — Essais réels : envoi et téléchargement dans le dossier de test
+
+Depends on: 004, 008
+
+## Objectif
+
+Valider sur le vrai compte, dans `proton-drive-linux-tests/` uniquement, l'aller-retour complet :
+envoi de nouveaux fichiers, téléchargement vérifié, nouvelle révision, conflit de révision, et
+préparer le contrôle visuel de Louis dans l'application web.
+
+## Règles
+
+Celles du ticket 004 (relire `BRIEF.md`), avec en plus : écritures **uniquement** sous
+`proton-drive-linux-tests/run-<horodatage>/`, par un `DriveClient` en mode bac à sable ; ne
+télécharger que des fichiers créés par ce test ; ne jamais vider la corbeille ; à la fin, mettre
+`run-<horodatage>` à la corbeille **sauf** un dossier `proton-drive-linux-tests/a-verifier-par-louis/`
+qui garde quelques fichiers pour le contrôle dans l'application web.
+
+## Travail
+
+1. Test `live_transfer.rs` (`#[ignore]`) : envoie des fichiers de 0 o, 1 o, 4 Mio, 4 Mio + 1 et
+   ~20 Mio (contenus pseudo-aléatoires à graine) ; les relit et compare ; envoie une nouvelle révision
+   et la relit ; simule un conflit de révision (deux envois depuis la même révision attendue : le
+   second doit être refusé) ; vérifie que la liste des révisions est cohérente.
+2. Dépose dans `a-verifier-par-louis/` un texte court, une image PNG générée et un fichier de
+   ~10 Mio avec son SHA-256 dans un fichier voisin, et écrit dans `docs/premier-essai.md` la
+   vérification à faire par Louis dans l'application web (ouvrir, télécharger, comparer le SHA-256).
+3. Tout écart avec le faux serveur → correction du faux serveur + test hors ligne.
+
+## Critères d'acceptation
+
+- Essai réel passé, ou échec documenté (étape, code, sans secret) avec la décision prise.
+- Temps et débits mesurés, notés. `./gate.sh` vert.
+
+## Fichiers concernés
+
+`crates/proton/tests/live_transfer.rs`, `crates/proton/src/`, `crates/fake-proton/src/`,
+`docs/premier-essai.md`.

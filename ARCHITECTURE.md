@@ -1,0 +1,708 @@
+# ARCHITECTURE.md — `pdrive`, client de synchronisation Proton Drive pour Linux
+
+Document de référence du projet. Écrit pendant la phase 0 (nuit du 27 au 28 novembre 2026) à partir
+de `BRIEF.md` et de la recherche (`RESEARCH.md`, `docs/recherche/`). Tout ticket qui change une
+décision ci-dessous met ce document à jour dans le même commit.
+
+Nom du produit : **`pdrive`** (binaire unique : démon + CLI). Le nom ne contient pas « Proton » : le
+SDK interdit aux applications tierces d'utiliser la marque (`refs/sdk/README.md`). L'aide et toute
+invite d'identifiants affichent : *« pdrive est une application tierce, non prise en charge par
+Proton. »*
+
+---
+
+## 1. Ce qu'on construit
+
+Un démon `systemd --user` qui garde **un dossier local ordinaire** (`~/ProtonDrive` par défaut)
+synchronisé dans les deux sens avec **un dossier de « Mes fichiers »** (la racine par défaut), comme
+le client Dropbox : détection locale en direct (inotify), détection distante par les événements Drive,
+copies de conflit sans perte, suppressions vers les corbeilles, reprise après coupure, veille, crash.
+Une CLI (`pdrive status`, `filestatus`, `exclude`, `start`/`stop`, `login`…) parle au démon par un
+socket Unix ; un sous-commande `pdrive waybar` alimente un module waybar.
+
+Principes directeurs, dans l'ordre où ils tranchent les conflits :
+
+1. **Aucune perte ni corruption de données.** Dans le doute, on attend, on ne détruit pas. Toute
+   suppression va dans une corbeille (Proton ou XDG). Toute écriture locale est atomique.
+2. **Format exactement celui des clients officiels** (crypto déléguée aux crates de Proton).
+3. **Sécurité des secrets** : aucun mot de passe stocké ; session et mot de passe de clés dans le
+   Secret Service.
+4. **Simplicité** : synchrone, threads et canaux de la bibliothèque standard, un seul binaire, pas de
+   runtime embarqué, pas de configuration spéculative.
+5. **Croissance par couches** : chaque ticket livre une version qui marche.
+
+---
+
+## 2. Langage et dépendances
+
+**Rust stable** (édition 2024, 1.98.1 sur la machine ; plancher 1.96). Pas d'`unsafe`
+(`unsafe_code = "forbid"` dans le workspace).
+
+**Pas d'async, pas de tokio.** Le démon est un petit nombre de threads qui communiquent par
+`std::sync::mpsc` ; l'HTTP est bloquant. Raisons : le parallélisme utile est faible (quelques
+transferts simultanés, une boucle d'événements toutes les 30 s), le code bloquant est plus simple à
+lire, à tester et à déboguer, et c'est l'esprit « parler directement au noyau » de Louis.
+
+Dépendances retenues (chacune justifiée par un commentaire dans le `Cargo.toml` qui l'introduit ;
+un ticket n'ajoute que celles dont il a besoin) :
+
+| Crate | Où | Pourquoi |
+| --- | --- | --- |
+| `proton-rpgp`, `proton-srp` (git `ProtonMail/proton-crypto-rs`, `rev = "3f28b875d94da5e27743d53bab5978fec6e59239"`) | `pdrive-proton` | Crypto exacte de Proton (OpenPGP au profil Proton, AEAD/SEIPDv2, SRP). Socle de la crypto du SDK C# officiel. Voir RESEARCH § 4–5. |
+| `sha2`, `sha1`, `hmac` (RustCrypto) | `pdrive-proton`, `pdrive` | SHA-256 des blocs et du manifeste, SHA-1 du contenu (digest Proton), HMAC-SHA256 des noms. |
+| `base64` | `pdrive-proton` | Encodages de l'API. |
+| `getrandom` | `pdrive-proton` | Phrases secrètes aléatoires (32 octets) et identifiants. |
+| `serde`, `serde_json` | partout sauf `engine` | JSON de l'API, IPC, fichier de session importée. |
+| `ureq` (3.x, rustls) | `pdrive-proton` | Client HTTPS bloquant, minimal ; pas de runtime. |
+| `rusqlite` (`bundled`) | `pdrive` | Base d'état transactionnelle (WAL, `synchronous=FULL`). `bundled` : même SQLite en test et en production. |
+| `inotify` | `pdrive` | Fine enveloppe sûre de l'API inotify du noyau (plutôt que `notify`, abstraction multiplateforme inutile ici). |
+| `rustix` | `pdrive` | Appels système sans `unsafe` : `renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)`, `fsync` de répertoire, `flock`, `SO_PEERCRED`. |
+| `keyring-core` + `dbus-secret-service-keyring-store` | `pdrive` | Secret Service synchrone (libdbus présente sur la machine). À confirmer dans le ticket de connexion ; repli possible : `zbus` en mode bloquant. |
+| `clap` (derive) | `pdrive` | Une quinzaine de sous-commandes, aide et erreurs cohérentes. |
+| `rpassword` | `pdrive` | Lecture du mot de passe sans écho (connexion SRP uniquement). |
+| `jiff` | `pdrive-proton` | Dates RFC 3339 des attributs étendus (`ModificationTime`). |
+| `thiserror` | partout | Moins de code répétitif pour les types d'erreur dédiés à chaque fonction. |
+| `proptest` (dev) | `engine`, `pdrive` | Tests de propriétés à graine. |
+| `tempfile` (dev) | `pdrive`, `pdrive-proton` | Dossiers temporaires de test. |
+| `tiny_http` | `fake-proton` (tests seulement) | Serveur HTTP synchrone minimal pour le faux serveur Proton. |
+
+Refusés : tokio/reqwest (async inutile), `notify` (abstraction), `trash` (la spécification XDG de la
+corbeille tient en une centaine de lignes et nous voulons contrôler le cas des systèmes de fichiers
+multiples), `tracing` (le démon écrit sur stderr avec les préfixes de niveau de `sd-daemon`
+`<3>`/`<4>`/`<6>`/`<7>`, que journald comprend ; aucune dépendance), `sd-notify` (envoi de
+`READY=1` par `UnixDatagram` de la bibliothèque standard), crates `proton-*` de crates.io
+(republiés par un tiers), `proton-sdk`/`proton-drive-rs` (voir RESEARCH § 4).
+
+**Registre de Proton.** Le registre cargo officiel (`sparse+https://rust-registry.proton.me/index/`)
+publie des versions plus récentes que le miroir GitHub. L'utiliser demande un
+`.cargo/config.toml` (`[registries.proton] index = "…"`) que l'environnement de la phase 0 n'a pas
+pu écrire. Pour basculer : créer ce fichier, remplacer `git = …, rev = …` par
+`version = "=X.Y.Z", registry = "proton"`, relire le diff de `Cargo.lock`.
+
+---
+
+## 3. Composants
+
+```
+crates/
+  engine/       pdrive-engine   Domaine pur : modèle, réconciliation, conflits, décisions sur les
+                                événements distants, garde-fous, agrégation d'état. Aucune E/S,
+                                aucune dépendance (hors proptest en dev).
+  proton/       pdrive-proton   Adaptateur distant : seul crate qui parle à Proton.
+                                  api/      HTTP, en-têtes, enveloppe d'erreurs, politique de
+                                            réessai, liste blanche des routes, débit
+                                  session/  jetons, rafraîchissement, stockage (port SessionStore,
+                                            adaptateur fichier « session importée »)
+                                  crypto/   SEUL module qui importe proton_rpgp / proton_srp ;
+                                            opérations de niveau Drive avec nos propres types
+                                  account/  utilisateur, adresses, déverrouillage des clés, SRP
+                                  drive/    partage My files, nœuds, noms, xattr, listing,
+                                            métadonnées, téléchargement, envoi, événements
+                                tests/live_*.rs : essais réels #[ignore]
+  fake-proton/  fake-proton     Faux serveur Proton HTTP en mémoire + fabrique de comptes de test.
+                                Dépendance de test uniquement.
+  pdrive/       pdrive          Application : CLI, démon, base d'état SQLite, système de fichiers
+                                local (scan, inotify, écritures atomiques, corbeille XDG),
+                                orchestrateur de synchronisation (ports LocalFs / RemoteDrive),
+                                IPC, Secret Service, module waybar.
+```
+
+Dépendances entre crates : `pdrive → pdrive-engine`, `pdrive → pdrive-proton`,
+`pdrive-proton` et `pdrive` → `fake-proton` en `dev-dependencies` seulement. `pdrive-engine` ne
+dépend de rien : il ne connaît ni Proton, ni SQLite, ni le disque.
+
+Architecture hexagonale : le moteur est un ensemble de **fonctions pures**
+(`(état synchronisé, observation locale, miroir distant) → plan`). L'orchestrateur de `pdrive`
+lit l'état par deux ports — `LocalFs` (implémenté sur le vrai disque et en mémoire pour les tests)
+et `RemoteDrive` (implémenté sur `pdrive-proton` et en mémoire) — exécute le plan action par action
+et enregistre les résultats. Les ports sont définis dans `pdrive` (là où vit l'orchestration), avec
+les seuls besoins actuels (pas d'abstraction « au cas où »).
+
+### Flux de données
+
+```
+inotify ──► chemins sales ─┐
+scan local ────────────────┤                          ┌──► actions locales (LocalFs)
+                           ├─► observation locale ─┐  │
+                           │                       ├─► réconciliation pure ─► plan ─┤
+événements Drive ─► nœuds ─┴─► miroir distant ─────┘     (pdrive-engine)           │
+ (curseur)        à relire     (SQLite)          ▲                                  └──► actions distantes (RemoteDrive)
+                                                 │                                          │
+                          état synchronisé (SQLite) ◄──── résultat de chaque action ◄───────┘
+```
+
+---
+
+## 4. Client Proton (`pdrive-proton`)
+
+### 4.1 HTTP
+
+- Base : `https://drive-api.proton.me/` en dur. Un constructeur de test accepte une autre base ; le
+  binaire n'accepte une surcharge (`PDRIVE_API_URL`) que si elle désigne `127.0.0.1` (tests de
+  bout en bout du binaire contre le faux serveur) : le README du SDK impose les domaines officiels.
+- En-têtes de chaque requête : `x-pm-appversion: external-drive-pdrive@<version>-alpha` (nom en
+  minuscules sans tiret, sinon 400/2064), `User-Agent: pdrive/<version> (Linux)`,
+  `Accept: application/vnd.protonmail.v1+json`, et pour les requêtes authentifiées `x-pm-uid` +
+  `Authorization: Bearer`. Jamais `x-pm-drive-sdk-version` (nous n'utilisons pas le SDK).
+- Enveloppe : succès `Code` 1000/1001/1002 ; erreur `{Code, Error, Details}` décodée en erreur typée
+  (enum des codes connus : 2000 désynchronisé, 2011 droits, 2028 blocage, 2032, 2061, 2064, 2500
+  existe déjà, 2501 introuvable, 2511, 5001/5003 version, 8002, 9001 vérification humaine, 9002,
+  10013, 200002 quota, 200300/200301, 200501 ; le reste en `Unknown(code)`). Le texte serveur n'est
+  jamais interprété.
+- **Liste blanche des routes** : le client refuse localement toute route hors de
+  `auth/v4` (info, auth, 2fa, refresh, déconnexion), `core/v4/users`, `core/v4/addresses`,
+  `core/v4/keys/salts`, `core/v4/keys/all`, `drive/…` **sauf** photos, appareils, invitations,
+  membres, liens publics, et du stockage de blocs (hôtes `*.proton.me` en HTTPS uniquement). Le jeton
+  donne accès au compte entier : cette liste rend impossible par construction un appel Mail,
+  Contacts, Calendrier, paramètres. Il n'existe aucune méthode « vider la corbeille ».
+- **Politique de réessai** : seules les requêtes sans effet (GET, listing par lot en POST de
+  lecture) sont rejouées automatiquement. 429/503 : respect de `Retry-After` (plafonné à 5 min,
+  10 s si absent) ; 5xx, délai dépassé, connexion perdue : backoff exponentiel avec gigue
+  (1 s → 5 min). Une écriture dont la réponse est perdue n'est **jamais** rejouée telle quelle :
+  l'appelant relit l'état et décide (§ 8.2). Limiteur global de débit (seau à jetons, quelques
+  requêtes par seconde, 4 transferts de blocs simultanés au plus).
+- Heure serveur : l'en-tête `Date` des réponses alimente une horloge « serveur » (max observé),
+  utilisée pour dater les clés générées (moins 60 s) et les signatures : un client en avance de
+  quelques secondes voit ses envois rejetés (200501), constaté par `proton-sdk-rs`.
+
+### 4.2 Session
+
+Une session = `{UID, AccessToken, RefreshToken, mot de passe de clés, UserID?, nom d'utilisateur}`.
+
+- 401 → **un seul** rafraîchissement (`POST auth/v4/refresh`, sous verrou), puis rejeu unique.
+  Les refresh tokens sont à usage unique : la nouvelle paire est **persistée avant d'être utilisée**
+  (écriture atomique). Échec du rafraîchissement → session morte, état « déconnecté », plus aucune
+  requête ; jamais de reconnexion automatique (un client qui multiplie les échecs se fait bloquer).
+- Port `SessionStore { load, save }` avec trois adaptateurs :
+  - **Secret Service** (production) : un seul élément, schéma `pdrive`, attributs
+    `{application: "pdrive", account: <nom d'utilisateur>}`, secret = JSON de la session.
+  - **Fichier de session importée** (essais réels uniquement) : format de go-proton-api/rclone
+    (`client_uid`, `client_access_token`, `client_refresh_token`, `client_salted_key_pass` =
+    base64 standard du mot de passe de clés, `username`) ; champs inconnus conservés ; réécriture
+    atomique (fichier temporaire dans le même dossier, `fsync`, `rename`, `fsync` du dossier),
+    mode 0600 ; verrou exclusif `flock` sur le **dossier parent** pendant toute la durée de vie
+    du processus (aucun fichier créé, et deux processus ne peuvent pas rafraîchir la même session).
+  - **Mémoire** (tests).
+- Le démon est le **seul** propriétaire de la session en fonctionnement normal ; la CLI passe par
+  lui. Les commandes de diagnostic directes (`pdrive whoami`, `ls`, `get`, `put`) prennent le même
+  verrou et refusent de tourner si le démon tient la session.
+- Pourquoi stocker le mot de passe de clés et non les clés déverrouillées : il les déverrouille
+  toutes, survit à l'ajout d'une clé, et c'est ce que stocke la CLI officielle. C'est un secret
+  équivalent aux clés, traité comme tel (Secret Service, jamais sur disque en clair, jamais dans un
+  journal ; type `KeyPassphrase` sans `Debug` ni `Display`, effacé à la libération).
+
+### 4.3 Connexion
+
+1. **Session importée** (`--session-file <chemin>` ou `PDRIVE_SESSION_FILE`) : pour les essais
+   réels de la nuit et les tests. Pas de SRP. `core/v4/keys/salts` n'est jamais appelé (route
+   verrouillée hors connexion).
+2. **`pdrive login`** (Louis, le jour) : avertissement « application tierce », SRP
+   (`auth/v4/info` → `auth/v4`, vérification de la signature du modulus et de `ServerProof` par
+   `proton-srp`, sans option pour les désactiver), TOTP si demandé (`auth/v4/2fa`), second mot de
+   passe si `PasswordMode = 2`, sels (`core/v4/keys/salts`) **pendant** la fenêtre de connexion,
+   dérivation bcrypt, déverrouillage, enregistrement dans le Secret Service. Code 9001 : afficher
+   l'URL de vérification, attendre que l'utilisateur l'ait résolue, rejouer une seule fois avec
+   `x-pm-human-verification-token(-type)`. Clé de sécurité FIDO2 seule : refus explicite (hors
+   périmètre). Aucun rejeu automatique après un échec.
+3. `pdrive logout` : `DELETE auth/v4`, effacement de l'élément du trousseau.
+4. Plus tard, éventuellement : connexion par le navigateur (fork de session, `external-drive`),
+   voir note 04 § 8.
+
+### 4.4 Crypto (`crypto/`)
+
+Seul module à importer `proton_rpgp`/`proton_srp`. Il expose des opérations de niveau Drive sur nos
+types (`NodeKey`, `SessionKey`, `ArmoredMessage`, `DetachedSignature`, `NameHash`…), calquées sur
+`refs/sdk/client/js/src/crypto/driveCrypto.ts` : déverrouiller une clé de nœud, chiffrer/déchiffrer
+un nom, calculer le `Hash` d'un nom, générer une clé de nœud (profil AEAD pour les fichiers), clé de
+contenu (SEIPDv2 pour les nouveaux fichiers ; format de la première révision pour les suivantes),
+chiffrer/signer un bloc, jeton de vérification, signature du manifeste, xattr. Les résultats de
+vérification de signature sont un `enum` explicite (`Valid`, `Invalid`, `NotSigned`, `NoKey`) :
+une signature invalide **n'empêche pas** la lecture (comme les SDK) mais est remontée dans `status`.
+Quand Crypto v2 arrivera, c'est ce module (et `drive/`) qui changera.
+
+### 4.5 Drive
+
+Calqué sur le SDK (notes 02, 03, 10) :
+
+- Amorçage : `GET drive/v2/shares/my-files` (volume, partage, nœud racine). Code 2501 (pas de
+  volume) : **ne pas créer de volume** automatiquement ; erreur explicite (cas d'un compte qui n'a
+  jamais ouvert Drive, à traiter si Louis le rencontre).
+- Lecture : `GET drive/v2/volumes/{v}/folders/{l}/children` (IDs, pagination `AnchorID`, tout ou
+  rien), puis `POST drive/v2/volumes/{v}/links` par lots de ≤ 100. Un nœud indéchiffrable est rendu
+  comme tel (`Undecryptable`), **jamais omis** (bug B212 de narrrl : nœud omis → lu comme supprimé).
+- Écritures de métadonnées : création de dossier, renommage (`OriginalHash`), déplacement
+  (rechiffrement de la phrase secrète vers le nouveau parent, nouveau `Hash`, `NameSignatureEmail`),
+  mise à la corbeille, restauration. Pas de suppression définitive, pas de vidage de corbeille.
+- Envoi : brouillon (`POST drive/v2/volumes/{v}/files`), code de vérification, blocs de 4 Mio
+  chiffrés et signés, jeton de vérification, URL de stockage, `POST` multipart, validation avec
+  manifeste signé et xattr. Nouvelle révision : `CurrentRevisionID` (409 si le fichier a changé :
+  conflit, jamais forcé). Brouillon en conflit (2500 avec `ConflictDraftClientUID`) : supprimer
+  uniquement **notre** brouillon (même `ClientUID`, persistant dans la base d'état).
+- Téléchargement : blocs par pages, déchiffrement en flux, contrôle du SHA-256 de chaque bloc chiffré
+  contre le manifeste, de la signature du manifeste, de la longueur totale et du SHA-1 du clair
+  contre les xattr. **Un téléchargement qui ne vérifie pas n'est jamais publié** dans le dossier
+  synchronisé (les SDK, eux, écrivent avant de vérifier).
+- Événements : § 7.2.
+
+Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
+une borne d'environ 50 Mio quelle que soit la taille des fichiers.
+
+---
+
+## 5. Base d'état locale
+
+SQLite dans `$XDG_STATE_HOME/pdrive/state.db` (mode 0600), WAL, `synchronous=FULL`, un seul
+écrivain (le fil de contrôle du démon), verrou d'instance `flock` sur
+`$XDG_STATE_HOME/pdrive/lock`. Aucune migration tant que rien n'est publié : un changement de schéma
+recrée la base (et donc impose une resynchronisation par fusion, sans suppression).
+
+| Table | Contenu |
+| --- | --- |
+| `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), `ClientUID` de ce poste, nom d'hôte. |
+| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime_ns` local, `sha1` du clair, `revision_id` distant. Contrainte `UNIQUE(parent_id, name)`. |
+| `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `state` (actif/corbeille), `name` (ou erreur de déchiffrement), `revision_id`, `previous_revision_id`, `size`, `sha1`, `seen_generation`, `absent_strikes`. Aucun chemin stocké. |
+| `volume_state` | curseur d'événements, mode (`Bootstrap`/`Steady`/`Resync`/`Stopped(raison)`), génération. |
+| `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). |
+| `intent` | journal des effets de bord en cours (§ 9). |
+| `exclusion` | dossiers exclus (synchronisation sélective) : `link_id`, chemin, état (`Active`, `RemovingLocal`). |
+| `retry` | échecs par élément : tentatives, prochaine échéance, dernière erreur. |
+| `audit` | une ligne par action destructrice ou de conflit : date, action, chemin, cause. Conservée 90 jours. |
+
+Les noms de fichiers sont en clair dans la base, comme ils le sont sur le disque ; le contenu et
+les clés n'y sont jamais.
+
+L'observation locale (arbre scanné) est en mémoire : environ 200 octets par entrée, soit 20 Mio pour
+100 000 fichiers. Elle est reconstruite au démarrage par un scan complet.
+
+---
+
+## 6. Moteur de synchronisation (`pdrive-engine`)
+
+### 6.1 Les trois états
+
+- **Synchronisé** (`synced`) : ce que les deux côtés avaient en commun à la dernière synchronisation
+  réussie de chaque nœud. C'est la seule source qui permet de distinguer « créé ici » de « supprimé
+  là-bas ».
+- **Local observé** : résultat du scan (chemins, `dev`/`ino`, type, taille, `mtime_ns`, SHA-1 calculé
+  à la demande), avec pour chaque dossier un **statut de complétude** : `Complete`, ou
+  `Unknown(raison)` si `read_dir`/`stat` a échoué. Un sous-arbre `Unknown` est gelé : rien n'y est
+  supprimé, rien n'y est déduit.
+- **Distant** : le miroir `remote_node`, tenu à jour par les événements et les relectures par ID.
+  Un nœud peut être `Undecryptable` (jamais traité comme absent).
+
+### 6.2 Appariement et deltas (purs)
+
+Côté local, un nœud observé est apparié à une ligne `synced` par son **identité (`dev`, `ino`)** —
+un renommage ou un déplacement garde l'inode. Repli : un fichier dont l'inode a disparu et dont le
+chemin est repris par un nouvel inode est traité comme une **édition du même nœud** (enregistrement
+d'éditeur : fichier temporaire puis `rename`). Fichiers à liens multiples (`nlink > 1`) : identité par
+chemin. Côté distant, appariement par `link_id`.
+
+Chaque côté produit pour chaque nœud un delta de type somme (pas de drapeaux combinables) :
+
+```
+enum Delta { Unchanged, Created, Deleted(Proof), Changed { content: bool, moved: Option<Move> } }
+```
+
+- Contenu changé (fichier) : local = `(size, mtime_ns)` différent de `synced` **et** SHA-1 différent
+  (le hachage n'est calculé que si la signature rapide diffère) ; distant = `revision_id` différent
+  **et** SHA-1 différent (une révision différente au même contenu met seulement `synced` à jour).
+  Jamais le mtime distant.
+- `Deleted` exige une preuve : local = absent d'un dossier `Complete` ; distant = verdict de
+  relecture par ID (corbeille explicite, sortie de périmètre, ou absence constatée deux fois).
+
+### 6.3 Réconciliation
+
+Fonction pure `reconcile(synced, local, remote, exclusions, hostname, now) -> Plan`. Le plan est
+**jetable** : recalculé à chaque cycle, jamais persisté (seul le journal d'intentions l'est, § 9).
+
+| Local \ Distant | inchangé | créé | contenu changé | déplacé/renommé | supprimé |
+| --- | --- | --- | --- | --- | --- |
+| **inchangé** | — | télécharger / créer le dossier | télécharger la révision | déplacer localement | corbeille locale (garde-fous § 8) |
+| **créé** | envoyer / créer le dossier distant | même nom : fusion (§ 6.4) | — | — | — |
+| **contenu changé** | envoyer une révision | — | **conflit d'édition** sauf même SHA-1 | télécharger nulle part : déplacer localement puis envoyer la révision | **l'édition gagne** : réenvoyer comme nouveau fichier |
+| **déplacé/renommé** | déplacer à distance | — | déplacer à distance + télécharger la révision | même destination : rien ; sinon **le distant gagne** (déplacement local annulé) | **le déplacement gagne** : réenvoyer à la nouvelle place |
+| **supprimé** | corbeille distante (garde-fous § 8) | — | **l'édition gagne** : retélécharger | **le déplacement gagne** : retélécharger à la nouvelle place | les deux : oublier la ligne |
+
+Règles générales (inspirées du moteur Windows et de Dropbox, note 07 § 5 et 10) :
+
+- **Une édition ou un déplacement bat toujours une suppression.**
+- **Suppression d'un dossier** : propagée nœud par nœud, du bas vers le haut. Un dossier n'est mis à
+  la corbeille de l'autre côté que si tout son sous-arbre de l'autre côté est inchangé par rapport à
+  `synced` et entièrement connu. Sinon les éléments vivants sont sauvés (le dossier est recréé du côté
+  qui l'a supprimé avec seulement ce qui a changé) — c'est la correction des bugs B211/B214 de narrrl.
+  Côté Proton, mettre un dossier à la corbeille emporte tout son sous-arbre, y compris ce que nous
+  n'avons pas vu : on ne met donc à la corbeille un dossier distant que si le miroir de ce dossier est
+  complet et à jour.
+- **Pseudo-conflits** absorbés sans copie : mêmes changements des deux côtés (même contenu, même
+  destination, double suppression).
+- **Conflit d'édition** (et création/création de fichiers de même nom, contenus différents) : le
+  **distant garde le nom**, la version locale est renommée en copie de conflit puis envoyée comme un
+  nouveau fichier. Les deux versions existent des deux côtés ; rien n'est perdu.
+- **Nom de la copie** (à la Dropbox, avec l'hôte pour départager deux machines, et l'heure pour deux
+  conflits le même jour) : `rapport (conflicted copy machine 2026-11-28 143005).pdf` ; extension
+  conservée ; nom tronqué à une frontière de caractère pour rester ≤ 255 octets ; collision → suffixe
+  ` 2`, ` 3`…
+- **Déplacement/déplacement** différents, **cycles** de déplacements : le distant gagne, le
+  déplacement local est annulé (aucune donnée en jeu).
+- **Création/création de dossiers** de même nom et même parent : fusion (le dossier local adopte le
+  `link_id`) ; c'est aussi ce qui absorbe la course « l'événement de création de notre dossier arrive
+  avant la réponse » (note 10 § 10.9).
+- **Noms** : comparaison exacte des octets (Linux et le `Hash` de Proton sont sensibles à la casse et
+  ne normalisent pas l'Unicode). Un nom distant contenant `/` ou NUL, égal à `.`/`..`, ou de plus de
+  255 octets est **inappliquable** : le nœud est signalé (`filestatus` : « unsyncable ») et son
+  sous-arbre gelé, jamais supprimé à distance. Un nom local non UTF-8 est inappliquable de la même
+  façon. Liens symboliques, tubes, sockets, périphériques, et tout ce qui est sur un autre système de
+  fichiers que la racine : ignorés et signalés, jamais suivis.
+- **Ordre du plan** : créations de dossiers parent d'abord ; déplacements avant créations et
+  suppressions ; mises à la corbeille du nœud le plus haut seulement ; un échec élague la descendance
+  de l'action, le reste du plan continue.
+
+### 6.4 Première synchronisation et fusion
+
+Sans ligne `synced` (premier lancement, base perdue, réinitialisation), le moteur **fusionne** :
+dossiers de même chemin appariés ; fichiers de même chemin et même SHA-1 (distant d'après les xattr)
+appariés ; fichiers de même chemin et contenus différents → conflit d'édition ; un fichier sans SHA-1
+distant connu → conflit (jamais d'adoption à l'aveugle, bug B248). **Une fusion ne supprime jamais
+rien.** C'est aussi la sortie non destructive de tout garde-fou : `pdrive reset` vide `synced` et
+refusionne.
+
+### 6.5 Synchronisation sélective (`exclude`)
+
+Sémantique Dropbox : un dossier exclu reste dans le nuage et quitte le disque.
+
+- `exclude add <dossier>` : refusé si le sous-arbre local n'est pas entièrement synchronisé (le
+  démon le dit, rien n'est perdu). Sinon, dans une transaction : ligne `exclusion` en
+  `RemovingLocal` + suppression des lignes `synced` du sous-arbre ; puis le dossier local part dans la
+  corbeille XDG ; puis `Active`. Un redémarrage entre les deux reprend l'étape manquante.
+- Un nœud exclu n'est ni scanné ni téléchargé ; ses événements sont ignorés ; **une exclusion ne
+  produit jamais de suppression distante** (propriété testée).
+- `exclude remove` : le sous-arbre redevient un « créé distant » et se télécharge ; un dossier local
+  de même nom est fusionné.
+- Un dossier local créé sous le nom d'un dossier exclu : signalé « selective sync conflict », ni
+  envoyé ni supprimé.
+
+### 6.6 Décisions sur les événements distants
+
+Fonction pure `decide(miroir[id], nœud relu, ascendance, opération propre en cours) -> Décision`,
+table complète dans la note 10 § 10.4 (apparu, restauré, déplacé, contenu modifié, corbeille, sortie
+de périmètre, lecture périmée → replanifier, brouillon → replanifier, indéchiffrable → quarantaine).
+
+### 6.7 Garde-fous (purs, testés comme tels)
+
+- **Racine** : si la racine locale n'existe plus, a changé de `(dev, ino)`, n'a plus son marqueur
+  `.pdrive/root-id`, ou est vide alors que `synced` ne l'est pas (point de montage démonté,
+  dossier recréé) → arrêt, aucune action, état « intervention requise ». Même chose si le dossier
+  distant synchronisé change d'ID ou de volume, est mis à la corbeille ou sort de « Mes fichiers ».
+- **Suppressions en masse** : si un cycle veut mettre à la corbeille (d'un côté ou de l'autre) plus
+  de 50 éléments ou plus de 10 % des éléments synchronisés, rien n'est supprimé ; le démon se met en
+  attente (« N suppressions en attente de confirmation ») jusqu'à `pdrive resume --allow-deletions`
+  ou disparition de la cause. Le reste de la synchronisation (créations, éditions) continue.
+- Tant que le mode distant n'est pas `Steady` (amorçage, `Refresh`), aucune suppression locale n'est
+  exécutée.
+
+---
+
+## 7. Détection des changements
+
+### 7.1 Locale
+
+- **Scan complet** au démarrage du démon (les changements faits pendant l'arrêt n'ont pas
+  d'événement), après un débordement inotify (`IN_Q_OVERFLOW`), et toutes les 6 heures par sécurité
+  (lecture des métadonnées seulement ; hachage seulement des fichiers dont `(size, mtime_ns)` a
+  changé).
+- **inotify** : une surveillance par dossier (ajoutée à la création d'un dossier), masque
+  `CREATE | DELETE | MOVED_FROM | MOVED_TO | CLOSE_WRITE | MODIFY | ATTRIB | DELETE_SELF |
+  MOVE_SELF`. Les événements ne servent qu'à marquer des chemins « sales » à rescanner (jamais à
+  déduire une opération) ; la vérité est le rescan du dossier concerné. Si la limite
+  `max_user_watches` est atteinte : scans périodiques (toutes les 5 min) et avertissement dans
+  `status`.
+- **Stabilité avant envoi** : un fichier n'est envoyé que s'il n'a reçu aucun événement depuis 2 s et
+  que deux `stat` successifs concordent ; après l'envoi, s'il a changé pendant la lecture (taille,
+  `mtime_ns`, `ctime`), la révision est considérée comme « déchirée » et un nouvel envoi est planifié
+  (la base n'enregistre que ce qui a été lu, bug B40).
+- Ignorés : `.pdrive/` à la racine (marqueur et fichiers temporaires), et c'est tout. Pas de liste
+  d'ignorés heuristique (`*.tmp`…) : un vrai fichier ne doit jamais être exclu en silence (B95) ; la
+  stabilité suffit pour les fichiers en cours d'écriture.
+
+### 7.2 Distante
+
+Algorithme de la note 10 § 10 : ingestion des pages d'événements (`events/{cursor}`) toutes les
+30 s ±20 % → marques « à relire » et curseur **dans la même transaction** ; relecture par lots par ID ;
+décision pure (§ 6.6) ; examen de dossier (listing) seulement pour un dossier apparu, restauré ou mis
+à jour, et à l'amorçage. Amorçage : lire `events/latest` **avant** de lister l'arbre. `Refresh` :
+avancer le curseur, revérifier tout le miroir, aucune suppression avant le repos. Aucune suppression
+ne naît d'une absence dans un listing. Panne du flux : on attend et on réessaie (pas de parcours de
+repli).
+
+L'écho de nos propres écritures est absorbé par comparaison d'état : chaque opération propre est
+inscrite (`intent`) avec le `link_id` dès qu'il est connu, la relecture d'un nœud est différée tant
+qu'une opération le concerne, et le résultat est écrit dans le miroir et dans `synced` dans la même
+transaction que la clôture de l'intention.
+
+---
+
+## 8. Exécution et sûreté des effets de bord
+
+### 8.1 Préconditions
+
+Chaque action porte l'état attendu des deux côtés et le revérifie **juste avant** l'effet :
+
+- local : le fichier ou dossier a toujours l'identité, la taille et le `mtime_ns` attendus ;
+- distant : `CurrentRevisionID` (révision), `OriginalHash` (renommage, déplacement), état relu par ID
+  avant une mise à la corbeille.
+
+Un écart n'est pas une erreur : l'action est abandonnée, le nœud est marqué à revoir, le cycle
+suivant replanifie avec l'état réel.
+
+### 8.2 Écritures locales atomiques
+
+- Téléchargement dans `<racine>/.pdrive/tmp/` (même système de fichiers), `fsync`, vérification
+  complète (taille, SHA-256 des blocs, signature du manifeste, SHA-1 du clair).
+- Nouveau fichier : `renameat2(RENAME_NOREPLACE)` vers sa place (un fichier apparu entre-temps n'est
+  jamais écrasé : conflit).
+- Nouvelle version d'un fichier existant : `renameat2(RENAME_EXCHANGE)` entre le temporaire et la
+  cible, puis contrôle de **l'ancien contenu sorti** : s'il correspond à `synced` (identité, taille,
+  `mtime_ns`), il est supprimé (cette version existe dans l'historique des révisions de Proton) ;
+  sinon (édition locale arrivée pendant le téléchargement), il est placé en copie de conflit. La
+  fenêtre « vérification puis remplacement » est ainsi fermée.
+- `fsync` du dossier après chaque renommage. Les copies de conflit sont créées avec `O_EXCL` /
+  `RENAME_NOREPLACE`.
+- Envoi : lecture en flux depuis un descripteur ouvert ; SHA-1 calculé pendant la lecture ; contrôle
+  de stabilité après (§ 7.1).
+
+### 8.3 Corbeilles
+
+- Suppression locale → `trash` côté Proton (récupérable depuis l'application web).
+- Suppression distante → **corbeille XDG** (spécification freedesktop : `$XDG_DATA_HOME/Trash`
+  avec `.trashinfo`, ou `$topdir/.Trash-$uid` si la racine est sur un autre système de fichiers que
+  le dossier personnel) ; jamais `unlink`. Restaurable depuis Nautilus.
+- Chaque mise à la corbeille, de chaque côté, écrit une ligne `audit` avec sa cause.
+
+---
+
+## 9. Reprise après crash
+
+Ordre de durabilité d'une action : **(1) intention journalisée → (2) effet de bord → (3) une
+transaction qui met à jour `synced` et le miroir et clôt l'intention.** Le plan, lui, n'est jamais
+persisté.
+
+Au démarrage : nettoyage de `.pdrive/tmp/` (les fichiers « sortis » par un `RENAME_EXCHANGE`
+interrompu vont dans la corbeille XDG, jamais à la poubelle), puis chaque intention restante marque
+ses nœuds à revérifier des deux côtés (rescan local, relecture par ID) et est supprimée. Le cycle
+suivant replanifie à partir de l'état observé. Comme la réconciliation compare des états et que les
+pseudo-conflits (même contenu, même dossier) sont absorbés, un effet de bord réalisé mais non
+enregistré converge sans doublon ni perte :
+
+| Crash entre… | Au redémarrage |
+| --- | --- |
+| validation d'une révision distante et (3) | les deux côtés ont changé vers le même SHA-1 → adoption |
+| création d'un dossier distant et (3) | création/création de même nom → fusion |
+| `RENAME_EXCHANGE` et (3) | contenu local = révision distante → adoption ; l'ancien contenu sorti → corbeille XDG |
+| mise à la corbeille et (3) | relecture par ID : `Trashed` → la ligne est oubliée |
+| envoi partiel | brouillon resté côté serveur : supprimé au prochain envoi (même `ClientUID`) |
+
+Les transferts ne reprennent pas au milieu d'un fichier après un redémarrage (aucun SDK ne le fait) :
+ils recommencent.
+
+---
+
+## 10. Démon
+
+Threads :
+
+- **contrôle** (unique écrivain de la base, déterministe) : reçoit sur un canal les chemins sales,
+  les pages d'événements, les résultats de transferts, les requêtes IPC et les minuteries ; enchaîne
+  les cycles « observer → réconcilier → distribuer » ; publie un instantané d'état
+  (`Arc<Mutex<Status>>`) ;
+- **inotify** : lit le descripteur, envoie les chemins sales ;
+- **événements** : interroge le flux distant selon sa cadence et envoie les pages ;
+- **travailleurs** (4) : exécutent les actions (transferts, opérations distantes, opérations
+  locales) et renvoient un résultat ;
+- **IPC** : accepte les connexions, répond depuis l'instantané d'état ou transmet la requête.
+
+États publiés : `Starting`, `UpToDate`, `Syncing { pending }`, `Paused`, `Offline`,
+`NeedsAttention(raison)` (garde-fou déclenché, session expirée, racine introuvable), `Error`.
+
+Réseau et veille : une requête « sans réponse » (délai, connexion, 5xx) fait passer à `Offline` avec
+sondage exponentiel (5 s → 5 min). Un saut entre horloge monotone et horloge murale (sortie de veille)
+déclenche une interrogation immédiate des événements et un rescan des dossiers sales. Rien n'est
+déduit d'une panne.
+
+systemd : `packaging/pdrive.service` (`Type=notify`, `ExecStart=%h/.cargo/bin/pdrive daemon`,
+`Restart=on-failure`, `WantedBy=default.target` — et non `graphical-session.target`, qu'une session
+Hyprland n'active pas forcément). `READY=1` est envoyé quand la base est ouverte et la session
+chargée ; `STOPPING=1` à l'arrêt ; `SIGTERM` termine proprement (transferts en cours abandonnés,
+intentions conservées). Si le trousseau est verrouillé au démarrage, le démon attend et réessaie.
+
+---
+
+## 11. IPC et CLI
+
+Socket Unix `$XDG_RUNTIME_DIR/pdrive/control.sock` (dossier 0700, contrôle `SO_PEERCRED` : même
+UID). Protocole : une requête JSON par ligne, une réponse JSON par ligne ; `subscribe` envoie une
+ligne à chaque changement d'état. Types des messages dans `pdrive` (un seul module, versionné avec le
+binaire : aucune compatibilité ascendante à maintenir).
+
+| Commande | Effet / sortie |
+| --- | --- |
+| `pdrive init --local <dossier> [--remote </chemin>]` | Crée la configuration (base d'état) ; dossier distant par défaut : racine de « Mes fichiers ». |
+| `pdrive login` / `logout` / `whoami` | § 4.3. |
+| `pdrive start` / `stop` | `systemctl --user start/stop pdrive.service` (affiche le résultat, à la Dropbox). |
+| `pdrive daemon` | Le démon lui-même (lancé par systemd). |
+| `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json`. |
+| `pdrive filestatus [chemin…]` | `chemin: up to date | syncing | unsyncable (raison) | excluded | conflict | unwatched`, une ligne par chemin, alignées comme Dropbox. |
+| `pdrive exclude list|add|remove <dossier…>` | § 6.5 ; sorties calquées sur Dropbox (`Excluded:`, `No longer excluded:`). |
+| `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
+| `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
+| `pdrive waybar` | § 12. |
+| `pdrive ls`, `get`, `put`, `mkdir` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. |
+
+Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
+
+---
+
+## 12. Module waybar
+
+`pdrive waybar` reste connecté au démon (`subscribe`) et imprime une ligne JSON par changement
+(`{"text": "…", "alt": "up_to_date|syncing|paused|offline|attention|error|stopped", "tooltip": "…",
+"class": "…"}`), sans sondage. Si le démon ne tourne pas, il imprime l'état `stopped` et réessaie
+toutes les 5 s. Configuration à ajouter par Louis :
+
+```jsonc
+"custom/pdrive": {
+  "exec": "pdrive waybar",
+  "return-type": "json",
+  "restart-interval": 5,
+  "format": "{icon} {text}",
+  "format-icons": { "up_to_date": "✓", "syncing": "⟳", "paused": "⏸", "offline": "✗", "attention": "⚠", "error": "⚠", "stopped": "·" },
+  "on-click": "pdrive status | notify-send pdrive -"
+}
+```
+
+Icône SNI et emblèmes Nautilus : hors première version (§ 16) ; la même requête `filestatus` les
+servira.
+
+---
+
+## 13. Sécurité
+
+- Aucun mot de passe stocké. Le mot de passe de connexion et le second mot de passe ne vivent qu'en
+  mémoire pendant `pdrive login` (types effacés à la libération).
+- Session et mot de passe de clés : Secret Service uniquement (gnome-keyring). Mode essai : fichier
+  de session importée fourni par Louis, 0600, jamais copié ailleurs.
+- Aucun secret dans un journal, une sortie, une erreur ou un message de panique : types secrets sans
+  `Debug`/`Display` ; les erreurs HTTP ne recopient jamais les en-têtes ni les corps de requête.
+- Base d'état 0600 (noms de fichiers en clair, comme sur le disque) ; fichiers temporaires dans
+  `.pdrive/tmp/` (0700) ; socket réservé à l'utilisateur.
+- Liste blanche des routes (§ 4.1). TLS par rustls avec les racines système/webpki ; pas
+  d'épinglage pour l'instant (non requis pour un tiers, note 04 § 2).
+
+---
+
+## 14. Essais sur le vrai compte de Louis
+
+Règles du brief (section « Essais sur le vrai compte de Louis », prioritaire), et leur traduction dans
+le code :
+
+| Règle | Mise en œuvre |
+| --- | --- |
+| Session importée `/path/to/live-session.json`, réécrite immédiatement à chaque rafraîchissement | Adaptateur `FileSessionStore` (§ 4.2) : persistance **avant** utilisation des nouveaux jetons, écriture atomique 0600, verrou sur le dossier parent. Jamais de connexion SRP, jamais de nouvelle session. |
+| Essais = tests ignorés par défaut, hors gate | `crates/proton/tests/live_*.rs` (puis `crates/pdrive/tests/live_*.rs`), `#[ignore]`, lancés par `cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' test -p pdrive-proton --test live_<nom> -- --ignored --test-threads=1` (la section `[env]` de cargo transmet la variable au test). Sans la variable, ils échouent immédiatement avec un message clair. |
+| Écrire uniquement dans `proton-drive-linux-tests/` à la racine de « Mes fichiers » | **Garde « bac à sable »** dans `pdrive-proton` : un `DriveClient` construit en mode essai refuse localement toute écriture (création, envoi, renommage, déplacement, corbeille) dont la cible ou la destination n'a pas pour ancêtre le dossier de test (vérifié par `link_id`, pas par nom). En essai, le démon ne synchronise que ce dossier (`--remote /proton-drive-linux-tests`). |
+| Ne jamais télécharger ni déchiffrer le contenu d'un fichier non créé par nous | La garde refuse tout téléchargement d'un nœud hors du dossier de test. Lister les noms et métadonnées de la racine est permis. |
+| Jamais vider la corbeille ; ne toucher ni partages, ni photos, ni appareils, ni rien hors Drive | Aucune méthode correspondante n'existe ; liste blanche des routes (§ 4.1). |
+| Jamais afficher un jeton, une clé, le contenu de la session | Types secrets sans `Debug`/`Display` ; les tests live n'impriment que des métadonnées. |
+| Backoff sur 429/503 ; arrêt sur 9001, 401 après rafraîchissement, réponse inattendue | Politique HTTP (§ 4.1). Les tests live s'arrêtent au premier de ces cas avec une erreur nommée ; l'agent le consigne dans son ticket et poursuit contre le faux serveur. |
+| Ne pas lire `~/Backups/proton-drive/` | Aucun code ni test ne référence ce chemin. |
+
+Risque identifié : la session importée a été créée par rclone sous un autre `x-pm-appversion`. On
+ignore si son rafraîchissement sous le nôtre sera accepté (note 04, incertitude 4). Le premier essai
+fait d'abord une **lecture** avec le jeton d'accès existant ; le premier rafraîchissement est observé
+avec soin (et la session réécrite avant toute autre requête). Si le rafraîchissement est refusé, la
+session est peut-être perdue : on s'arrête et on le note, sans réessayer.
+
+Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
+listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
+téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
+
+---
+
+## 15. Stratégie de test
+
+Rien dans la gate ne touche le réseau, le vrai trousseau, ni le dossier personnel : tout passe par des
+dossiers temporaires, le faux serveur et des magasins en mémoire.
+
+1. **Unitaires purs** (`pdrive-engine`) : une table de scénarios nommés par cas de la matrice § 6.3,
+   par conflit, par garde-fou, par règle de nom.
+2. **Propriétés à graine** (`proptest`), à la manière de CanopyCheck : on engendre un arbre
+   synchronisé, on le perturbe des deux côtés (créations, éditions, renommages, déplacements y compris
+   cycles, suppressions, noms invalides), on exécute le plan en mémoire jusqu'au repos, et on vérifie :
+   **terminaison** (≤ N cycles), **convergence** (les deux côtés égaux, hors éléments signalés
+   inapplicables), **aucune perte** (toute version de contenu écrite par « l'utilisateur » existe à la
+   fin sous un nom, dans une copie de conflit ou dans une corbeille), **idempotence** (un cycle de
+   plus ne fait rien), **une exclusion ne supprime rien**, **une observation incomplète ne supprime
+   rien**. La graine fautive est affichée et l'entrée réduite.
+3. **Injection de crash** (`pdrive`, ports en mémoire) : interrompre l'orchestrateur à chaque frontière
+   (avant/après effet de bord, avant/après transaction), recharger depuis la base, continuer, et
+   revérifier les invariants du point 2.
+4. **Faux serveur Proton** (`fake-proton`) : HTTP réel sur `127.0.0.1`, état en mémoire, ne déchiffre
+   jamais rien (comme le vrai). Il reproduit le tableau 5.1 de la note 08 — **plus strict que le vrai
+   serveur là où l'on doute** (jeton de vérification exigé, index de blocs consécutifs, manifeste non
+   vide, cohérence PKESK/SEIPD entre révisions, unicité des `Hash`, un seul brouillon de révision,
+   `OriginalHash`/`CurrentRevisionID`), répond sur la même forme (`Code`, `{Code, Error, Details}`,
+   en-tête `Date`, lots en 1001), tient un journal d'événements par volume (pagination `More`,
+   `Refresh`, doublons, désordre), et sait injecter des pannes (429 + `Retry-After`, 5xx, délai,
+   coupure après réception d'une écriture, jeton de rafraîchissement déjà consommé, 9001, nœud
+   indéchiffrable, retard de lecture après écriture). Chaque règle cite sa source et son niveau de
+   certitude. La fabrique de comptes de test génère clés et arbres chiffrés **directement avec
+   `proton-rpgp`**, indépendamment de notre module `crypto` (une implémentation croisée vaut un
+   oracle partiel). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
+5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
+   `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,
+   messages AEAD, signatures à contexte, SRP), `proton-srp/tests/pmhash.rs` (bcrypt du mot de passe de
+   clés), clés de compte de `proton-crypto-account/tests`. Liste précise : note 06 § 6.
+6. **Bout en bout du binaire** : `pdrive` lancé comme un processus, `HOME`/`XDG_*` dans un dossier
+   temporaire, faux serveur, session en fichier ; scénarios de synchronisation complets.
+7. **Essais réels** (§ 14), hors gate.
+
+`./gate.sh` : `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`
+(lints du workspace : `pedantic`, interdiction de `unwrap`/`expect`/`panic`/indexation en code de
+production), `cargo build --workspace --all-targets --locked`, `cargo test --workspace --locked`.
+
+---
+
+## 16. Conventions de code
+
+Celles de Louis (skill `rust-developer`) : chaque fonction faillible a **son propre type d'erreur**,
+défini juste au-dessus d'elle ; aucun `unwrap`/`expect` en production (exception démontrée en
+commentaire sous `#[expect(..., reason = "…")]`) ; types enveloppes pour les concepts du domaine
+(`LinkId`, `VolumeId`, `RevisionId`, `EventId`, `NodeName`, `Sha1Digest`…) ; `enum` pour les
+ensembles fermés ; fonctions pures autant que possible, E/S et journalisation aux frontières ;
+fonctions longues et cohésives plutôt qu'une cascade de petites ; commentaires qui disent pourquoi.
+Code et identifiants en anglais ; documents et messages à Louis en français ; sorties de la CLI en
+anglais, à la Dropbox (un utilisateur de `dropbox` s'y retrouve).
+
+---
+
+## 17. Hors périmètre de la première version
+
+Fichiers à la demande (FUSE), partage, photos, appareils (« Computers »), synchronisation LAN,
+plusieurs dossiers synchronisés, plusieurs comptes, volumes partagés avec moi, Proton Docs/Sheets
+(ignorés et signalés), clés de sécurité FIDO2, connexion SSO, connexion par le navigateur (peut-être
+plus tard), reprise d'un transfert au milieu d'un fichier, limitation de bande passante, icône SNI et
+emblèmes Nautilus (prévus après la première version, sur la requête `filestatus`), paquet AUR,
+Crypto v2 (à porter quand Proton la publiera dans le SDK).
+
+---
+
+## 18. Risques et questions ouvertes
+
+- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : inconnues jusqu'au premier essai réel.
+- **Rafraîchissement de la session importée** sous notre identifiant : voir § 14.
+- **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
+- **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.
+- **Limites inotify** sur de très grands arbres : repli sur scans périodiques, signalé.
+- **Contrôles du serveur** non documentés : le faux serveur est plus strict ; chaque écart découvert
+  en réel devient une règle du faux serveur et un test.

@@ -1,0 +1,7 @@
+//! Remote adapter: the only crate allowed to talk to Proton.
+//!
+//! It implements the engine's remote port on top of the Proton Drive protocol and owns
+//! everything protocol-specific (sign-in, session, keys, nodes, transfers, events), so a
+//! change in Proton's API or cryptographic model stays confined here.
+//!
+//! See `ARCHITECTURE.md` at the repository root.

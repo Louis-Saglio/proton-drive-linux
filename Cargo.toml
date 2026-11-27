@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/engine",
+    "crates/proton",
+    "crates/pdrive",
+    "crates/fake-proton",
+]
+# `refs/` contient des clones tiers en lecture seule (certains sont des workspaces Cargo) :
+# ils ne doivent jamais être compilés ni rattachés à ce workspace.
+exclude = ["refs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Plancher imposé par les dépendances du protocole (proton-sdk / proton-drive-rs : 1.96).
+rust-version = "1.96"
+publish = false
+
+# Les règles ci-dessous traduisent les principes de développement de Louis (voir CLAUDE.md).
+# `./gate.sh` lance clippy avec `-D warnings` : tout ce qui est « warn » ici bloque donc la gate.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Aucune panique cachée en production : une erreur se déclare dans le type de retour.
+# Exception prouvée infaillible : `#[expect(clippy::…, reason = "démonstration")]` sur le site.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Les fonctions longues et cohésives sont préférées aux cascades de petites fonctions.
+too_many_lines = "allow"
+# Chaque fonction faillible a son propre type d'erreur, défini juste au-dessus d'elle :
+# ses variantes documentent déjà les cas d'échec.
+missing_errors_doc = "allow"

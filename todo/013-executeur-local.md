@@ -1,0 +1,49 @@
+# 013 — Exécuteur local : écritures atomiques, corbeille XDG, copies de conflit
+
+Depends on: 012
+
+## Objectif
+
+Appliquer au disque les actions locales du plan sans jamais perdre de données : publication
+atomique d'un téléchargement, remplacement d'une version sans fenêtre de course, copies de conflit,
+suppressions vers la corbeille XDG.
+
+## Contexte
+
+- `ARCHITECTURE.md` § 8 (préconditions, écritures atomiques, corbeilles), § 9 (nettoyage au
+  démarrage).
+- Note 07 § 7.4 (téléchargement du client Windows : temporaire caché, renommage sans remplacement).
+- Note 12 § 4.1 (B39, B42, B49, B213, B302 : plans périmés, `O_EXCL`, échecs de suppression).
+- Spécification freedesktop de la corbeille (`$XDG_DATA_HOME/Trash/{files,info}`, `.trashinfo`,
+  `$topdir/.Trash-$uid`).
+
+## Travail
+
+1. Port `LocalFs` (dans `pdrive`, besoins actuels uniquement) et son implémentation réelle :
+   - `publish_new(temp, cible)` : `renameat2(RENAME_NOREPLACE)` ; cible apparue → erreur typée
+     (le moteur fera une copie de conflit) ;
+   - `replace(temp, cible, attendu)` : `RENAME_EXCHANGE`, contrôle de l'ancien contenu sorti contre
+     l'attendu, suppression s'il correspond, sinon copie de conflit ;
+   - `rename_to_conflict_copy`, `create_dir`, `move` (préconditions d'identité), `trash` (corbeille
+     XDG avec `.trashinfo` ; corbeille du système de fichiers de la racine si différent du dossier
+     personnel) ;
+   - `fsync` des dossiers après chaque renommage ; fichiers temporaires dans `.pdrive/tmp/` (0700).
+2. Nettoyage au démarrage : contenu de `.pdrive/tmp/` → les fichiers « sortis » vers la corbeille
+   XDG, les téléchargements partiels supprimés.
+3. Implémentation en mémoire de `LocalFs` pour les tests de l'orchestrateur (ticket 014).
+4. Ligne `audit` pour chaque mise à la corbeille et chaque copie de conflit.
+
+## Critères d'acceptation
+
+- Tests (dossiers temporaires, corbeille XDG dans un `XDG_DATA_HOME` temporaire) : publication sur
+  cible apparue → refus, rien écrasé ; remplacement alors que le fichier a été modifié juste avant
+  (simulé entre préparation et échange) → l'édition est conservée en copie de conflit ; mise à la
+  corbeille → fichier et `.trashinfo` corrects (chemin d'origine encodé, date) ; deux fichiers de
+  même nom mis à la corbeille → pas d'écrasement dans la corbeille ; nettoyage au démarrage.
+- Aucun appel à `remove_file`/`remove_dir_all` hors de `.pdrive/tmp/` dans le code de production
+  (vérifié par un test qui grep le source, ou par revue documentée).
+- `./gate.sh` vert.
+
+## Fichiers concernés
+
+`crates/pdrive/src/local/{mod.rs,fs.rs,trash.rs,memory.rs}`, `crates/pdrive/src/state.rs`.

@@ -1,0 +1,10 @@
+[package]
+name = "pdrive-proton"
+description = "Adaptateur distant : parle à Proton Drive et implémente les ports du moteur."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

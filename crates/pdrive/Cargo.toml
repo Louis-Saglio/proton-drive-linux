@@ -1,0 +1,10 @@
+[package]
+name = "pdrive"
+description = "Client de synchronisation Proton Drive pour Linux : démon et CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

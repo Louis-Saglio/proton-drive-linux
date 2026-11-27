@@ -1,0 +1,61 @@
+# 005 — Écritures de métadonnées et garde « bac à sable »
+
+Depends on: 003
+
+## Objectif
+
+Créer un dossier, renommer, déplacer, mettre à la corbeille et restaurer, exactement comme les
+clients officiels ; et la **garde bac à sable** qui, en mode essai, interdit localement toute
+écriture hors de `proton-drive-linux-tests/`. Premier essai réel en écriture : créer ce dossier.
+
+## Contexte
+
+- `ARCHITECTURE.md` § 4.5, 14.
+- Note 02 § 9 (payloads exacts : création de dossier — génération de la clé de nœud, phrase
+  secrète, `NodeHashKey`, signatures ; renommage avec `OriginalHash` ; déplacement avec
+  rechiffrement de la phrase secrète, nouveau `Hash`, `NameSignatureEmail` ; corbeille et
+  restauration par lots, réponses 1001 par lien), § 12 (codes 2500, 2501, 2000).
+- Note 12 § 4.3 (B46/B121 : renommer juste après un déplacement échoue si l'état local du nom est
+  périmé ; un seul `move-multiple` portant le nom cible ; pas de remplacement atomique).
+- Heure serveur pour dater les clés générées (ARCHITECTURE § 4.1).
+
+## Travail
+
+1. `create_folder(parent, nom)`, `rename(nœud, nouveau_nom)`, `move_node(nœud, nouveau_parent,
+   nom_cible)`, `trash(nœuds)`, `restore(nœuds)`, avec erreurs typées (nom déjà pris → avec le
+   `LinkID` en conflit si fourni ; parent introuvable ; désynchronisé 2000). Les résultats par lot
+   sont rendus nœud par nœud. **Aucune** méthode de suppression définitive ni de vidage de
+   corbeille.
+2. Garde `Sandbox` : un `DriveClient` construit avec `Sandbox::TestFolder(link_id)` refuse, avant
+   toute requête, une écriture dont la cible (ou la destination) n'a pas ce dossier pour ancêtre
+   (vérifié en remontant les `parent_link_id` relus, jamais par nom) ; et refuse les téléchargements
+   hors du dossier (utilisé à partir du ticket 006). La création du dossier de test lui-même à la
+   racine est la seule exception, explicite et nommée.
+3. Faux serveur : routes correspondantes, **strictes** : unicité des `Hash` dans un dossier (2500),
+   `OriginalHash` obligatoire et vérifié (2000), signatures et e-mails présents, parent actif ;
+   événements non requis ici.
+4. CLI de diagnostic : `pdrive mkdir`, `pdrive mv`, `pdrive rm` (corbeille).
+5. Essai réel `live_metadata.rs` (`#[ignore]`) : crée `proton-drive-linux-tests/` à la racine s'il
+   n'existe pas ; dedans, crée `run-<horodatage>/a`, renomme `a` en `b`, crée `c`, déplace `b` dans
+   `c`, met `c` à la corbeille, la restaure, puis remet `run-<horodatage>` à la corbeille (le
+   dossier de test lui-même reste). Vérifie chaque étape par relecture.
+
+## Critères d'acceptation
+
+- Contre le faux serveur : chaque opération, ses cas d'erreur, un déplacement suivi d'un renommage
+  immédiat, et la création d'un dossier relisible par la fabrique de comptes (preuve que clés,
+  phrase secrète et signatures sont correctes).
+- La garde refuse (test) : renommer un nœud de la racine, déplacer un nœud du dossier de test vers
+  la racine, mettre à la corbeille la racine ou le dossier de test lui-même, télécharger hors du
+  dossier — sans qu'aucune requête n'atteigne le faux serveur.
+- Essai réel lancé une fois, résultat consigné (et, s'il a réussi, Louis pourra voir le dossier
+  dans l'application web). `./gate.sh` vert.
+
+## Fichiers concernés
+
+`crates/proton/src/{drive.rs,crypto.rs,sandbox.rs}`, `crates/proton/tests/live_metadata.rs`,
+`crates/fake-proton/src/`, `crates/pdrive/src/`.
+
+## Hors périmètre
+
+Envoi et téléchargement de contenu (006–008).

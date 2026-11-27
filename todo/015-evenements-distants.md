@@ -1,0 +1,40 @@
+# 015 — Événements distants : curseur, miroir, relecture par ID
+
+Depends on: 014
+
+## Objectif
+
+Détecter les changements distants par le flux d'événements Drive (exigence de Proton), sans jamais
+déduire une suppression d'une absence, et en absorbant l'écho de nos propres écritures.
+
+## Contexte
+
+- **Note 10 § 10 en entier** : principes, tables `volume_state`/`remote_node`/`remote_dirty`/
+  `folder_scan`/`own_op`, ingestion, relecture et table de décision, examen de dossier, amorçage et
+  `Refresh`, cadence, gardes, écho, invariants S1–S15, scénarios T1–T24, vecteurs de l'annexe A.
+- `ARCHITECTURE.md` § 6.6, § 7.2.
+
+## Travail
+
+1. `pdrive-proton` : `latest_event_id`, `events_since(curseur) -> EventPage { events, next, more,
+   refresh }`, relecture de nœuds par lots d'IDs (déjà en 003), codes 2061/2501.
+2. `pdrive-engine` : fonction pure `decide` (table note 10 § 10.4) et ascendance/périmètre.
+3. `pdrive` : ingestion (marques + curseur dans la même transaction), relecture, examen de dossier,
+   amorçage (`events/latest` avant tout listing), `Refresh` (miroir jamais vidé, suppressions
+   retenues jusqu'au repos), absences confirmées deux fois à ≥ 30 s, quarantaine des indéchiffrables,
+   écho absorbé via `intent`/`own_op`.
+4. `sync --once` utilise désormais le miroir tenu par les événements (premier lancement : amorçage
+   complet).
+5. Faux serveur : journal d'événements par volume (IDs opaques non ordonnés, `More`, `Refresh`,
+   avance à vide, doublons, désordre, retard de lecture, 2501).
+
+## Critères d'acceptation
+
+- Les scénarios T1–T24 de la note 10 § 10.11 sont des tests (faux serveur), et les invariants
+  S1–S15 sont vérifiés par un test de modèle (opérations distantes aléatoires, pannes aléatoires).
+- `./gate.sh` vert.
+
+## Fichiers concernés
+
+`crates/proton/src/events.rs`, `crates/engine/src/remote_decision.rs`,
+`crates/pdrive/src/sync/remote_mirror.rs`, `crates/fake-proton/src/events.rs`.

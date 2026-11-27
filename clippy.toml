@@ -1,0 +1,5 @@
+# Les tests peuvent échouer bruyamment : l'interdiction de paniquer vise le code de production.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

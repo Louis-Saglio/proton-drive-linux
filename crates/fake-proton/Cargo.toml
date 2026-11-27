@@ -1,0 +1,10 @@
+[package]
+name = "fake-proton"
+description = "Faux serveur Proton en mémoire, pour les tests uniquement."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

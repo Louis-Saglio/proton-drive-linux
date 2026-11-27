@@ -1,0 +1,10 @@
+[package]
+name = "pdrive-engine"
+description = "Moteur de synchronisation : domaine pur, sans E/S ni dépendance réseau."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
