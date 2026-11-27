@@ -4,6 +4,510 @@
 //! exercised over real HTTP against this fake, which keeps accounts, keys, nodes, blocks
 //! and events in memory and never decrypts anything, exactly like the real service.
 //!
+//! Each rule cites where it comes from and how sure we are: `[V]` verified in official code,
+//! `[R]` reported by third parties against the real server, `[S]` our assumption, in which
+//! case the fake is deliberately stricter than the real server is known to be.
+//!
 //! This crate is never linked into the `pdrive` binary.
 //!
 //! See `ARCHITECTURE.md` at the repository root.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// The account served by the fake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeUser {
+    pub name: String,
+    pub email: String,
+    pub used_space: u64,
+    pub max_space: u64,
+}
+
+/// Tokens of a session opened on the fake, as a client would store them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedTokens {
+    pub uid: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// One request as received, in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRequest {
+    pub method: String,
+    /// Path relative to the API base, without the leading `/`, query string included.
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl RecordedRequest {
+    /// Case-insensitive, like HTTP header names.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Failure injected into the next request (one fault per request, in order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// Answer with this status and a Proton error body, without processing the request.
+    Status {
+        status: u16,
+        retry_after: Option<String>,
+    },
+    /// Wait before processing the request normally.
+    Delay(Duration),
+}
+
+type Hook = Box<dyn FnMut(&RecordedRequest) + Send>;
+
+struct FakeSession {
+    uid: String,
+    access_token: String,
+    refresh_token: String,
+    access_expired: bool,
+}
+
+struct State {
+    user: FakeUser,
+    sessions: Vec<FakeSession>,
+    /// Refresh tokens already exchanged: presenting one again is the "same token refreshed
+    /// twice" case that loses the session.
+    consumed_refresh_tokens: Vec<String>,
+    faults: VecDeque<Fault>,
+    log: Vec<RecordedRequest>,
+    next_serial: u64,
+}
+
+impl State {
+    fn serial(&mut self) -> u64 {
+        self.next_serial += 1;
+        self.next_serial
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    hook: Mutex<Option<Hook>>,
+}
+
+impl Shared {
+    // The fake never panics while holding a lock; a test thread that panicked elsewhere must
+    // not turn every later assertion into a poisoning error.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A running fake server on `127.0.0.1`, on a free port. Stopped when dropped.
+pub struct FakeProton {
+    base_url: String,
+    shared: Arc<Shared>,
+    server: Arc<tiny_http::Server>,
+    worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+pub struct StartError(pub String);
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "cannot start the fake Proton server: {}", self.0)
+    }
+}
+
+impl std::error::Error for StartError {}
+
+impl FakeProton {
+    pub fn start(user: FakeUser) -> Result<Self, StartError> {
+        let server = tiny_http::Server::http("127.0.0.1:0")
+            .map_err(|error| StartError(error.to_string()))?;
+        let port = server
+            .server_addr()
+            .to_ip()
+            .map(|address| address.port())
+            .ok_or_else(|| StartError("not listening on an IP address".to_owned()))?;
+        let server = Arc::new(server);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                user,
+                sessions: Vec::new(),
+                consumed_refresh_tokens: Vec::new(),
+                faults: VecDeque::new(),
+                log: Vec::new(),
+                next_serial: 0,
+            }),
+            hook: Mutex::new(None),
+        });
+        let worker = {
+            let server = Arc::clone(&server);
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                // `recv` fails once `unblock` is called from `Drop`.
+                while let Ok(request) = server.recv() {
+                    handle(&shared, request);
+                }
+            })
+        };
+        Ok(Self {
+            base_url: format!("http://127.0.0.1:{port}/"),
+            shared,
+            server,
+            worker: Some(worker),
+        })
+    }
+
+    /// `http://127.0.0.1:<port>/`
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Opens a new session, as a successful sign-in would.
+    #[must_use]
+    pub fn open_session(&self) -> IssuedTokens {
+        let mut state = self.shared.state();
+        let serial = state.serial();
+        let session = FakeSession {
+            uid: format!("fake-uid-{serial}"),
+            access_token: format!("fake-access-{serial}"),
+            refresh_token: format!("fake-refresh-{serial}"),
+            access_expired: false,
+        };
+        let issued = IssuedTokens {
+            uid: session.uid.clone(),
+            access_token: session.access_token.clone(),
+            refresh_token: session.refresh_token.clone(),
+        };
+        state.sessions.push(session);
+        issued
+    }
+
+    /// Current tokens of a session, after any refresh.
+    #[must_use]
+    pub fn tokens(&self, uid: &str) -> Option<IssuedTokens> {
+        self.shared
+            .state()
+            .sessions
+            .iter()
+            .find(|session| session.uid == uid)
+            .map(|session| IssuedTokens {
+                uid: session.uid.clone(),
+                access_token: session.access_token.clone(),
+                refresh_token: session.refresh_token.clone(),
+            })
+    }
+
+    /// Makes every current access token answer 401 until refreshed.
+    pub fn expire_access_tokens(&self) {
+        for session in &mut self.shared.state().sessions {
+            session.access_expired = true;
+        }
+    }
+
+    pub fn push_fault(&self, fault: Fault) {
+        self.shared.state().faults.push_back(fault);
+    }
+
+    /// Every request received so far, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.shared.state().log.clone()
+    }
+
+    /// Called for each request after it is recorded and before it is answered: lets a test
+    /// look at the world (e.g. a file) at the exact moment the request arrives.
+    pub fn on_request(&self, hook: impl FnMut(&RecordedRequest) + Send + 'static) {
+        *self
+            .shared
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+}
+
+impl Drop for FakeProton {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(worker) = self.worker.take() {
+            // A panic in the worker has already been reported on stderr; nothing to add.
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Reply {
+    status: u16,
+    body: Value,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl Reply {
+    fn ok(body: Value) -> Self {
+        Self {
+            status: 200,
+            body,
+            headers: Vec::new(),
+        }
+    }
+
+    fn error(status: u16, code: i64, message: &str) -> Self {
+        Self {
+            status,
+            body: json!({ "Code": code, "Error": message, "Details": {} }),
+            headers: Vec::new(),
+        }
+    }
+}
+
+fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
+    let mut body = Vec::new();
+    if request.as_reader().read_to_end(&mut body).is_err() {
+        return;
+    }
+    let recorded = RecordedRequest {
+        method: request.method().as_str().to_owned(),
+        path: request.url().trim_start_matches('/').to_owned(),
+        headers: request
+            .headers()
+            .iter()
+            .map(|header| (header.field.as_str().to_string(), header.value.to_string()))
+            .collect(),
+        body,
+    };
+    let fault = {
+        let mut state = shared.state();
+        state.log.push(recorded.clone());
+        state.faults.pop_front()
+    };
+    if let Some(hook) = shared
+        .hook
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        hook(&recorded);
+    }
+    match fault {
+        Some(Fault::Status {
+            status,
+            retry_after,
+        }) => {
+            // [R] 429 carries `Retry-After` in seconds and Code 2011 (rclone #9880).
+            let code = if status == 429 {
+                2011
+            } else {
+                i64::from(status)
+            };
+            let mut reply = Reply::error(status, code, "Injected failure (fake-proton)");
+            if let Some(value) = retry_after {
+                reply.headers.push(("Retry-After", value));
+            }
+            respond(request, reply);
+        }
+        Some(Fault::Delay(delay)) => {
+            // On its own thread, so that a slow answer does not hold back the requests that
+            // follow it (a client that timed out retries while this one still waits).
+            let shared = Arc::clone(shared);
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let reply = route(&mut shared.state(), &recorded);
+                respond(request, reply);
+            });
+        }
+        None => {
+            let reply = route(&mut shared.state(), &recorded);
+            respond(request, reply);
+        }
+    }
+}
+
+fn respond(request: tiny_http::Request, reply: Reply) {
+    let mut response = tiny_http::Response::from_data(reply.body.to_string().into_bytes())
+        .with_status_code(tiny_http::StatusCode(reply.status));
+    for (field, value) in
+        std::iter::once(("Content-Type", "application/json".to_owned())).chain(reply.headers)
+    {
+        if let Ok(header) = tiny_http::Header::from_bytes(field.as_bytes(), value.as_bytes()) {
+            response.add_header(header);
+        }
+    }
+    // The client may have given up (timeout); nothing to do about it here.
+    let _ = request.respond(response);
+}
+
+/// `external-drive-{name}@{major}.{minor}.{patch}[-{channel}][+{suffix}]`, name in lowercase
+/// letters, digits and underscores ([V] `refs/sdk/README.md:49-62`).
+fn is_well_formed_app_version(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("external-drive-") else {
+        return false;
+    };
+    let Some((name, version)) = rest.split_once('@') else {
+        return false;
+    };
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    let (version, _suffix) = version.split_once('+').unwrap_or((version, ""));
+    let (semver, channel) = version.split_once('-').unwrap_or((version, "stable"));
+    let numbers: Vec<&str> = semver.split('.').collect();
+    let semver_ok = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    name_ok && semver_ok && matches!(channel, "stable" | "beta" | "alpha")
+}
+
+fn route(state: &mut State, request: &RecordedRequest) -> Reply {
+    // [V] mandatory on every request; missing: 400, Code 5001 (go-proton-api
+    // `server/router.go:170-178`). Malformed: [R] 400, Code 2064 (RESEARCH.md).
+    match request.header("x-pm-appversion") {
+        None => return Reply::error(400, 5001, "Missing x-pm-appversion header"),
+        Some(value) if !is_well_formed_app_version(value) => {
+            return Reply::error(400, 2064, "Invalid x-pm-appversion header");
+        }
+        Some(_) => {}
+    }
+    // [S] stricter than the real server: pdrive must always say what it accepts and who it is.
+    if request.header("accept") != Some("application/vnd.protonmail.v1+json")
+        || request.header("user-agent").is_none_or(str::is_empty)
+    {
+        return Reply::error(
+            400,
+            2001,
+            "Missing Accept or User-Agent header (fake-proton)",
+        );
+    }
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "auth/v4/refresh") => refresh(state, request),
+        ("GET", "core/v4/users") => match authenticate(state, request) {
+            Ok(()) => users(state),
+            Err(reply) => reply,
+        },
+        _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
+    }
+}
+
+/// [V] `x-pm-uid` and `Authorization: Bearer` on authenticated requests; expired or unknown
+/// access token: 401.
+fn authenticate(state: &State, request: &RecordedRequest) -> Result<(), Reply> {
+    let uid = request.header("x-pm-uid");
+    let token = request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let valid = state.sessions.iter().any(|session| {
+        Some(session.uid.as_str()) == uid
+            && Some(session.access_token.as_str()) == token
+            && !session.access_expired
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(Reply::error(401, 401, "Invalid access token"))
+    }
+}
+
+fn users(state: &State) -> Reply {
+    let user = &state.user;
+    // [V] shape of go-proton-api `user_types.go` and the web client's `core/v4/users`.
+    Reply::ok(json!({
+        "Code": 1000,
+        "User": {
+            "ID": "fake-user-id",
+            "Name": user.name,
+            "DisplayName": user.name,
+            "Email": user.email,
+            "UsedSpace": user.used_space,
+            "MaxSpace": user.max_space,
+            "MaxUpload": user.max_space,
+            "Keys": [],
+        }
+    }))
+}
+
+/// [V] rotation: each refresh returns a new pair and consumes the refresh token. [R] presenting
+/// a consumed or unknown refresh token: 400, Code 10013 (rclone #9880).
+fn refresh(state: &mut State, request: &RecordedRequest) -> Reply {
+    let invalid = || Reply::error(400, 10013, "Invalid refresh token");
+    let Some(uid) = request.header("x-pm-uid").map(str::to_owned) else {
+        return Reply::error(401, 401, "Missing x-pm-uid header");
+    };
+    let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+        return Reply::error(400, 2001, "Body is not JSON");
+    };
+    if body.get("ResponseType").and_then(Value::as_str) != Some("token")
+        || body.get("GrantType").and_then(Value::as_str) != Some("refresh_token")
+    {
+        return Reply::error(400, 2001, "Invalid grant");
+    }
+    let Some(presented) = body.get("RefreshToken").and_then(Value::as_str) else {
+        return Reply::error(400, 2001, "Missing RefreshToken");
+    };
+    if state
+        .consumed_refresh_tokens
+        .iter()
+        .any(|consumed| consumed == presented)
+    {
+        return invalid();
+    }
+    let serial = state.serial();
+    let Some(session) = state
+        .sessions
+        .iter_mut()
+        .find(|session| session.uid == uid && session.refresh_token == presented)
+    else {
+        return invalid();
+    };
+    let consumed = std::mem::replace(&mut session.refresh_token, format!("fake-refresh-{serial}"));
+    session.access_token = format!("fake-access-{serial}");
+    session.access_expired = false;
+    let reply = Reply::ok(json!({
+        "Code": 1000,
+        "UID": session.uid,
+        "AccessToken": session.access_token,
+        "RefreshToken": session.refresh_token,
+        "TokenType": "Bearer",
+        "Scopes": ["full", "self", "drive"],
+        "RefreshCounter": serial,
+    }));
+    state.consumed_refresh_tokens.push(consumed);
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_version_rules() {
+        for good in [
+            "external-drive-pdrive@0.1.0-alpha",
+            "external-drive-photo_backup@1.0.0-alpha+abc123f",
+            "external-drive-myapp@1.2.3",
+        ] {
+            assert!(is_well_formed_app_version(good), "{good}");
+        }
+        for bad in [
+            "",
+            "pdrive@0.1.0",
+            "external-drive-p-drive@0.1.0",
+            "external-drive-PDrive@0.1.0",
+            "external-drive-pdrive@0.1",
+            "external-drive-pdrive@0.1.0-nightly",
+            "external-drive-pdrive",
+        ] {
+            assert!(!is_well_formed_app_version(bad), "{bad}");
+        }
+    }
+}

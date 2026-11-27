@@ -50,13 +50,14 @@ un ticket n'ajoute que celles dont il a besoin) :
 | --- | --- | --- |
 | `proton-rpgp`, `proton-srp` (git `ProtonMail/proton-crypto-rs`, `rev = "3f28b875d94da5e27743d53bab5978fec6e59239"`) | `pdrive-proton` | Crypto exacte de Proton (OpenPGP au profil Proton, AEAD/SEIPDv2, SRP). Socle de la crypto du SDK C# officiel. Voir RESEARCH § 4–5. |
 | `sha2`, `sha1`, `hmac` (RustCrypto) | `pdrive-proton`, `pdrive` | SHA-256 des blocs et du manifeste, SHA-1 du contenu (digest Proton), HMAC-SHA256 des noms. |
-| `base64` | `pdrive-proton` | Encodages de l'API. |
+| `base64` | `pdrive-proton` | Encodages de l'API ; mot de passe de clés du fichier de session importée. |
+| `zeroize` | `pdrive-proton` | Effacement des secrets (jetons, mot de passe de clés) à la libération, sans `unsafe` chez nous ; déjà dans l'arbre via rustls. |
 | `getrandom` | `pdrive-proton` | Phrases secrètes aléatoires (32 octets) et identifiants. |
 | `serde`, `serde_json` | partout sauf `engine` | JSON de l'API, IPC, fichier de session importée. |
 | `ureq` (3.x, rustls) | `pdrive-proton` | Client HTTPS bloquant, minimal ; pas de runtime. |
 | `rusqlite` (`bundled`) | `pdrive` | Base d'état transactionnelle (WAL, `synchronous=FULL`). `bundled` : même SQLite en test et en production. |
 | `inotify` | `pdrive` | Fine enveloppe sûre de l'API inotify du noyau (plutôt que `notify`, abstraction multiplateforme inutile ici). |
-| `rustix` | `pdrive` | Appels système sans `unsafe` : `renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)`, `fsync` de répertoire, `flock`, `SO_PEERCRED`. |
+| `rustix` | `pdrive` | Appels système sans `unsafe` : `renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)`, `SO_PEERCRED`. (`flock` et `fsync` de répertoire viennent de la bibliothèque standard : `File::try_lock` depuis Rust 1.89, `File::sync_all` sur un dossier ouvert.) |
 | `keyring-core` + `dbus-secret-service-keyring-store` | `pdrive` | Secret Service synchrone (libdbus présente sur la machine). À confirmer dans le ticket de connexion ; repli possible : `zbus` en mode bloquant. |
 | `clap` (derive) | `pdrive` | Une quinzaine de sous-commandes, aide et erreurs cohérentes. |
 | `rpassword` | `pdrive` | Lecture du mot de passe sans écho (connexion SRP uniquement). |
@@ -149,18 +150,27 @@ scan local ────────────────┤                  
   existe déjà, 2501 introuvable, 2511, 5001/5003 version, 8002, 9001 vérification humaine, 9002,
   10013, 200002 quota, 200300/200301, 200501 ; le reste en `Unknown(code)`). Le texte serveur n'est
   jamais interprété.
-- **Liste blanche des routes** : le client refuse localement toute route hors de
-  `auth/v4` (info, auth, 2fa, refresh, déconnexion), `core/v4/users`, `core/v4/addresses`,
-  `core/v4/keys/salts`, `core/v4/keys/all`, `drive/…` **sauf** photos, appareils, invitations,
-  membres, liens publics, et du stockage de blocs (hôtes `*.proton.me` en HTTPS uniquement). Le jeton
-  donne accès au compte entier : cette liste rend impossible par construction un appel Mail,
-  Contacts, Calendrier, paramètres. Il n'existe aucune méthode « vider la corbeille ».
-- **Politique de réessai** : seules les requêtes sans effet (GET, listing par lot en POST de
-  lecture) sont rejouées automatiquement. 429/503 : respect de `Retry-After` (plafonné à 5 min,
-  10 s si absent) ; 5xx, délai dépassé, connexion perdue : backoff exponentiel avec gigue
-  (1 s → 5 min). Une écriture dont la réponse est perdue n'est **jamais** rejouée telle quelle :
-  l'appelant relit l'état et décide (§ 8.2). Limiteur global de débit (seau à jetons, quelques
-  requêtes par seconde, 4 transferts de blocs simultanés au plus).
+- **Liste blanche des routes** (`api::ALLOWED_ROUTES`) : une requête ne s'exprime que par un
+  `Route`, qui ne se construit que depuis la liste ; la correspondance est **exacte**
+  (méthode + chemin, ni préfixe, ni `..`, ni chaîne de requête libre). Aujourd'hui : `auth/v4`
+  (info, auth, 2fa, refresh, déconnexion), `core/v4/users`, `core/v4/addresses`,
+  `core/v4/keys/salts`, `core/v4/keys/all`. Les routes `drive/…` sont ajoutées **une par une** par
+  le ticket qui en a besoin (motif avec segment d'identifiant opaque, décidé au ticket 003), jamais
+  par famille ; ne le seront jamais : photos, appareils, invitations, membres, liens publics,
+  partages (création, suppression), corbeille (vider, supprimer définitivement). Le stockage de
+  blocs (hôtes `*.proton.me` en HTTPS uniquement) aura sa propre garde. Le jeton donne accès au
+  compte entier : cette liste rend impossible par construction un appel Mail, Contacts,
+  Calendrier, paramètres. Il n'existe aucune méthode « vider la corbeille ».
+- Les redirections ne sont jamais suivies (un changement de serveur non relu). Proxy : celui de
+  l'environnement en production, aucun vers `127.0.0.1`.
+- **Politique de réessai** (`NetworkPolicy`, 5 tentatives en production) : seules les requêtes
+  sans effet sont rejouées automatiquement — aujourd'hui les GET ; le listing par lot en POST de
+  lecture recevra un marqueur explicite au ticket 003. 429/503 : respect de `Retry-After` en
+  secondes (plafonné à 5 min, 10 s si absent ou illisible) ; autres 5xx, délai dépassé, connexion
+  perdue : backoff exponentiel avec gigue dans `[d/2, d]` (1 s → 5 min). Une écriture (y compris
+  le rafraîchissement) n'est **jamais** rejouée : l'appelant relit l'état et décide (§ 8.2).
+  Limiteur global de débit (seau à jetons, quelques requêtes par seconde, 4 transferts de blocs
+  simultanés au plus) : **pas encore posé**, prévu au ticket 003 avant les listings par lots.
 - Heure serveur : l'en-tête `Date` des réponses alimente une horloge « serveur » (max observé),
   utilisée pour dater les clés générées (moins 60 s) et les signatures : un client en avance de
   quelques secondes voit ses envois rejetés (200501), constaté par `proton-sdk-rs`.
@@ -169,10 +179,15 @@ scan local ────────────────┤                  
 
 Une session = `{UID, AccessToken, RefreshToken, mot de passe de clés, UserID?, nom d'utilisateur}`.
 
-- 401 → **un seul** rafraîchissement (`POST auth/v4/refresh`, sous verrou), puis rejeu unique.
-  Les refresh tokens sont à usage unique : la nouvelle paire est **persistée avant d'être utilisée**
-  (écriture atomique). Échec du rafraîchissement → session morte, état « déconnecté », plus aucune
-  requête ; jamais de reconnexion automatique (un client qui multiplie les échecs se fait bloquer).
+- 401 → **un seul** rafraîchissement (`POST auth/v4/refresh`, sous verrou, avec `x-pm-uid` seul,
+  sans l'ancien `Authorization`, comme muon), puis rejeu unique. Les refresh tokens sont à usage
+  unique : la nouvelle paire est **persistée avant d'être utilisée** (écriture atomique). Si la
+  sauvegarde échoue, la session reste « à sauvegarder » et **aucune** requête ne part tant qu'une
+  sauvegarde n'a pas réussi. Un fil qui reçoit 401 avec un jeton déjà remplacé rejoue sans
+  rafraîchir. Refus du rafraîchissement (400/401/422, dont 10013) ou 401 juste après → session
+  morte, plus aucune requête ; jamais de reconnexion automatique (un client qui multiplie les échecs
+  se fait bloquer). 429/5xx/réseau, ou 9001, sur le rafraîchissement : jetons conservés, erreur
+  temporaire. 401 avec 10002/10003 (compte supprimé ou désactivé) : pas de rafraîchissement.
 - Port `SessionStore { load, save }` avec trois adaptateurs :
   - **Secret Service** (production) : un seul élément, schéma `pdrive`, attributs
     `{application: "pdrive", account: <nom d'utilisateur>}`, secret = JSON de la session.
@@ -617,7 +632,10 @@ le code :
 | Ne pas lire `~/Backups/proton-drive/` | Aucun code ni test ne référence ce chemin. |
 
 Risque identifié : la session importée a été créée par rclone sous un autre `x-pm-appversion`. On
-ignore si son rafraîchissement sous le nôtre sera accepté (note 04, incertitude 4). Le premier essai
+ignorait si son rafraîchissement sous le nôtre serait accepté (note 04, incertitude 4). **Levé le
+28/11 (ticket 001)** : premier essai réel, `core/v4/users` a répondu 401, le rafraîchissement sous
+`external-drive-pdrive@0.1.0-alpha` a été accepté, la session réécrite, la requête rejouée avec
+succès. Le premier essai
 fait d'abord une **lecture** avec le jeton d'accès existant ; le premier rafraîchissement est observé
 avec soin (et la session réécrite avant toute autre requête). Si le rafraîchissement est refusé, la
 session est peut-être perdue : on s'arrête et on le note, sans réessayer.
@@ -699,8 +717,8 @@ Crypto v2 (à porter quand Proton la publiera dans le SDK).
 
 ## 18. Risques et questions ouvertes
 
-- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : inconnues jusqu'au premier essai réel.
-- **Rafraîchissement de la session importée** sous notre identifiant : voir § 14.
+- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11) ; à revérifier pour les écritures.
+- **Rafraîchissement de la session importée** sous notre identifiant : accepté (§ 14, 28/11).
 - **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
 - **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.
 - **Limites inotify** sur de très grands arbres : repli sur scans périodiques, signalé.

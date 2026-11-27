@@ -1,27 +1,174 @@
 //! Runs the real binary, the way a user or a systemd unit would.
 
-use std::process::Command;
+// Makes the helpers below test code for clippy's `allow-unwrap-in-tests`, like the tests.
+#![cfg(test)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use fake_proton::{FakeProton, FakeUser, IssuedTokens};
+
+fn pdrive() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
+    // Whatever the developer's shell exports must not leak into the tests.
+    command
+        .env_remove("PDRIVE_SESSION_FILE")
+        .env_remove("PDRIVE_API_URL");
+    command
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn fake() -> FakeProton {
+    FakeProton::start(FakeUser {
+        name: "alice".to_owned(),
+        email: "alice@proton.test".to_owned(),
+        used_space: 1_288_490_189,
+        max_space: 536_870_912_000,
+    })
+    .unwrap()
+}
+
+fn write_session_file(directory: &Path, tokens: &IssuedTokens) -> PathBuf {
+    let path = directory.join("session.json");
+    let document = format!(
+        r#"{{"client_uid":"{}","client_access_token":"{}","client_refresh_token":"{}","client_salted_key_pass":"AAAA","username":"alice"}}"#,
+        tokens.uid, tokens.access_token, tokens.refresh_token
+    );
+    std::fs::write(&path, document).unwrap();
+    path
+}
+
+fn assert_no_secret(output: &Output, tokens: &IssuedTokens) {
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    for secret in [&tokens.uid, &tokens.access_token, &tokens.refresh_token] {
+        assert!(!shown.contains(secret.as_str()), "{shown}");
+    }
+}
 
 #[test]
 fn binary_prints_its_version() {
-    let output = Command::new(env!("CARGO_BIN_EXE_pdrive"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let output = pdrive().arg("--version").output().unwrap();
 
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
+        text(&output.stdout),
         format!("pdrive {}\n", env!("CARGO_PKG_VERSION"))
     );
 }
 
 #[test]
 fn binary_exits_with_2_on_unknown_command() {
-    let output = Command::new(env!("CARGO_BIN_EXE_pdrive"))
-        .arg("frobnicate")
+    let output = pdrive().arg("frobnicate").output().unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn whoami_shows_the_account_and_its_storage() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+    fake.expire_access_tokens();
+
+    let output = pdrive()
+        .args(["whoami", "--session-file"])
+        .arg(&path)
+        .env("PDRIVE_API_URL", fake.base_url())
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(2));
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "Logged in as alice\nUsed 1.2 GiB of 500 GiB\n"
+    );
+    assert_no_secret(&output, &tokens);
+    let fresh = fake.tokens(&tokens.uid).unwrap();
+    assert!(text(&std::fs::read(&path).unwrap()).contains(&fresh.refresh_token));
+    assert_no_secret(&output, &fresh);
+}
+
+#[test]
+fn whoami_reads_the_session_file_from_the_environment() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = pdrive()
+        .arg("whoami")
+        .env("PDRIVE_SESSION_FILE", &path)
+        .env("PDRIVE_API_URL", fake.base_url())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).starts_with("Logged in as alice\n"));
+}
+
+#[test]
+fn whoami_without_a_session_fails_with_a_clear_message() {
+    let output = pdrive().arg("whoami").output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("--session-file"));
+}
+
+#[test]
+fn whoami_refuses_an_api_override_that_is_not_the_loopback() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = pdrive()
+        .args(["whoami", "--session-file"])
+        .arg(&path)
+        .env("PDRIVE_API_URL", "https://drive-api.example.com/")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("127.0.0.1"));
+    assert_no_secret(&output, &tokens);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn whoami_reports_an_expired_session_without_secrets() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let mut stale = tokens.clone();
+    stale.refresh_token = "already-consumed".to_owned();
+    let path = write_session_file(directory.path(), &stale);
+    fake.expire_access_tokens();
+
+    let output = pdrive()
+        .args(["whoami", "--session-file"])
+        .arg(&path)
+        .env("PDRIVE_API_URL", fake.base_url())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("Sign in again"));
+    assert_no_secret(&output, &tokens);
+    assert!(!text(&output.stderr).contains("already-consumed"));
+}
+
+#[test]
+fn whoami_help_states_the_client_is_unofficial() {
+    let output = pdrive().args(["whoami", "--help"]).output().unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        text(&output.stdout)
+            .contains("This is a third-party application not officially supported by Proton.")
+    );
 }

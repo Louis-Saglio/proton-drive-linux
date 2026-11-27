@@ -6,5 +6,27 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# Client HTTPS bloquant et minimal (pas de runtime async) ; rustls + racines webpki embarquées,
+# pour ne dépendre ni d'OpenSSL ni du magasin de certificats de la machine. Sans `gzip` : les
+# réponses JSON de l'API sont petites, et une dépendance de moins.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# JSON de l'API et du fichier de session importée.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Le mot de passe de clés est stocké en base64 standard dans le fichier de session (format rclone).
+base64 = "0.22"
+# Effacement des secrets à la libération, garanti contre l'optimiseur sans `unsafe` de notre côté
+# (déjà présent dans l'arbre via rustls).
+zeroize = "1"
+# Un type d'erreur dédié par fonction faillible, sans répéter `Display`/`Error` à la main.
+thiserror = "2"
+
+[dev-dependencies]
+# Faux serveur Proton : les tests parlent HTTP pour de vrai, jamais au vrai serveur.
+fake-proton = { path = "../fake-proton" }
+# Dossiers temporaires pour le fichier de session des tests.
+tempfile = "3"
+
 [lints]
 workspace = true

@@ -1,0 +1,82 @@
+//! Helpers shared by the integration tests against the fake server.
+
+// Makes these helpers test code for clippy's `allow-unwrap-in-tests`, like the tests.
+#![cfg(test)]
+#![allow(dead_code, reason = "each test crate uses its own subset")]
+
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fake_proton::{FakeProton, FakeUser, IssuedTokens};
+use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
+use pdrive_proton::session::{
+    AccessToken, AuthenticatedClient, KeyPassphrase, MemorySessionStore, RefreshToken, Session, Uid,
+};
+
+/// Base64 of 31 bytes, the size of a real key passphrase.
+pub const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
+
+pub fn fake() -> FakeProton {
+    FakeProton::start(FakeUser {
+        name: "alice".to_owned(),
+        email: "alice@proton.test".to_owned(),
+        used_space: 1_288_490_189,
+        max_space: 536_870_912_000,
+    })
+    .unwrap()
+}
+
+/// Short delays so that retry tests run in milliseconds.
+pub fn fast_policy() -> NetworkPolicy {
+    NetworkPolicy {
+        max_attempts: NonZeroU32::new(3).unwrap(),
+        backoff_base: Duration::from_millis(10),
+        backoff_cap: Duration::from_millis(50),
+        default_retry_after: Duration::from_millis(10),
+        retry_after_cap: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(5),
+    }
+}
+
+pub fn api(fake: &FakeProton, policy: NetworkPolicy) -> ApiClient {
+    ApiClient::new(ApiBase::loopback(fake.base_url()).unwrap(), policy)
+}
+
+pub fn session(tokens: &IssuedTokens) -> Session {
+    Session::new(
+        Uid::new(tokens.uid.clone()),
+        AccessToken::new(tokens.access_token.clone()),
+        RefreshToken::new(tokens.refresh_token.clone()),
+        KeyPassphrase::new(b"salted-key-pass-of-thirty-one-b".to_vec()),
+    )
+}
+
+pub fn memory_client(
+    fake: &FakeProton,
+    policy: NetworkPolicy,
+) -> (AuthenticatedClient, MemorySessionStore, IssuedTokens) {
+    let tokens = fake.open_session();
+    let store = MemorySessionStore::new(session(&tokens));
+    let client = AuthenticatedClient::new(api(fake, policy), Box::new(store.clone())).unwrap();
+    (client, store, tokens)
+}
+
+/// Writes a session file in rclone's format, with fields pdrive does not know about.
+pub fn write_session_file(directory: &Path, tokens: &IssuedTokens) -> PathBuf {
+    let path = directory.join("live-session.json");
+    let document = serde_json::json!({
+        "client_uid": tokens.uid,
+        "client_access_token": tokens.access_token,
+        "client_refresh_token": tokens.refresh_token,
+        "client_salted_key_pass": KEY_PASSPHRASE_BASE64,
+        "username": "alice",
+        "written_by": { "tool": "hermes", "notes": [1, 2, 3] },
+    });
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    path
+}
+
+pub fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}

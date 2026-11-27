@@ -5,3 +5,7 @@
 //! change in Proton's API or cryptographic model stays confined here.
 //!
 //! See `ARCHITECTURE.md` at the repository root.
+
+pub mod account;
+pub mod api;
+pub mod session;

@@ -6,5 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+pdrive-proton = { path = "../proton" }
+# Une quinzaine de sous-commandes à terme : aide, erreurs d'usage et options cohérentes sans
+# analyseur maison.
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+# Faux serveur Proton pour les tests de bout en bout du binaire.
+fake-proton = { path = "../fake-proton" }
+# Dossiers temporaires pour le fichier de session des tests.
+tempfile = "3"
+
 [lints]
 workspace = true

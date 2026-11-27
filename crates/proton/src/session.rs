@@ -1,0 +1,684 @@
+//! Session: tokens, their storage, and the single refresh on 401.
+//!
+//! Proton rotates refresh tokens: each refresh consumes the current one. A new pair that is not
+//! persisted before it is used is a lost session, so the authenticated client saves every new
+//! pair before sending anything else, and refuses to send while a save is pending.
+
+use std::fmt;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::api::{ApiClient, ApiCode, Auth, Route, SendError};
+
+/// Session identifier (`UID`). Not a credential on its own, but it names the session in the
+/// account's session list: kept out of logs like the tokens.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Uid(String);
+
+impl Uid {
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Uid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Uid(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken(Zeroizing<String>);
+
+impl AccessToken {
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AccessToken(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefreshToken(Zeroizing<String>);
+
+impl RefreshToken {
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RefreshToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RefreshToken(<redacted>)")
+    }
+}
+
+/// The key passphrase ("salted key pass"): unlocks every user key. As sensitive as the keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyPassphrase(Zeroizing<Vec<u8>>);
+
+impl KeyPassphrase {
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub(crate) fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for KeyPassphrase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("KeyPassphrase(<redacted>)")
+    }
+}
+
+/// An authenticated Proton session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    uid: Uid,
+    access_token: AccessToken,
+    refresh_token: RefreshToken,
+    key_passphrase: KeyPassphrase,
+}
+
+impl Session {
+    #[must_use]
+    pub fn new(
+        uid: Uid,
+        access_token: AccessToken,
+        refresh_token: RefreshToken,
+        key_passphrase: KeyPassphrase,
+    ) -> Self {
+        Self {
+            uid,
+            access_token,
+            refresh_token,
+            key_passphrase,
+        }
+    }
+
+    #[must_use]
+    pub fn uid(&self) -> &Uid {
+        &self.uid
+    }
+
+    #[must_use]
+    pub fn access_token(&self) -> &AccessToken {
+        &self.access_token
+    }
+
+    #[must_use]
+    pub fn refresh_token(&self) -> &RefreshToken {
+        &self.refresh_token
+    }
+
+    #[must_use]
+    pub fn key_passphrase(&self) -> &KeyPassphrase {
+        &self.key_passphrase
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct LoadSessionError(pub Box<dyn std::error::Error + Send + Sync>);
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct SaveSessionError(pub Box<dyn std::error::Error + Send + Sync>);
+
+/// Where the session lives between runs. Production: the Secret Service; real-account tests:
+/// the imported session file; unit tests: memory.
+pub trait SessionStore: Send {
+    fn load(&mut self) -> Result<Session, LoadSessionError>;
+
+    /// Must be durable when it returns `Ok`: the previous refresh token is already consumed.
+    fn save(&mut self, session: &Session) -> Result<(), SaveSessionError>;
+}
+
+/// In-memory store, for tests. Clones share the same session, so a test can keep one and look
+/// at what the client saved.
+#[derive(Debug, Clone)]
+pub struct MemorySessionStore {
+    session: std::sync::Arc<Mutex<Session>>,
+}
+
+impl MemorySessionStore {
+    #[must_use]
+    pub fn new(session: Session) -> Self {
+        Self {
+            session: std::sync::Arc::new(Mutex::new(session)),
+        }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Session {
+        self.session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl SessionStore for MemorySessionStore {
+    fn load(&mut self) -> Result<Session, LoadSessionError> {
+        Ok(self.current())
+    }
+
+    fn save(&mut self, session: &Session) -> Result<(), SaveSessionError> {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session.clone();
+        Ok(())
+    }
+}
+
+const FIELD_UID: &str = "client_uid";
+const FIELD_ACCESS_TOKEN: &str = "client_access_token";
+const FIELD_REFRESH_TOKEN: &str = "client_refresh_token";
+const FIELD_KEY_PASSPHRASE: &str = "client_salted_key_pass";
+
+/// The imported session file, in the format of go-proton-api and rclone's Proton Drive backend.
+///
+/// Holds an exclusive `flock` on the file's directory for its whole life: a second process
+/// using the same session could refresh it behind our back and make us lose it. Locking the
+/// directory rather than the file survives our own atomic `rename`, and creates nothing.
+pub struct FileSessionStore {
+    path: PathBuf,
+    /// Open handle whose `flock` is the lock; also the handle we `fsync` after a rename.
+    directory: File,
+    /// The whole JSON object, so that fields we do not know survive a rewrite.
+    document: serde_json::Map<String, serde_json::Value>,
+    session: Session,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenSessionFileError {
+    #[error("cannot open the directory of the session file {path}: {source}")]
+    OpenDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "another pdrive process is using the session in {path}; stop it first (two processes \
+         refreshing one session lose it)"
+    )]
+    AlreadyLocked { path: PathBuf },
+    #[error("cannot lock the directory of the session file {path}: {source}")]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot read the session file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    // The parser's message gives a position, never the content.
+    #[error("the session file {path} is not valid JSON ({source})")]
+    NotJson {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("the session file {path} is not a JSON object")]
+    NotAnObject { path: PathBuf },
+    #[error("the session file {path} has no text field `{field}`")]
+    MissingField { path: PathBuf, field: &'static str },
+    #[error("the field `{FIELD_KEY_PASSPHRASE}` of the session file {path} is not standard base64")]
+    KeyPassphraseNotBase64 { path: PathBuf },
+}
+
+impl FileSessionStore {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, OpenSessionFileError> {
+        let path = path.into();
+        let directory_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let directory =
+            File::open(&directory_path).map_err(|source| OpenSessionFileError::OpenDirectory {
+                path: directory_path.clone(),
+                source,
+            })?;
+        match directory.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(OpenSessionFileError::AlreadyLocked { path });
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(OpenSessionFileError::Lock { path, source });
+            }
+        }
+        let text =
+            Zeroizing::new(
+                std::fs::read(&path).map_err(|source| OpenSessionFileError::Read {
+                    path: path.clone(),
+                    source,
+                })?,
+            );
+        let value: serde_json::Value =
+            serde_json::from_slice(&text).map_err(|source| OpenSessionFileError::NotJson {
+                path: path.clone(),
+                source,
+            })?;
+        let serde_json::Value::Object(document) = value else {
+            return Err(OpenSessionFileError::NotAnObject { path });
+        };
+        let text_field = |field: &'static str| match document.get(field) {
+            Some(serde_json::Value::String(text)) if !text.is_empty() => Ok(text.clone()),
+            _ => Err(OpenSessionFileError::MissingField {
+                path: path.clone(),
+                field,
+            }),
+        };
+        let uid = Uid::new(text_field(FIELD_UID)?);
+        let access_token = AccessToken::new(text_field(FIELD_ACCESS_TOKEN)?);
+        let refresh_token = RefreshToken::new(text_field(FIELD_REFRESH_TOKEN)?);
+        let encoded_passphrase = Zeroizing::new(text_field(FIELD_KEY_PASSPHRASE)?);
+        // Canonical padding is required, so re-encoding on save rewrites the very same text.
+        let key_passphrase =
+            KeyPassphrase::new(BASE64.decode(encoded_passphrase.as_bytes()).map_err(|_| {
+                OpenSessionFileError::KeyPassphraseNotBase64 { path: path.clone() }
+            })?);
+        let session = Session::new(uid, access_token, refresh_token, key_passphrase);
+        Ok(Self {
+            path,
+            directory,
+            document,
+            session,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteSessionFileError {
+    #[error("cannot write the temporary session file {path}: {source}")]
+    Temporary {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot replace the session file {path}: {source}")]
+    Rename {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot flush the directory of the session file {path}: {source}")]
+    SyncDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl SessionStore for FileSessionStore {
+    fn load(&mut self) -> Result<Session, LoadSessionError> {
+        Ok(self.session.clone())
+    }
+
+    fn save(&mut self, session: &Session) -> Result<(), SaveSessionError> {
+        let mut document = self.document.clone();
+        let mut set = |field: &str, value: String| {
+            document.insert(field.to_owned(), serde_json::Value::String(value));
+        };
+        set(FIELD_UID, session.uid.expose().to_owned());
+        set(FIELD_ACCESS_TOKEN, session.access_token.expose().to_owned());
+        set(
+            FIELD_REFRESH_TOKEN,
+            session.refresh_token.expose().to_owned(),
+        );
+        set(
+            FIELD_KEY_PASSPHRASE,
+            BASE64.encode(session.key_passphrase.expose()),
+        );
+        let mut bytes = Zeroizing::new(
+            serde_json::to_vec_pretty(&document)
+                .map_err(|error| SaveSessionError(Box::new(error)))?,
+        );
+        bytes.push(b'\n');
+        write_atomically(&self.directory, &self.path, &bytes)
+            .map_err(|error| SaveSessionError(Box::new(error)))?;
+        self.document = document;
+        self.session = session.clone();
+        Ok(())
+    }
+}
+
+/// Replaces `path` so that a crash at any point leaves either the old or the new content, never
+/// a mix: temporary file in the same directory (same filesystem), `fsync`, `rename`, `fsync` of
+/// the directory so the rename itself is durable.
+fn write_atomically(
+    directory: &File,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteSessionFileError> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = path.with_file_name(format!(".{file_name}.pdrive-tmp"));
+    let temporary_error = |source| WriteSessionFileError::Temporary {
+        path: temporary.clone(),
+        source,
+    };
+    // We hold the directory lock: a leftover temporary file can only come from a crashed run.
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(temporary_error(error)),
+    }
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        // The umask could only remove bits, but never trust it for a secret.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        // Best effort: the leftover would be removed by the next save anyway.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(temporary_error(error));
+    }
+    if let Err(source) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(WriteSessionFileError::Rename {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    directory
+        .sync_all()
+        .map_err(|source| WriteSessionFileError::SyncDirectory {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Whether the session in memory is also in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Persistence {
+    Saved,
+    /// A refresh succeeded but saving failed: nothing is sent until a save succeeds.
+    Pending,
+}
+
+enum State {
+    Live {
+        session: Session,
+        persistence: Persistence,
+    },
+    /// Refresh refused or 401 right after a refresh: no request is ever sent again.
+    Expired,
+}
+
+struct Inner {
+    store: Box<dyn SessionStore>,
+    state: State,
+    refreshes: u32,
+}
+
+/// Client for authenticated requests: adds the session headers and handles 401.
+pub struct AuthenticatedClient {
+    api: ApiClient,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot load the session: {0}")]
+pub struct NewClientError(#[source] LoadSessionError);
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error("the Proton session has expired or was revoked; sign in again")]
+    SessionExpired,
+    #[error("the Proton account is deleted or disabled ({0})")]
+    AccountUnavailable(crate::api::ApiFailure),
+    #[error("the Proton session needs a refresh that cannot be done right now: {0}")]
+    RefreshUnavailable(#[source] SendError),
+    #[error(
+        "Proton accepted the session refresh but its answer is unreadable; the session is \
+         probably lost"
+    )]
+    RefreshResponseUnreadable,
+    #[error("the refreshed session could not be saved, nothing will be sent until it is: {0}")]
+    SaveSession(#[source] SaveSessionError),
+    #[error(transparent)]
+    Send(SendError),
+}
+
+/// Owned copy of what authenticates one request, so the lock is not held while it is in flight.
+struct Credentials {
+    uid: Uid,
+    access_token: AccessToken,
+}
+
+impl Credentials {
+    fn auth(&self) -> Auth<'_> {
+        Auth::Bearer {
+            uid: self.uid.expose(),
+            access_token: self.access_token.expose(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RefreshRequest<'a> {
+    response_type: &'static str,
+    grant_type: &'static str,
+    refresh_token: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RefreshResponse {
+    access_token: String,
+    refresh_token: String,
+}
+
+impl AuthenticatedClient {
+    pub fn new(api: ApiClient, mut store: Box<dyn SessionStore>) -> Result<Self, NewClientError> {
+        let session = store.load().map_err(NewClientError)?;
+        Ok(Self {
+            api,
+            inner: Mutex::new(Inner {
+                store,
+                state: State::Live {
+                    session,
+                    persistence: Persistence::Saved,
+                },
+                refreshes: 0,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn api(&self) -> &ApiClient {
+        &self.api
+    }
+
+    /// Number of successful refreshes since the client was created.
+    #[must_use]
+    pub fn refreshes(&self) -> u32 {
+        self.lock().refreshes
+    }
+
+    /// Sends an authenticated request; on 401, refreshes the session once (saving the new
+    /// tokens first) and replays the request once.
+    pub fn request(&self, route: &Route, body: Option<&[u8]>) -> Result<Vec<u8>, RequestError> {
+        let used = self.credentials()?;
+        let failure = match self.api.send(route, body, used.auth()) {
+            Err(SendError::Api { failure, .. }) if failure.status == 401 => failure,
+            other => return other.map_err(RequestError::Send),
+        };
+        let fresh = self.recover(&used, failure)?;
+        match self.api.send(route, body, fresh.auth()) {
+            Err(SendError::Api { failure, .. }) if failure.status == 401 => {
+                self.lock().state = State::Expired;
+                Err(RequestError::SessionExpired)
+            }
+            other => other.map_err(RequestError::Send),
+        }
+    }
+
+    // Every update of `Inner` is a single assignment, so even a panic elsewhere while the lock
+    // was held cannot leave it half-written: recovering from poisoning is sound.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn credentials(&self) -> Result<Credentials, RequestError> {
+        let mut inner = self.lock();
+        let Inner { store, state, .. } = &mut *inner;
+        match state {
+            State::Expired => Err(RequestError::SessionExpired),
+            State::Live {
+                session,
+                persistence,
+            } => {
+                if *persistence == Persistence::Pending {
+                    store.save(session).map_err(RequestError::SaveSession)?;
+                    *persistence = Persistence::Saved;
+                }
+                Ok(Credentials {
+                    uid: session.uid.clone(),
+                    access_token: session.access_token.clone(),
+                })
+            }
+        }
+    }
+
+    /// Handles a 401 received with `used`. Holds the lock throughout, so that two threads
+    /// never refresh at once: the second one finds the token already replaced and replays.
+    fn recover(
+        &self,
+        used: &Credentials,
+        failure: crate::api::ApiFailure,
+    ) -> Result<Credentials, RequestError> {
+        let mut inner = self.lock();
+        if matches!(
+            failure.code,
+            Some(ApiCode::AccountDeleted | ApiCode::AccountDisabled)
+        ) {
+            inner.state = State::Expired;
+            return Err(RequestError::AccountUnavailable(failure));
+        }
+        let Inner { store, state, .. } = &mut *inner;
+        let session = match state {
+            State::Expired => return Err(RequestError::SessionExpired),
+            State::Live {
+                session,
+                persistence,
+            } => {
+                if *persistence == Persistence::Pending {
+                    store.save(session).map_err(RequestError::SaveSession)?;
+                    *persistence = Persistence::Saved;
+                }
+                session.clone()
+            }
+        };
+        if session.access_token != used.access_token {
+            return Ok(Credentials {
+                uid: session.uid,
+                access_token: session.access_token,
+            });
+        }
+        let request = Zeroizing::new(
+            serde_json::to_vec(&RefreshRequest {
+                response_type: "token",
+                grant_type: "refresh_token",
+                refresh_token: session.refresh_token.expose(),
+            })
+            .map_err(|_| RequestError::RefreshResponseUnreadable)?,
+        );
+        let response = match self.api.send(
+            &Route::REFRESH,
+            Some(&request),
+            Auth::Uid(session.uid.expose()),
+        ) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            // A challenge says nothing about the tokens: keep them, let the user decide.
+            Err(SendError::Api { failure, attempts })
+                if failure.code == Some(ApiCode::HumanVerificationRequired) =>
+            {
+                return Err(RequestError::RefreshUnavailable(SendError::Api {
+                    failure,
+                    attempts,
+                }));
+            }
+            // Invalid or already consumed refresh token: the session is gone for good.
+            Err(SendError::Api { failure, .. }) if matches!(failure.status, 400 | 401 | 422) => {
+                inner.state = State::Expired;
+                return Err(RequestError::SessionExpired);
+            }
+            // Throttled, server or network trouble: the refresh token may still be valid.
+            Err(error) => return Err(RequestError::RefreshUnavailable(error)),
+        };
+        let Ok(tokens) = serde_json::from_slice::<RefreshResponse>(&response) else {
+            inner.state = State::Expired;
+            return Err(RequestError::RefreshResponseUnreadable);
+        };
+        let refreshed = Session {
+            access_token: AccessToken::new(tokens.access_token),
+            refresh_token: RefreshToken::new(tokens.refresh_token),
+            ..session
+        };
+        inner.refreshes = inner.refreshes.saturating_add(1);
+        let saved = inner.store.save(&refreshed);
+        let persistence = if saved.is_ok() {
+            Persistence::Saved
+        } else {
+            Persistence::Pending
+        };
+        let credentials = Credentials {
+            uid: refreshed.uid.clone(),
+            access_token: refreshed.access_token.clone(),
+        };
+        inner.state = State::Live {
+            session: refreshed,
+            persistence,
+        };
+        saved.map_err(RequestError::SaveSession)?;
+        Ok(credentials)
+    }
+}

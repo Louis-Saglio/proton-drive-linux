@@ -59,3 +59,13 @@ primaire utilisée pour signer.
 ## Hors périmètre
 
 Clés de partage et de nœuds (003), SRP (020).
+
+## Hérité du ticket 001
+
+- `core/v4/addresses` est déjà dans la liste blanche (`api::ALLOWED_ROUTES`) ; ajouter une
+  constante `Route::ADDRESSES` comme `Route::USERS`.
+- Le mot de passe de clés est déjà décodé (base64 standard canonique) dans
+  `session::KeyPassphrase` (`expose()` en `pub(crate)`), effacé à la libération.
+- `account::fetch_user_info` ne lit que `Name`/`Email`/`UsedSpace`/`MaxSpace` : y ajouter `Keys`.
+- L'heure serveur est disponible par `ApiClient::server_time()` (max des en-têtes `Date`).
+- Le faux serveur sert un seul compte (`FakeUser`) ; l'étendre aux clés et adresses.

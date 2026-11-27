@@ -58,3 +58,15 @@ signatures. Aucun contenu de fichier n'est téléchargé.
 ## Hors périmètre
 
 Écritures, téléchargement, événements. L'essai réel de cette couche est le ticket 004.
+
+## Hérité du ticket 001
+
+- La liste blanche des routes est **exacte** (`api::ALLOWED_ROUTES`, ARCHITECTURE § 4.1) : ajouter
+  ici chaque route Drive lue, avec un motif `{id}` qui n'accepte qu'un segment d'identifiant opaque
+  (`[A-Za-z0-9_=-]+`), et les paramètres de requête (`Page`, `PageSize`, `AnchorID`…) par un
+  champ typé du `Route`, jamais par concaténation libre. Tests : un `{id}` contenant `/`, `..`,
+  `?` ou vide est refusé.
+- Seuls les GET sont rejoués aujourd'hui : `POST drive/v2/volumes/{v}/links` (lecture par lots)
+  doit être marqué explicitement « sans effet, rejouable ».
+- Poser ici le limiteur global de débit (seau à jetons, ARCHITECTURE § 4.1), avant les listings
+  par lots : il n'existe pas encore.
