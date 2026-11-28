@@ -52,10 +52,10 @@ un ticket n'ajoute que celles dont il a besoin) :
 | `sha2`, `sha1`, `hmac` (RustCrypto) | `pdrive-proton`, `pdrive` | SHA-256 des blocs et du manifeste, SHA-1 du contenu (digest Proton), HMAC-SHA256 des noms. |
 | `base64` | `pdrive-proton` | Encodages de l'API ; mot de passe de clés du fichier de session importée. |
 | `zeroize` | `pdrive-proton` | Effacement des secrets (jetons, mot de passe de clés) à la libération, sans `unsafe` chez nous ; déjà dans l'arbre via rustls. |
-| `getrandom` | `pdrive-proton` | Phrases secrètes aléatoires (32 octets) et identifiants. |
+| `getrandom` | `pdrive-proton`, `pdrive` | Phrases secrètes aléatoires (32 octets) et identifiants ; marqueur `.pdrive/root-id` (ticket 012). |
 | `serde`, `serde_json` | partout sauf `engine` | JSON de l'API, IPC, fichier de session importée. |
 | `ureq` (3.x, rustls) | `pdrive-proton` | Client HTTPS bloquant, minimal ; pas de runtime. |
-| `rusqlite` (`bundled`) | `pdrive` | Base d'état transactionnelle (WAL, `synchronous=FULL`). `bundled` : même SQLite en test et en production. |
+| `rusqlite` (0.43, `bundled`, sans fonctionnalité par défaut) | `pdrive` | Base d'état transactionnelle (WAL, `synchronous=FULL`). `bundled` : même SQLite en test et en production. |
 | `inotify` | `pdrive` | Fine enveloppe sûre de l'API inotify du noyau (plutôt que `notify`, abstraction multiplateforme inutile ici). |
 | `rustix` | `pdrive` | Appels système sans `unsafe` : `renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)`, `SO_PEERCRED`. (`flock` et `fsync` de répertoire viennent de la bibliothèque standard : `File::try_lock` depuis Rust 1.89, `File::sync_all` sur un dossier ouvert.) |
 | `keyring-core` + `dbus-secret-service-keyring-store` | `pdrive` | Secret Service synchrone (libdbus présente sur la machine). À confirmer dans le ticket de connexion ; repli possible : `zbus` en mode bloquant. |
@@ -65,7 +65,7 @@ un ticket n'ajoute que celles dont il a besoin) :
 | `proptest` (dev) | `engine`, `pdrive` | Tests de propriétés à graine. |
 | `tempfile` (dev) | `pdrive`, `pdrive-proton` | Dossiers temporaires de test. |
 | `tiny_http` | `fake-proton` (tests seulement) | Serveur HTTP synchrone minimal pour le faux serveur Proton. |
-| `peak_alloc` (dev) | `pdrive-proton` | Allocateur global de test qui compte les octets vivants du tas et leur pic (ticket 007) : bornes mémoire des transferts mesurées en octets, déterministes ; l'écrire nous-mêmes demanderait `unsafe`. |
+| `peak_alloc` (dev) | `pdrive-proton`, `pdrive` | Allocateur global de test qui compte les octets vivants du tas et leur pic (ticket 007) : bornes mémoire des transferts mesurées en octets, déterministes ; l'écrire nous-mêmes demanderait `unsafe`. |
 
 Refusés : `jiff` (prévu en phase 0 pour les dates RFC 3339 des attributs étendus ; le ticket 003
 les lit avec une centaine de lignes d'arithmétique entière, `pdrive-proton/src/time.rs` et
@@ -557,16 +557,44 @@ un bloc à la fois par transfert : ≈ 20 Mio de tas au pic, envoi comme téléc
 SQLite dans `$XDG_STATE_HOME/pdrive/state.db` (mode 0600), WAL, `synchronous=FULL`, un seul
 écrivain (le fil de contrôle du démon), verrou d'instance `flock` sur
 `$XDG_STATE_HOME/pdrive/lock`. Aucune migration tant que rien n'est publié : un changement de schéma
-recrée la base (et donc impose une resynchronisation par fusion, sans suppression).
+change `SCHEMA_VERSION`, et une base d'une autre version est **refusée** (erreur qui demande
+`pdrive reset`), jamais recréée en silence (B216) ; `reset` impose alors une resynchronisation par
+fusion, sans suppression.
+
+Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
+
+- Ouverture : dossier 0700, verrou `flock` non bloquant (`File::try_lock`) pris **avant** la base
+  (une seconde instance échoue aussitôt : `Locked`), fichier créé 0600 par nous avant que SQLite
+  ne l'ouvre (ses `-wal`/`-shm` prennent ce mode), puis, en **lecture seule** d'abord :
+  `application_id` (`0x70647276`, « pdrv ») et `user_version` (= `SCHEMA_VERSION`, 1). Fichier
+  vide → schéma créé dans une transaction ; autre version → `SchemaMismatch` ; autre application
+  → `NotPdrive` ; fichier illisible ou `PRAGMA quick_check` différent de `ok` → `Damaged`. Dans
+  ces trois cas la base reste octet pour octet ce qu'elle était (testé). Puis `journal_mode=WAL`,
+  `synchronous=FULL`, `foreign_keys=ON`, chacun relu (refus explicite sinon).
+- Écritures uniquement par `StateTransaction` (`BEGIN IMMEDIATE`) ; abandonnée sans `commit`, elle
+  n'écrit rien. Lectures (`load_*`) validées entièrement : identifiants Proton revalidés comme
+  ceux du serveur, `synced` reconstruit par `SyncedTree::new` (un état incohérent est une erreur,
+  jamais réparé).
+- Contraintes dans le schéma (tables `STRICT`) : une forme de ligne par sorte (dossier ; fichier
+  lié ; fichier mis de côté), place unique (`coalesce(parent_id, 0), name`), lien unique,
+  identité unique entre dossiers, parent existant (clé étrangère **différée** : les lignes d'un
+  dossier mis à la corbeille s'effacent dans n'importe quel ordre, vérifiées au `commit`).
+  `AUTOINCREMENT` : un identifiant de ligne n'est jamais réutilisé (une intention qui nomme une
+  ligne effacée entre-temps ne peut pas en désigner une autre). Device, inode et tailles (`u64`)
+  sont stockés bit pour bit dans des entiers signés.
+- Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
+  `intent_local`, `intent_remote`). Les autres arrivent avec le ticket qui les remplit, en
+  incrémentant `SCHEMA_VERSION` : `audit` (013), `retry` (014), `remote_dirty` et `folder_scan`
+  (015), `exclusion` (019) — leur forme dépend de décisions de ces tickets.
 
 | Table | Contenu |
 | --- | --- |
 | `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
 | `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). L'identité locale est unique entre dossiers, et un dossier ne partage la sienne avec aucun fichier ; deux fichiers peuvent la partager (les liens d'un fichier à liens multiples, synchronisés par chemin, une ligne chacun : ticket 011) — pas d'index `UNIQUE` sur `(dev, ino)`. |
-| `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `state` (actif/corbeille), `name` (ou erreur de déchiffrement), `revision_id`, `previous_revision_id`, `size`, `sha1`, `seen_generation`, `absent_strikes`. Aucun chemin stocké. |
-| `volume_state` | curseur d'événements, mode (`Bootstrap`/`Steady`/`Resync`/`Stopped(raison)`), génération. |
-| `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). |
-| `intent` | journal des effets de bord en cours (§ 9). |
+| `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `presence` (`active`, ou le verdict qui l'en a sorti : `trashed`, `left_scope`, `confirmed_absent` — la preuve `RemoteGone` du moteur, gardée tant qu'une ligne `synced` nomme le nœud), `name` (le nom déchiffré tel quel, même inapplicable ; `NULL` = indéchiffrable), pour un dossier `listing` (`complete`/`unknown` + raison), pour un fichier `revision_id`, `previous_revision_id`, `size`, `sha1` (absents sans xattr), `seen_generation`, `absent_strikes`. Aucun chemin stocké. `state::remote_observation(racine, miroir)` en fait l'observation du moteur (fonction pure). |
+| `volume_state` | curseur d'événements (`NULL` avant l'amorçage), mode (`Bootstrap`/`Steady`/`Resync`, le `RemoteMode` du moteur ; un arrêt est un état du démon, pas du miroir), génération. |
+| `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). Ticket 015. |
+| `intent` | journal des effets de bord en cours (§ 9) : la sorte d'action (`upload`, …, `conflict_copy`), les chemins locaux à rescanner (`intent_local`, ordonnés) et les liens distants à relire (`intent_remote`, complétés par `add_intent_link` dès qu'un lien est connu, le brouillon d'un envoi) ; pour un renommage en copie de conflit, le chemin de la copie, l'identité attendue et la ligne mise de côté (pas une clé étrangère : la ligne peut avoir disparu à la reprise). |
 | `exclusion` | dossiers exclus (synchronisation sélective) : `link_id`, chemin, état (`Active`, `RemovingLocal`). |
 | `retry` | échecs par élément : tentatives, prochaine échéance, dernière erreur. |
 | `audit` | une ligne par action destructrice ou de conflit : date, action, chemin, cause. Conservée 90 jours. |
@@ -575,7 +603,9 @@ Les noms de fichiers sont en clair dans la base, comme ils le sont sur le disque
 les clés n'y sont jamais.
 
 L'observation locale (arbre scanné) est en mémoire : environ 200 octets par entrée, soit 20 Mio pour
-100 000 fichiers. Elle est reconstruite au démarrage par un scan complet.
+100 000 fichiers. Elle est reconstruite au démarrage par un scan complet. Mesuré au ticket 012
+(`tests/scan_large.rs`, build de test non optimisé) : 50 000 fichiers en 0,2 s, 148 octets par
+entrée gardés (7,1 Mio), pic de 13,1 Mio pendant le scan.
 
 ---
 
@@ -813,6 +843,36 @@ de périmètre, lecture périmée → replanifier, brouillon → replanifier, in
   d'événement), après un débordement inotify (`IN_Q_OVERFLOW`), et toutes les 6 heures par sécurité
   (lecture des métadonnées seulement ; hachage seulement des fichiers dont `(size, mtime_ns)` a
   changé).
+- Posé au ticket 012 (`crates/pdrive/src/local/scan.rs`, `scan(racine, HashPolicy)`) : par
+  descripteurs (`openat(O_NOFOLLOW | O_DIRECTORY)` relatif au parent, `statx` sans suivre les
+  liens, `rustix`), jamais un lien suivi ni un montage traversé (autre `dev`, ou
+  `STATX_ATTR_MOUNT_ROOT` pour un montage lié du même système de fichiers). Chaque entrée : type,
+  `dev`/`ino`, `nlink` (`> 1` → `HardLinks::Multiple`), taille, `mtime` à la nanoseconde ; le
+  `ctime` sert aux contrôles (pas au moteur). **Un instantané ou rien** : un dossier n'est retenu
+  que s'il n'a pas changé pendant sa lecture (identité, `mtime`, `ctime` identiques avant et
+  après, aucune entrée disparue entre `getdents` et `statx` ; relu jusqu'à 3 fois), et quand tout
+  l'arbre est lu, **chaque dossier est réexaminé** et doit être encore tel qu'il a été lu. Sans
+  ce contrôle final, un fichier déplacé pendant le scan d'un dossier pas encore lu vers un dossier
+  déjà lu ne serait dans aucune des deux listes, et se lirait comme supprimé (prouvé par un test
+  de course qui tue le mutant). Un inode vu deux fois, un dossier disparu ou remplacé avant son
+  ouverture : même verdict. L'arbre est alors reparcouru (3 fois au plus, hachages gardés en
+  cache) puis le scan échoue (`ScanError::KeptChanging`) : jamais d'observation déchirée ;
+  l'appelant réessaie plus tard. Dossier illisible (droits, E/S, trop de descripteurs) →
+  `Unknown(raison)` pour son sous-arbre seulement ; racine illisible, absente ou qui n'est pas un
+  dossier → erreur. SHA-1 en flux (tampon de 1 Mio) seulement pour un fichier dont la signature
+  diffère de celle de `synced` pour le même inode, ou demandé par le plan précédent (par chemin),
+  et seulement s'il n'a pas changé pendant la lecture (identité, taille, `mtime`, `ctime` avant
+  et après, octets lus = taille) ; ouvert `O_NONBLOCK` (un FIFO substitué ne bloque pas) ; un
+  fichier illisible est rapporté (`hash_failures`), son SHA-1 reste inconnu. Le marqueur
+  `.pdrive/root-id` (128 bits aléatoires en hexadécimal, écrit `O_EXCL` et `fsync` par
+  `create_root_marker`) et l'identité de la racine sont lus **par le même descripteur** que le
+  contenu : `LocalScan::root_state()` alimente `guards::check_roots`. Un `.pdrive` qui est un lien
+  ne vaut pas marqueur.
+- Limite connue : un fichier déplacé **par l'utilisateur** dans un dossier qu'on ne peut pas lire
+  mais où l'on peut écrire (droits `-wx`, rarissime) disparaît de l'observation alors que son
+  ancien dossier est `Complete` : le moteur le lirait comme supprimé (vers la corbeille Proton,
+  donc récupérable). Le moteur pourrait refuser les suppressions locales tant qu'un dossier
+  `Unknown` est inscriptible ; non fait (cas jamais rencontré).
 - **inotify** : une surveillance par dossier (ajoutée à la création d'un dossier), masque
   `CREATE | DELETE | MOVED_FROM | MOVED_TO | CLOSE_WRITE | MODIFY | ATTRIB | DELETE_SELF |
   MOVE_SELF`. Les événements ne servent qu'à marquer des chemins « sales » à rescanner (jamais à

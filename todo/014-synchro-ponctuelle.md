@@ -80,3 +80,23 @@ distant configuré, dans les deux sens, avec conflits, corbeilles, garde-fous et
   « name taken ») ; `GuardedPlan::mass_deletion` alimente « N suppressions en attente ».
 - Les suites d'interruption du moteur (`crates/engine/tests/interruptions.rs`) sont le modèle de
   l'injection de crash demandée ici : mêmes scénarios, avec la vraie base et les ports en mémoire.
+
+## Hérité du ticket 012
+
+- Base : `StateDb::open(&state::state_directory(XDG_STATE_HOME, HOME)?)` (à lire dans `main.rs`
+  et à passer par `Environment`, comme les autres variables) ; `OpenStateError::Locked` → « another
+  pdrive is already using … » ; `SchemaMismatch`/`Damaged`/`NotPdrive` → afficher l'erreur telle
+  quelle et s'arrêter (jamais recréer).
+- `pdrive init` : `local::scan::create_root_marker(racine)` puis `save_settings` avec l'identité
+  de la racine (`dev`, `ino` lus après la création du marqueur), le marqueur, le volume, le partage,
+  le lien et le chemin d'affichage du dossier distant, et le `DeviceName`.
+- Observation locale : `scan(racine, &HashPolicy::new(&synced, &plan.hash_requests))` ;
+  `ScanError::RootMissing` → `LocalRootState::Missing` pour `check_roots` ; sinon
+  `LocalScan::root_state()`. `ScanError::KeptChanging` (des entrées bougeaient pendant chaque
+  parcours) : ne rien faire ce cycle, réessayer plus tard (message « … kept changing … »), jamais
+  une observation partielle. `LocalScan::hash_failures` : fichiers illisibles, à signaler.
+- Miroir : `save_mirror_node` / `load_mirror`, puis `state::remote_observation(racine, &miroir)`.
+  Un nœud relu par ID et trouvé à la corbeille reste dans le miroir avec
+  `MirrorPresence::Gone(RemoteGone::Trashed)` tant qu'une ligne `synced` le nomme (c'est la preuve
+  de suppression du moteur) ; sa ligne de miroir s'efface quand la ligne `synced` est oubliée.
+- La table `retry` n'existe pas encore : l'ajouter (et incrémenter `SCHEMA_VERSION`).

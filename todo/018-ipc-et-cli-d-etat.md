@@ -25,7 +25,12 @@ Une CLI calquée sur `dropbox` qui interroge le démon par un socket Unix.
    descendant l'est.
 4. `pdrive start` / `stop` : `systemctl --user start|stop pdrive.service` avec messages à la Dropbox
    (`Starting pdrive...` / `Done!`, `pdrive is already running!`, `pdrive daemon stopped.`).
-5. `pdrive reset` : oublie l'état synchronisé (garde-fou levé par fusion non destructive).
+5. `pdrive reset` : oublie l'état synchronisé (garde-fou levé par fusion non destructive). C'est
+   aussi la sortie que proposent les erreurs d'ouverture de la base (ticket 012 :
+   `SchemaMismatch`, `Damaged`) : `reset` doit savoir repartir d'une base qu'il ne peut pas lire,
+   en la **déplaçant de côté** (`state.db` → `state.db.<date>.bak`, avec `-wal`/`-shm`), jamais en
+   la supprimant, puis en recréant la configuration (`settings`) depuis ce qui reste lisible ou en
+   demandant `pdrive init`.
 6. `--json` pour `status` et `filestatus`.
 
 ## Critères d'acceptation

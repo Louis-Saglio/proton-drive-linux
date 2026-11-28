@@ -49,6 +49,16 @@ déduire une suppression d'une absence, et en absorbant l'écho de nos propres �
   la corbeille Proton (course inévitable, sans perte) ; le test de modèle du critère ci-dessous le
   tolère, mais pas qu'un nœud connu soit supprimé sans verdict.
 
+## Hérité du ticket 012
+
+- `remote_dirty`, `folder_scan` (et `own_op` si `intent` ne suffit pas pour l'écho) ne sont pas
+  encore dans le schéma : les ajouter à `crates/pdrive/src/state.rs` et incrémenter
+  `SCHEMA_VERSION`. `remote_node` porte déjà `presence` (`active` ou le verdict `RemoteGone`),
+  `seen_generation`, `absent_strikes`, `previous_revision_id`, et `volume_state` le curseur
+  (`EventCursor`), le mode (`RemoteMode`) et la génération. Pas de `name_hash` dans le miroir
+  (note 10 § 10.2 en a un) : à ajouter si la décision en a besoin.
+- Le curseur et les marques « à relire » dans la même `StateTransaction`.
+
 ## Fichiers concernés
 
 `crates/proton/src/events.rs`, `crates/engine/src/remote_decision.rs`,

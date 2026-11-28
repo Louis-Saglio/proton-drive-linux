@@ -27,7 +27,8 @@ use pdrive_proton::drive::{
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
-mod local;
+pub mod local;
+pub mod state;
 use local::PartFile;
 
 /// What the process should report to its parent.

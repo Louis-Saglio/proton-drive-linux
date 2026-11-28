@@ -1,0 +1,1085 @@
+//! The scan of the local folder (ARCHITECTURE § 6.1, § 7.1): a complete and honest observation,
+//! where every folder is either entirely listed or `Unknown` with its reason — never a partial
+//! listing that would read as deletions (note 12 B55, B196, B217, B221).
+//!
+//! - Straight from the kernel through file descriptors: each folder is opened relative to its
+//!   parent with `O_NOFOLLOW`, each entry examined by `statx` without following links. A symbolic
+//!   link is never followed, a mount point (another device, or `STATX_ATTR_MOUNT_ROOT`: bind
+//!   mounts of the same file system) never crossed.
+//! - **A snapshot or nothing.** A folder's listing counts only if the folder did not change while
+//!   it was read (same identity, modification and change times before and after, no entry gone
+//!   between `getdents` and `statx`; read again up to three times otherwise). When the whole tree
+//!   has been read, every folder is examined again: each must still be as it was when it was
+//!   listed. Then there is an instant (that one) when the whole tree was exactly the
+//!   observation. Without this, a file moved during the scan from a folder not yet read into one
+//!   already read would be in neither listing, and would read as deleted. An inode met twice
+//!   (moved the other way), a folder gone or replaced before it was opened, end the walk the same
+//!   way. The tree is then walked again, up to three times, and the scan fails rather than give a
+//!   torn observation (`ScanError::KeptChanging`: the caller tries again later).
+//! - A folder that cannot be read (permissions, I/O) is `Unknown` for its own subtree only; the
+//!   root that cannot be read is an error: the observation never claims a complete root it has
+//!   not seen.
+//! - `.pdrive` at the root belongs to pdrive and is never listed.
+//! - SHA-1 only on demand ([`HashPolicy`]), streamed, and only if the file did not change while
+//!   it was read (identity, size, modification and change times equal before and after).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use pdrive_engine::guards::{LocalRootState, RootMarker};
+use pdrive_engine::{
+    Completeness, ContentSignature, FileSize, HardLinks, HashRequest, LocalEntry, LocalEntryId,
+    LocalEntryKind, LocalFile, LocalFileBinding, LocalIdentity, LocalName, LocalObservation,
+    LocalPath, ModificationTime, NodeName, RESERVED_ROOT_NAME, Sha1Digest, SyncedFile, SyncedKind,
+    SyncedTree, UnknownReason, UnsupportedKind,
+};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Statx, StatxAttributes, StatxFlags, makedev,
+    mkdirat, openat, statx,
+};
+use rustix::io::Errno;
+use sha1::Digest;
+
+/// How many times a folder that changes while it is read is read again.
+const LISTING_ATTEMPTS: usize = 3;
+
+/// How many times the whole tree is walked when something moved during a walk.
+const WALK_ATTEMPTS: usize = 3;
+
+/// Bytes read at a time while hashing.
+const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// What a scan needs from `statx`; anything less makes the entry's folder `Unknown`.
+const REQUIRED_STATX: StatxFlags = StatxFlags::TYPE
+    .union(StatxFlags::NLINK)
+    .union(StatxFlags::INO)
+    .union(StatxFlags::SIZE)
+    .union(StatxFlags::MTIME)
+    .union(StatxFlags::CTIME);
+
+/// A timestamp of `statx`, to the nanosecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Instant {
+    seconds: i64,
+    nanoseconds: u32,
+}
+
+/// What the scan learns about one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Facts {
+    identity: LocalIdentity,
+    file_type: FileType,
+    links: u32,
+    size: u64,
+    modified: Instant,
+    changed: Instant,
+    mount_root: bool,
+}
+
+fn facts(stat: &Statx) -> Option<Facts> {
+    if !StatxFlags::from_bits_retain(stat.stx_mask).contains(REQUIRED_STATX) {
+        return None;
+    }
+    // A file system that does not report the attribute has no bind mount to hide: the device
+    // check still catches the other mounts.
+    let mount_root = stat
+        .stx_attributes_mask
+        .contains(StatxAttributes::MOUNT_ROOT)
+        && stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT);
+    Some(Facts {
+        identity: LocalIdentity {
+            device: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+        },
+        file_type: FileType::from_raw_mode(stat.stx_mode.into()),
+        links: stat.stx_nlink,
+        size: stat.stx_size,
+        modified: Instant {
+            seconds: stat.stx_mtime.tv_sec,
+            nanoseconds: stat.stx_mtime.tv_nsec,
+        },
+        changed: Instant {
+            seconds: stat.stx_ctime.tv_sec,
+            nanoseconds: stat.stx_ctime.tv_nsec,
+        },
+        mount_root,
+    })
+}
+
+fn statx_at(folder: &OwnedFd, name: &CStr) -> Result<Statx, Errno> {
+    statx(folder, name, AtFlags::SYMLINK_NOFOLLOW, REQUIRED_STATX)
+}
+
+fn statx_of(descriptor: &OwnedFd) -> Result<Statx, Errno> {
+    statx(descriptor, c"", AtFlags::EMPTY_PATH, REQUIRED_STATX)
+}
+
+/// What an entry is to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Classified {
+    Folder,
+    File,
+    Unsupported(UnsupportedKind),
+}
+
+/// Pure: the kind of an entry, given the root's device. `None` for a type the kernel did not
+/// tell.
+fn classify(facts: &Facts, root_device: u64) -> Option<Classified> {
+    if facts.identity.device != root_device || facts.mount_root {
+        return Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem));
+    }
+    match facts.file_type {
+        FileType::Directory => Some(Classified::Folder),
+        FileType::RegularFile => Some(Classified::File),
+        FileType::Symlink => Some(Classified::Unsupported(UnsupportedKind::Symlink)),
+        FileType::Fifo => Some(Classified::Unsupported(UnsupportedKind::Fifo)),
+        FileType::Socket => Some(Classified::Unsupported(UnsupportedKind::Socket)),
+        FileType::CharacterDevice | FileType::BlockDevice => {
+            Some(Classified::Unsupported(UnsupportedKind::Device))
+        }
+        FileType::Unknown => None,
+    }
+}
+
+// =============================================================================================
+// Listing a folder
+// =============================================================================================
+
+/// One entry of a folder, as listed.
+struct Child {
+    name: CString,
+    facts: Facts,
+}
+
+/// A folder as it was when listed: if it is still so when the whole scan is done, its listing
+/// held all along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    identity: LocalIdentity,
+    modified: Instant,
+    changed: Instant,
+}
+
+impl Stamp {
+    fn of(facts: &Facts) -> Self {
+        Self {
+            identity: facts.identity,
+            modified: facts.modified,
+            changed: facts.changed,
+        }
+    }
+}
+
+/// Why a folder has no listing.
+enum ListingFailure {
+    /// It cannot be read (permissions, I/O, an entry the engine cannot hold): a lasting state,
+    /// reported as `Unknown`.
+    Unreadable(UnknownReason),
+    /// It changed while it was read: this walk is not a snapshot.
+    Changed,
+}
+
+/// Reads a whole folder, consistently: see the module's documentation.
+fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListingFailure> {
+    let unreadable = |what: &str, error: Errno| {
+        ListingFailure::Unreadable(UnknownReason(format!(
+            "{what}: {}",
+            std::io::Error::from(error)
+        )))
+    };
+    let stamp = |folder: &OwnedFd| match statx_of(folder) {
+        Ok(stat) => facts(&stat).map(|facts| Stamp::of(&facts)).ok_or_else(|| {
+            ListingFailure::Unreadable(UnknownReason(
+                "the kernel did not describe the folder".to_owned(),
+            ))
+        }),
+        Err(error) => Err(unreadable("cannot examine the folder", error)),
+    };
+    for _ in 0..LISTING_ATTEMPTS {
+        let before = stamp(folder)?;
+        let directory = Dir::read_from(folder).map_err(|error| unreadable("cannot list", error))?;
+        let mut children = Vec::new();
+        let mut vanished = false;
+        for entry in directory {
+            let entry = entry.map_err(|error| unreadable("cannot list", error))?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            match statx_at(folder, name) {
+                Ok(stat) => {
+                    let Some(facts) = facts(&stat) else {
+                        return Err(ListingFailure::Unreadable(UnknownReason(format!(
+                            "the kernel did not describe {}",
+                            OsStr::from_bytes(name.to_bytes()).display()
+                        ))));
+                    };
+                    children.push(Child {
+                        name: name.to_owned(),
+                        facts,
+                    });
+                }
+                Err(Errno::NOENT) => {
+                    vanished = true;
+                    break;
+                }
+                Err(error) => return Err(unreadable("cannot examine an entry", error)),
+            }
+        }
+        let after = stamp(folder)?;
+        if !vanished && before == after {
+            return Ok((children, after));
+        }
+    }
+    Err(ListingFailure::Changed)
+}
+
+// =============================================================================================
+// Hashing
+// =============================================================================================
+
+/// Which files to hash (ARCHITECTURE § 6.2, ticket 010): a file whose fast signature differs from
+/// the one synced for the same inode, or one the previous plan asked for. Hashing anything else
+/// would only cost: the engine asks for what it is missing.
+#[derive(Debug, Clone, Default)]
+pub struct HashPolicy {
+    synced: HashSet<(LocalIdentity, ContentSignature)>,
+    synced_identities: HashSet<LocalIdentity>,
+    requested: HashSet<LocalPath>,
+}
+
+impl HashPolicy {
+    #[must_use]
+    pub fn new(synced: &SyncedTree, requests: &[HashRequest]) -> Self {
+        let synced: HashSet<_> = synced
+            .nodes()
+            .iter()
+            .filter_map(|node| match &node.kind {
+                SyncedKind::File(SyncedFile {
+                    local: LocalFileBinding::Bound(state),
+                    ..
+                }) => Some((state.identity, state.signature)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            synced_identities: synced.iter().map(|(identity, _)| *identity).collect(),
+            synced,
+            requested: requests
+                .iter()
+                .map(|request| request.path.clone())
+                .collect(),
+        }
+    }
+
+    fn wants(
+        &self,
+        identity: LocalIdentity,
+        signature: ContentSignature,
+        path: impl FnOnce() -> Option<LocalPath>,
+    ) -> bool {
+        (self.synced_identities.contains(&identity)
+            && !self.synced.contains(&(identity, signature)))
+            || (!self.requested.is_empty()
+                && path().is_some_and(|path| self.requested.contains(&path)))
+    }
+}
+
+enum Hashed {
+    Digest(Sha1Digest),
+    /// The file changed (or vanished) between its listing and the end of its reading: no
+    /// digest, the next scan sees the new state.
+    Changed,
+    Failed(UnknownReason),
+}
+
+fn hash_file(folder: &OwnedFd, name: &CStr, listed: &Facts, buffer: &mut [u8]) -> Hashed {
+    let failed = |what: &str, error: std::io::Error| {
+        Hashed::Failed(UnknownReason(format!("{what}: {error}")))
+    };
+    // `O_NONBLOCK`: had the file been replaced by a FIFO meanwhile, opening it would wait for a
+    // writer forever. It changes nothing for a regular file.
+    let descriptor = match openat(
+        folder,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(Errno::NOENT | Errno::LOOP) => return Hashed::Changed,
+        Err(error) => return failed("cannot open", error.into()),
+    };
+    let unchanged = |descriptor: &OwnedFd| {
+        statx_of(descriptor)
+            .ok()
+            .and_then(|stat| facts(&stat))
+            .is_some_and(|now| {
+                now.identity == listed.identity
+                    && now.file_type == FileType::RegularFile
+                    && now.size == listed.size
+                    && now.modified == listed.modified
+                    && now.changed == listed.changed
+            })
+    };
+    if !unchanged(&descriptor) {
+        return Hashed::Changed;
+    }
+    let mut file = File::from(descriptor);
+    let mut hasher = sha1::Sha1::new();
+    let mut total: u64 = 0;
+    loop {
+        match file.read(buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let Some(bytes) = buffer.get(..read) else {
+                    return Hashed::Changed;
+                };
+                hasher.update(bytes);
+                total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return failed("cannot read", error),
+        }
+    }
+    let descriptor = OwnedFd::from(file);
+    if total != listed.size || !unchanged(&descriptor) {
+        return Hashed::Changed;
+    }
+    Hashed::Digest(Sha1Digest(hasher.finalize().into()))
+}
+
+// =============================================================================================
+// The scan
+// =============================================================================================
+
+/// A file whose content could not be read: its SHA-1 is unknown, and stays so until it can be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashFailure {
+    pub entry: LocalEntryId,
+    pub reason: UnknownReason,
+}
+
+/// The local folder as it is now.
+#[derive(Debug, Clone)]
+pub struct LocalScan {
+    /// The root that was scanned: the folder's identity and marker were read through the same
+    /// descriptor as its content.
+    pub root: LocalIdentity,
+    pub marker: Option<RootMarker>,
+    pub observation: LocalObservation,
+    pub hash_failures: Vec<HashFailure>,
+}
+
+impl LocalScan {
+    /// For the root guard (`pdrive_engine::guards::check_roots`).
+    #[must_use]
+    pub fn root_state(&self) -> LocalRootState {
+        LocalRootState::Present {
+            identity: self.root,
+            marker: self.marker.clone(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    /// The guard's `LocalRootState::Missing`.
+    #[error("the local folder {} does not exist", .0.display())]
+    RootMissing(PathBuf),
+    #[error("{} is not a folder", .0.display())]
+    RootNotFolder(PathBuf),
+    #[error("cannot read the local folder {}: {}", .path.display(), .reason.0)]
+    RootUnreadable {
+        path: PathBuf,
+        reason: UnknownReason,
+    },
+    #[error("cannot read the marker of the local folder {}: {source}", .path.display())]
+    Marker {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Entries kept moving during every walk: no snapshot could be taken (try again later).
+    #[error(
+        "the local folder {} kept changing while it was scanned (last at `{moving}`)",
+        .path.display()
+    )]
+    KeptChanging { path: PathBuf, moving: String },
+    /// A bug of the scan: what it built breaks the engine's contract.
+    #[error("the scan of {} is inconsistent: {source}", .path.display())]
+    Inconsistent {
+        path: PathBuf,
+        #[source]
+        source: pdrive_engine::InvalidLocalObservation,
+    },
+}
+
+/// A folder whose children are still to be read.
+struct PendingFolder {
+    entry: LocalEntryId,
+    name: CString,
+    identity: LocalIdentity,
+    /// From the root, for the final check.
+    relative: Vec<u8>,
+    /// `None` below a name that is not UTF-8: no `LocalPath` reaches it.
+    path: Option<Vec<NodeName>>,
+}
+
+/// An open folder and its subfolders still to visit.
+struct Frame {
+    descriptor: OwnedFd,
+    pending: std::vec::IntoIter<PendingFolder>,
+}
+
+/// A listed folder's children: their entries, the folders to visit, the files to maybe hash.
+struct Listed {
+    entries: Vec<LocalEntry>,
+    folders: Vec<PendingFolder>,
+    files: Vec<(LocalEntryId, CString, Facts)>,
+}
+
+fn child_path(parent: Option<&Vec<NodeName>>, name: &LocalName) -> Option<Vec<NodeName>> {
+    match (name, parent) {
+        (LocalName::Valid(name), Some(parent)) => {
+            let mut path = parent.clone();
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn child_relative(parent: &[u8], name: &CStr) -> Vec<u8> {
+    let mut relative = Vec::with_capacity(parent.len() + 1 + name.to_bytes().len());
+    if !parent.is_empty() {
+        relative.extend_from_slice(parent);
+        relative.push(b'/');
+    }
+    relative.extend_from_slice(name.to_bytes());
+    relative
+}
+
+/// Where a folder's children go in the observation.
+struct Placement<'a> {
+    parent: Option<LocalEntryId>,
+    relative: &'a [u8],
+    path: Option<&'a Vec<NodeName>>,
+    first_id: usize,
+}
+
+/// Turns a folder's listing into entries. Pure apart from `seen`, the identities already met.
+fn entries_of(
+    children: Vec<Child>,
+    placement: &Placement<'_>,
+    root_device: u64,
+    seen: &mut HashSet<LocalIdentity>,
+) -> Result<Listed, ListingFailure> {
+    let unreadable = |reason: &str| ListingFailure::Unreadable(UnknownReason(reason.to_owned()));
+    let mut listed = Listed {
+        entries: Vec::with_capacity(children.len()),
+        folders: Vec::new(),
+        files: Vec::new(),
+    };
+    let mut met = Vec::with_capacity(children.len());
+    for child in children {
+        if placement.parent.is_none() && child.name.to_bytes() == RESERVED_ROOT_NAME.as_bytes() {
+            continue;
+        }
+        let name = match String::from_utf8(child.name.to_bytes().to_vec()) {
+            Err(_) => LocalName::NotUtf8,
+            // Linux names are 1 to 255 bytes, without `/` nor NUL, `.` and `..` skipped: a
+            // refusal here means something unexpected, and nothing in the folder is deduced.
+            Ok(text) => LocalName::Valid(
+                NodeName::new(text).map_err(|_| unreadable("an entry has an unexpected name"))?,
+            ),
+        };
+        let Some(classified) = classify(&child.facts, root_device) else {
+            return Err(unreadable("an entry is of a type the kernel did not tell"));
+        };
+        let id = LocalEntryId(placement.first_id + listed.entries.len());
+        let kind = match classified {
+            Classified::Folder => {
+                listed.folders.push(PendingFolder {
+                    entry: id,
+                    relative: child_relative(placement.relative, &child.name),
+                    name: child.name,
+                    identity: child.facts.identity,
+                    path: child_path(placement.path, &name),
+                });
+                LocalEntryKind::Folder(Completeness::Complete)
+            }
+            Classified::File => {
+                let modified = ModificationTime::new(
+                    child.facts.modified.seconds,
+                    child.facts.modified.nanoseconds,
+                )
+                .map_err(|_| unreadable("an entry has an invalid modification time"))?;
+                let links = if child.facts.links > 1 {
+                    HardLinks::Multiple
+                } else {
+                    HardLinks::Single
+                };
+                listed.files.push((id, child.name, child.facts));
+                LocalEntryKind::File(LocalFile {
+                    signature: ContentSignature {
+                        size: FileSize(child.facts.size),
+                        modified,
+                    },
+                    links,
+                    sha1: None,
+                })
+            }
+            Classified::Unsupported(kind) => LocalEntryKind::Unsupported(kind),
+        };
+        let shared = matches!(
+            kind,
+            LocalEntryKind::File(LocalFile {
+                links: HardLinks::Multiple,
+                ..
+            })
+        );
+        if !shared {
+            met.push(child.facts.identity);
+        }
+        listed.entries.push(LocalEntry {
+            parent: placement.parent,
+            name,
+            identity: child.facts.identity,
+            kind,
+        });
+    }
+    // An inode already met (or met twice here) was moved during the walk from a folder already
+    // read: this walk is not a snapshot.
+    let mut fresh = HashSet::with_capacity(met.len());
+    if met
+        .iter()
+        .any(|identity| seen.contains(identity) || !fresh.insert(*identity))
+    {
+        return Err(ListingFailure::Changed);
+    }
+    seen.extend(fresh);
+    Ok(listed)
+}
+
+fn open_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errno> {
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// `.pdrive/root-id` read through the root's descriptor; `None` if absent, or if `.pdrive` or the
+/// marker is not what pdrive writes (a link, a folder).
+fn read_marker(root: &OwnedFd) -> Result<Option<RootMarker>, std::io::Error> {
+    let pdrive = match open_folder(root, c".pdrive") {
+        Ok(folder) => folder,
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let marker = match openat(
+        &pdrive,
+        c"root-id",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    ) {
+        Ok(marker) => marker,
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut content = Vec::new();
+    // A marker is 33 bytes; whatever is larger is not ours, and is not read whole.
+    File::from(marker).take(256).read_to_end(&mut content)?;
+    let text = String::from_utf8_lossy(&content);
+    Ok(Some(RootMarker(
+        text.strip_suffix('\n').unwrap_or(&text).to_owned(),
+    )))
+}
+
+/// The digests already computed, by file state: a walk done again does not read again a file
+/// that did not change.
+type DigestCache = HashMap<(LocalIdentity, u64, Instant, Instant), Sha1Digest>;
+
+/// What one walk of the tree gave.
+enum Walk {
+    /// Every folder was as listed until the end: the observation is a snapshot.
+    Snapshot {
+        entries: Vec<LocalEntry>,
+        hash_failures: Vec<HashFailure>,
+    },
+    /// Something moved meanwhile, here (relative to the root, lossy, for the message).
+    Moving(String),
+}
+
+/// One walk of the tree from the open root; `Err` when the root itself cannot be read.
+fn walk(
+    root: &OwnedFd,
+    root_facts: &Facts,
+    policy: &HashPolicy,
+    digests: &mut DigestCache,
+    buffer: &mut [u8],
+) -> Result<Walk, UnknownReason> {
+    let moving = |relative: &[u8]| Walk::Moving(String::from_utf8_lossy(relative).into_owned());
+    let root_device = root_facts.identity.device;
+    let mut seen = HashSet::from([root_facts.identity]);
+    let mut entries: Vec<LocalEntry> = Vec::new();
+    let mut hash_failures = Vec::new();
+    // Every folder listed, with its state then, for the final check.
+    let mut stamps: Vec<(Vec<u8>, Stamp)> = Vec::new();
+    let mut hash_files = |descriptor: &OwnedFd,
+                          folder_path: Option<&Vec<NodeName>>,
+                          files: Vec<(LocalEntryId, CString, Facts)>,
+                          entries: &mut Vec<LocalEntry>| {
+        for (id, name, facts) in files {
+            let Some(LocalEntry {
+                name: entry_name,
+                kind: LocalEntryKind::File(file),
+                ..
+            }) = entries.get_mut(id.0)
+            else {
+                continue;
+            };
+            if !policy.wants(facts.identity, file.signature, || {
+                child_path(folder_path, entry_name).and_then(LocalPath::new)
+            }) {
+                continue;
+            }
+            let key = (facts.identity, facts.size, facts.modified, facts.changed);
+            if let Some(digest) = digests.get(&key) {
+                file.sha1 = Some(*digest);
+                continue;
+            }
+            match hash_file(descriptor, &name, &facts, buffer) {
+                Hashed::Digest(digest) => {
+                    digests.insert(key, digest);
+                    file.sha1 = Some(digest);
+                }
+                Hashed::Changed => {}
+                Hashed::Failed(reason) => hash_failures.push(HashFailure { entry: id, reason }),
+            }
+        }
+    };
+
+    let (children, stamp) = match list_folder(root) {
+        Ok(listing) => listing,
+        Err(ListingFailure::Unreadable(reason)) => return Err(reason),
+        Err(ListingFailure::Changed) => return Ok(moving(b"")),
+    };
+    if stamp.identity != root_facts.identity {
+        return Ok(moving(b""));
+    }
+    stamps.push((Vec::new(), stamp));
+    let root_path = Vec::new();
+    let placement = Placement {
+        parent: None,
+        relative: b"",
+        path: Some(&root_path),
+        first_id: 0,
+    };
+    let listed = match entries_of(children, &placement, root_device, &mut seen) {
+        Ok(listed) => listed,
+        Err(ListingFailure::Unreadable(reason)) => return Err(reason),
+        Err(ListingFailure::Changed) => return Ok(moving(b"")),
+    };
+    entries.extend(listed.entries);
+    hash_files(root, Some(&root_path), listed.files, &mut entries);
+    // The root's descriptor is the caller's: the first frame holds a duplicate.
+    let root_copy = rustix::io::dup(root).map_err(|error| {
+        UnknownReason(format!("cannot read it: {}", std::io::Error::from(error)))
+    })?;
+    let mut stack = vec![Frame {
+        descriptor: root_copy,
+        pending: listed.folders.into_iter(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(folder) = frame.pending.next() else {
+            stack.pop();
+            continue;
+        };
+        let descriptor = match open_folder(&frame.descriptor, &folder.name) {
+            Ok(descriptor) => descriptor,
+            // Gone, or replaced by a link or a file, since its parent was listed.
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => {
+                return Ok(moving(&folder.relative));
+            }
+            Err(error) => {
+                if let Some(entry) = entries.get_mut(folder.entry.0) {
+                    entry.kind = LocalEntryKind::Folder(Completeness::Unknown(UnknownReason(
+                        format!("cannot open: {}", std::io::Error::from(error)),
+                    )));
+                }
+                continue;
+            }
+        };
+        let listing = list_folder(&descriptor).and_then(|(children, stamp)| {
+            if stamp.identity != folder.identity {
+                return Err(ListingFailure::Changed);
+            }
+            let placement = Placement {
+                parent: Some(folder.entry),
+                relative: &folder.relative,
+                path: folder.path.as_ref(),
+                first_id: entries.len(),
+            };
+            entries_of(children, &placement, root_device, &mut seen).map(|listed| (listed, stamp))
+        });
+        match listing {
+            Ok((listed, stamp)) => {
+                entries.extend(listed.entries);
+                hash_files(
+                    &descriptor,
+                    folder.path.as_ref(),
+                    listed.files,
+                    &mut entries,
+                );
+                stamps.push((folder.relative, stamp));
+                stack.push(Frame {
+                    descriptor,
+                    pending: listed.folders.into_iter(),
+                });
+            }
+            Err(ListingFailure::Changed) => return Ok(moving(&folder.relative)),
+            Err(ListingFailure::Unreadable(reason)) => {
+                if let Some(entry) = entries.get_mut(folder.entry.0) {
+                    entry.kind = LocalEntryKind::Folder(Completeness::Unknown(reason));
+                }
+            }
+        }
+    }
+
+    // The final check (module documentation): each folder still as it was when listed.
+    for (relative, stamp) in &stamps {
+        let now = if relative.is_empty() {
+            statx_of(root)
+        } else {
+            match CString::new(relative.as_slice()) {
+                Ok(relative) => statx_at(root, &relative),
+                Err(_) => return Ok(moving(relative)),
+            }
+        };
+        let unchanged = now
+            .ok()
+            .and_then(|stat| facts(&stat))
+            .is_some_and(|now| Stamp::of(&now) == *stamp);
+        if !unchanged {
+            return Ok(moving(relative));
+        }
+    }
+    Ok(Walk::Snapshot {
+        entries,
+        hash_failures,
+    })
+}
+
+/// Scans the local folder `root` (followed if it is itself a symbolic link: the guard checks its
+/// identity), hashing what `policy` asks for.
+pub fn scan(root: &Path, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
+    let unreadable = |reason: UnknownReason| ScanError::RootUnreadable {
+        path: root.to_path_buf(),
+        reason,
+    };
+    let root_descriptor = match openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(Errno::NOENT) => return Err(ScanError::RootMissing(root.to_path_buf())),
+        Err(Errno::NOTDIR) => return Err(ScanError::RootNotFolder(root.to_path_buf())),
+        Err(error) => {
+            return Err(unreadable(UnknownReason(
+                std::io::Error::from(error).to_string(),
+            )));
+        }
+    };
+    let root_facts = statx_of(&root_descriptor)
+        .ok()
+        .and_then(|stat| facts(&stat))
+        .ok_or_else(|| unreadable(UnknownReason("cannot examine it".to_owned())))?;
+    let marker = read_marker(&root_descriptor).map_err(|source| ScanError::Marker {
+        path: root.to_path_buf(),
+        source,
+    })?;
+
+    let mut digests = DigestCache::new();
+    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+    let mut moving = String::new();
+    for _ in 0..WALK_ATTEMPTS {
+        let walked = walk(
+            &root_descriptor,
+            &root_facts,
+            policy,
+            &mut digests,
+            &mut buffer,
+        )
+        .map_err(unreadable)?;
+        match walked {
+            Walk::Snapshot {
+                entries,
+                hash_failures,
+            } => {
+                let observation =
+                    LocalObservation::new(entries).map_err(|source| ScanError::Inconsistent {
+                        path: root.to_path_buf(),
+                        source,
+                    })?;
+                return Ok(LocalScan {
+                    root: root_facts.identity,
+                    marker,
+                    observation,
+                    hash_failures,
+                });
+            }
+            Walk::Moving(relative) => moving = relative,
+        }
+    }
+    Err(ScanError::KeptChanging {
+        path: root.to_path_buf(),
+        moving,
+    })
+}
+
+// =============================================================================================
+// The root marker
+// =============================================================================================
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateRootMarkerError {
+    #[error("cannot open the local folder {}: {source}", .path.display())]
+    OpenRoot {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{} is already set up for pdrive (it has a .pdrive/root-id marker)", .0.display())]
+    AlreadyMarked(PathBuf),
+    #[error("cannot draw a random identifier: {0}")]
+    Random(String),
+    #[error("cannot write the marker of {}: {source}", .path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Writes `.pdrive/root-id` (128 random bits in hexadecimal), durably, never over an existing
+/// marker; `.pdrive/` is created 0700 if needed. At `pdrive init`: the marker is then recorded
+/// in the settings.
+pub fn create_root_marker(root: &Path) -> Result<RootMarker, CreateRootMarkerError> {
+    let write = |source: std::io::Error| CreateRootMarkerError::Write {
+        path: root.to_path_buf(),
+        source,
+    };
+    let root_descriptor = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| CreateRootMarkerError::OpenRoot {
+        path: root.to_path_buf(),
+        source: error.into(),
+    })?;
+    match mkdirat(&root_descriptor, c".pdrive", Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(error) => return Err(write(error.into())),
+    }
+    // Refuses a `.pdrive` that is a link or not a folder.
+    let pdrive = open_folder(&root_descriptor, c".pdrive").map_err(|error| write(error.into()))?;
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| CreateRootMarkerError::Random(error.to_string()))?;
+    let marker = random
+        .iter()
+        .fold(String::with_capacity(32), |mut marker, byte| {
+            use std::fmt::Write as _;
+            // Writing to a `String` cannot fail.
+            let _ = write!(marker, "{byte:02x}");
+            marker
+        });
+    let file = match openat(
+        &pdrive,
+        c"root-id",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(file) => file,
+        Err(Errno::EXIST) => {
+            return Err(CreateRootMarkerError::AlreadyMarked(root.to_path_buf()));
+        }
+        Err(error) => return Err(write(error.into())),
+    };
+    let mut file = File::from(file);
+    file.write_all(format!("{marker}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(write)?;
+    // The marker's name, then `.pdrive`'s, must survive a crash too.
+    File::from(pdrive)
+        .sync_all()
+        .and_then(|()| File::from(root_descriptor).sync_all())
+        .map_err(write)?;
+    Ok(RootMarker(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts_of(file_type: FileType, device: u64, inode: u64, links: u32) -> Facts {
+        let instant = Instant {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        Facts {
+            identity: LocalIdentity { device, inode },
+            file_type,
+            links,
+            size: 0,
+            modified: instant,
+            changed: instant,
+            mount_root: false,
+        }
+    }
+
+    #[test]
+    fn every_kind_of_entry_is_classified_and_mounts_are_never_crossed() {
+        let root = 42;
+        for (file_type, expected) in [
+            (FileType::Directory, Classified::Folder),
+            (FileType::RegularFile, Classified::File),
+            (
+                FileType::Symlink,
+                Classified::Unsupported(UnsupportedKind::Symlink),
+            ),
+            (
+                FileType::Fifo,
+                Classified::Unsupported(UnsupportedKind::Fifo),
+            ),
+            (
+                FileType::Socket,
+                Classified::Unsupported(UnsupportedKind::Socket),
+            ),
+            (
+                FileType::CharacterDevice,
+                Classified::Unsupported(UnsupportedKind::Device),
+            ),
+            (
+                FileType::BlockDevice,
+                Classified::Unsupported(UnsupportedKind::Device),
+            ),
+        ] {
+            assert_eq!(
+                classify(&facts_of(file_type, root, 7, 1), root),
+                Some(expected)
+            );
+            // Another device, or a bind mount of the same one: never entered, never synced.
+            assert_eq!(
+                classify(&facts_of(file_type, root + 1, 7, 1), root),
+                Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem))
+            );
+            let bind_mount = Facts {
+                mount_root: true,
+                ..facts_of(file_type, root, 7, 1)
+            };
+            assert_eq!(
+                classify(&bind_mount, root),
+                Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem))
+            );
+        }
+        assert_eq!(
+            classify(&facts_of(FileType::Unknown, root, 7, 1), root),
+            None
+        );
+    }
+
+    fn child(name: &CStr, facts: Facts) -> Child {
+        Child {
+            name: name.to_owned(),
+            facts,
+        }
+    }
+
+    fn at_root() -> Placement<'static> {
+        Placement {
+            parent: None,
+            relative: b"",
+            path: None,
+            first_id: 0,
+        }
+    }
+
+    #[test]
+    fn an_inode_met_twice_means_something_moved_during_the_walk() {
+        let file = |inode, links| facts_of(FileType::RegularFile, 1, inode, links);
+        // Already met elsewhere in this walk.
+        let mut seen = HashSet::from([LocalIdentity {
+            device: 1,
+            inode: 5,
+        }]);
+        assert!(matches!(
+            entries_of(vec![child(c"a", file(5, 1))], &at_root(), 1, &mut seen),
+            Err(ListingFailure::Changed)
+        ));
+        // Twice in the same listing.
+        assert!(matches!(
+            entries_of(
+                vec![child(c"a", file(6, 1)), child(c"b", file(6, 1))],
+                &at_root(),
+                1,
+                &mut seen
+            ),
+            Err(ListingFailure::Changed)
+        ));
+        // Nothing was recorded by a refused listing.
+        assert_eq!(seen.len(), 1);
+        // The links of a hard-linked file share their inode by nature.
+        let listed = entries_of(
+            vec![child(c"a", file(5, 2)), child(c"b", file(5, 2))],
+            &at_root(),
+            1,
+            &mut seen,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(listed.entries.len(), 2);
+    }
+
+    #[test]
+    fn the_reserved_folder_is_skipped_at_the_root_only() {
+        let folder = |inode| facts_of(FileType::Directory, 1, inode, 2);
+        let mut seen = HashSet::new();
+        let at_root = entries_of(
+            vec![child(c".pdrive", folder(1)), child(c"a", folder(2))],
+            &at_root(),
+            1,
+            &mut seen,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(at_root.entries.len(), 1);
+        let below = entries_of(
+            vec![child(c".pdrive", folder(3))],
+            &Placement {
+                parent: Some(LocalEntryId(0)),
+                relative: b"a",
+                path: None,
+                first_id: 1,
+            },
+            1,
+            &mut seen,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(below.entries.len(), 1);
+        assert_eq!(below.folders[0].relative, b"a/.pdrive");
+    }
+}

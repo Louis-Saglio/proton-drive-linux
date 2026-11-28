@@ -1,0 +1,795 @@
+//! The state database (ticket 012): every table round-trips, a transaction that is not committed
+//! writes nothing, a second instance is refused by the lock, and a database pdrive cannot use is
+//! refused without being touched.
+
+#![cfg(test)]
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use pdrive::state::{
+    AbsentStrikes, ConflictCopyIntent, DATABASE_FILE, EventCursor, Generation, Intent, IntentKind,
+    MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence, OpenStateError, SCHEMA_VERSION,
+    Settings, StateDb, VolumeState, remote_observation,
+};
+use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
+use pdrive_engine::{
+    Completeness, ContentSignature, DeviceName, FileSize, InvalidName, LinkId, LocalFileBinding,
+    LocalFileState, LocalIdentity, LocalPath, ModificationTime, NodeName, RemoteFile, RemoteGone,
+    RemoteKind, RemoteName, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode,
+    SyncedParent, UnknownReason, VolumeId,
+};
+use pdrive_proton::drive::DisplayPath;
+use pdrive_proton::ids::ShareId;
+
+fn name(text: &str) -> NodeName {
+    NodeName::new(text.to_owned()).unwrap()
+}
+
+fn link(text: &str) -> LinkId {
+    LinkId(format!("{text}=="))
+}
+
+fn revision(text: &str) -> RevisionId {
+    RevisionId(format!("{text}=="))
+}
+
+fn path(components: &[&str]) -> LocalPath {
+    LocalPath::new(components.iter().map(|component| name(component)).collect()).unwrap()
+}
+
+fn bound(device: u64, inode: u64, size: u64, seconds: i64, nanoseconds: u32) -> LocalFileBinding {
+    LocalFileBinding::Bound(LocalFileState {
+        identity: LocalIdentity { device, inode },
+        signature: ContentSignature {
+            size: FileSize(size),
+            modified: ModificationTime::new(seconds, nanoseconds).unwrap(),
+        },
+    })
+}
+
+fn file(local: LocalFileBinding, digest: u8, revision_name: &str) -> SyncedKind {
+    SyncedKind::File(SyncedFile {
+        local,
+        sha1: Sha1Digest([digest; 20]),
+        revision: revision(revision_name),
+    })
+}
+
+fn sorted(mut nodes: Vec<SyncedNode>) -> Vec<SyncedNode> {
+    nodes.sort_by_key(|node| node.id);
+    nodes
+}
+
+fn settings() -> Settings {
+    Settings {
+        // Not UTF-8: a Linux path is bytes, and is stored as such.
+        local_root: <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+            b"/home/l/Proton\xffDrive".to_vec(),
+        )
+        .into(),
+        local_root_record: LocalRootRecord {
+            identity: LocalIdentity {
+                device: u64::MAX,
+                inode: 1 << 63,
+            },
+            marker: RootMarker("0123456789abcdef0123456789abcdef".to_owned()),
+        },
+        remote_root: RemoteRootRecord {
+            volume: VolumeId("volume==".to_owned()),
+            link: link("tests"),
+        },
+        share: ShareId::new("share==".to_owned()).unwrap(),
+        remote_display_path: DisplayPath::parse("/proton-drive-linux-tests").unwrap(),
+        device: DeviceName::new("laptop".to_owned()).unwrap(),
+    }
+}
+
+fn mirror() -> Vec<MirrorNode> {
+    let node = |link_name: &str, parent: &str, name, kind, presence| MirrorNode {
+        link: link(link_name),
+        parent: link(parent),
+        name,
+        kind,
+        presence,
+        seen_generation: Generation(7),
+        absent_strikes: AbsentStrikes(0),
+    };
+    vec![
+        node(
+            "a-folder",
+            "root",
+            MirrorName::Decrypted("Documents".to_owned()),
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Active,
+        ),
+        node(
+            "b-folder-unknown",
+            "a-folder",
+            MirrorName::Decrypted("Photos".to_owned()),
+            MirrorKind::Folder(Completeness::Unknown(UnknownReason(
+                "listing interrupted".to_owned(),
+            ))),
+            MirrorPresence::Active,
+        ),
+        node(
+            "c-file",
+            "a-folder",
+            MirrorName::Decrypted("report.pdf".to_owned()),
+            MirrorKind::File(MirrorFile {
+                revision: revision("r2"),
+                previous_revision: Some(revision("r1")),
+                size: Some(FileSize(u64::MAX)),
+                sha1: Some(Sha1Digest([9; 20])),
+            }),
+            MirrorPresence::Active,
+        ),
+        // A revision without extended attributes (seen on the real account): nothing known.
+        node(
+            "d-file-bare",
+            "root",
+            MirrorName::Decrypted("old.bin".to_owned()),
+            MirrorKind::File(MirrorFile {
+                revision: revision("r9"),
+                previous_revision: None,
+                size: None,
+                sha1: None,
+            }),
+            MirrorPresence::Active,
+        ),
+        node(
+            "e-undecryptable",
+            "root",
+            MirrorName::Undecryptable,
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Active,
+        ),
+        // Decrypted, but Linux cannot hold it: kept as the server gave it.
+        node(
+            "f-unsyncable",
+            "root",
+            MirrorName::Decrypted("a/b\0".to_owned()),
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Active,
+        ),
+        node(
+            "g-trashed",
+            "root",
+            MirrorName::Decrypted("gone".to_owned()),
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Gone(RemoteGone::Trashed),
+        ),
+        node(
+            "h-left",
+            "a-folder",
+            MirrorName::Decrypted("moved away".to_owned()),
+            MirrorKind::File(MirrorFile {
+                revision: revision("r3"),
+                previous_revision: None,
+                size: Some(FileSize(3)),
+                sha1: None,
+            }),
+            MirrorPresence::Gone(RemoteGone::LeftScope),
+        ),
+        MirrorNode {
+            absent_strikes: AbsentStrikes(2),
+            ..node(
+                "i-absent",
+                "root",
+                MirrorName::Decrypted("vanished".to_owned()),
+                MirrorKind::Folder(Completeness::Complete),
+                MirrorPresence::Gone(RemoteGone::ConfirmedAbsent),
+            )
+        },
+    ]
+}
+
+fn intents() -> Vec<Intent> {
+    vec![
+        Intent {
+            kind: IntentKind::Upload,
+            local: vec![path(&["a", "b.txt"])],
+            remote: vec![link("a-folder")],
+        },
+        Intent {
+            kind: IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
+                copy: path(&["a", "b (conflicted copy laptop 2026-11-28 143005).txt"]),
+                identity: LocalIdentity {
+                    device: 3,
+                    inode: u64::MAX,
+                },
+                sets_aside: Some(SyncedId(12)),
+            }),
+            local: vec![
+                path(&["a", "b.txt"]),
+                path(&["a", "b (conflicted copy laptop 2026-11-28 143005).txt"]),
+            ],
+            remote: Vec::new(),
+        },
+        Intent {
+            kind: IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
+                copy: path(&["c (conflicted copy laptop 2026-11-28 143005)"]),
+                identity: LocalIdentity {
+                    device: 3,
+                    inode: 4,
+                },
+                sets_aside: None,
+            }),
+            local: vec![path(&["c"])],
+            remote: vec![link("x"), link("y")],
+        },
+        Intent {
+            kind: IntentKind::TrashRemote,
+            local: Vec::new(),
+            remote: vec![link("c-file")],
+        },
+    ]
+}
+
+fn file_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn a_new_database_is_private_durable_and_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("state").join("pdrive");
+    let state = StateDb::open(&directory).unwrap();
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&directory), 0o700);
+    assert_eq!(mode(&directory.join(DATABASE_FILE)), 0o600);
+    assert_eq!(mode(&directory.join("lock")), 0o600);
+    // SQLite's own files take the database's permissions: the journal holds names too.
+    assert_eq!(mode(&directory.join(format!("{DATABASE_FILE}-wal"))), 0o600);
+    assert_eq!(mode(&directory.join(format!("{DATABASE_FILE}-shm"))), 0o600);
+    assert_eq!(state.path(), directory.join(DATABASE_FILE));
+
+    assert_eq!(state.load_settings().unwrap(), None);
+    assert!(state.load_synced().unwrap().is_empty());
+    assert!(state.load_mirror().unwrap().is_empty());
+    assert_eq!(state.load_volume_state().unwrap(), None);
+    assert!(state.load_intents().unwrap().is_empty());
+    drop(state);
+
+    // Seen from another connection: WAL is persistent, and the schema is marked as pdrive's.
+    let raw = rusqlite::Connection::open(directory.join(DATABASE_FILE)).unwrap();
+    let pragma = |name: &str| -> String {
+        raw.query_row(&format!("PRAGMA {name}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0)
+        })
+        .map(|value| match value {
+            rusqlite::types::Value::Integer(number) => number.to_string(),
+            rusqlite::types::Value::Text(text) => text,
+            other => format!("{other:?}"),
+        })
+        .unwrap()
+    };
+    assert_eq!(pragma("journal_mode"), "wal");
+    assert_eq!(pragma("user_version"), SCHEMA_VERSION.to_string());
+    assert_eq!(pragma("application_id"), 0x7064_7276.to_string());
+}
+
+#[test]
+fn every_table_round_trips_and_survives_a_reopening() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+
+    let transaction = state.begin().unwrap();
+    transaction.save_settings(&settings()).unwrap();
+    let documents = transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("Documents"),
+            &link("a-folder"),
+            &SyncedKind::Folder {
+                local: LocalIdentity {
+                    device: 3,
+                    inode: 100,
+                },
+            },
+        )
+        .unwrap();
+    let report = transaction
+        .insert_synced(
+            SyncedParent::Node(documents),
+            &name("report.pdf"),
+            &link("c-file"),
+            &file(bound(3, u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
+        )
+        .unwrap();
+    let set_aside = transaction
+        .insert_synced(
+            SyncedParent::Node(documents),
+            &name("notes.txt"),
+            &link("n-file"),
+            &file(LocalFileBinding::SetAside, 2, "r7"),
+        )
+        .unwrap();
+    let state_mirror = mirror();
+    for node in &state_mirror {
+        transaction.save_mirror_node(node).unwrap();
+    }
+    let volume = VolumeState {
+        cursor: Some(EventCursor("event-1==".to_owned())),
+        mode: RemoteMode::Steady,
+        generation: Generation(7),
+    };
+    transaction.save_volume_state(&volume).unwrap();
+    let recorded: Vec<_> = intents()
+        .iter()
+        .map(|intent| transaction.record_intent(intent).unwrap())
+        .collect();
+    transaction.commit().unwrap();
+
+    let expected_synced = vec![
+        SyncedNode {
+            id: documents,
+            parent: SyncedParent::Root,
+            name: name("Documents"),
+            remote: link("a-folder"),
+            kind: SyncedKind::Folder {
+                local: LocalIdentity {
+                    device: 3,
+                    inode: 100,
+                },
+            },
+        },
+        SyncedNode {
+            id: report,
+            parent: SyncedParent::Node(documents),
+            name: name("report.pdf"),
+            remote: link("c-file"),
+            kind: file(bound(3, u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
+        },
+        SyncedNode {
+            id: set_aside,
+            parent: SyncedParent::Node(documents),
+            name: name("notes.txt"),
+            remote: link("n-file"),
+            kind: file(LocalFileBinding::SetAside, 2, "r7"),
+        },
+    ];
+    let check = |state: &StateDb| {
+        assert_eq!(state.load_settings().unwrap(), Some(settings()));
+        assert_eq!(
+            sorted(state.load_synced().unwrap().nodes().to_vec()),
+            expected_synced
+        );
+        assert_eq!(state.load_mirror().unwrap(), state_mirror);
+        assert_eq!(state.load_volume_state().unwrap(), Some(volume.clone()));
+        let loaded = state.load_intents().unwrap();
+        assert_eq!(
+            loaded.iter().map(|intent| intent.id).collect::<Vec<_>>(),
+            recorded
+        );
+        assert_eq!(
+            loaded
+                .into_iter()
+                .map(|intent| intent.intent)
+                .collect::<Vec<_>>(),
+            intents()
+        );
+    };
+    check(&state);
+    drop(state);
+    let state = StateDb::open(home.path()).unwrap();
+    check(&state);
+}
+
+#[test]
+fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let folder = |inode| SyncedKind::Folder {
+        local: LocalIdentity { device: 1, inode },
+    };
+
+    let transaction = state.begin().unwrap();
+    let a = transaction
+        .insert_synced(SyncedParent::Root, &name("a"), &link("a"), &folder(1))
+        .unwrap();
+    let b = transaction
+        .insert_synced(
+            SyncedParent::Node(a),
+            &name("b"),
+            &link("b"),
+            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rb"),
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    // A download recorded: the file is a new inode with new content; then it moves to the root.
+    let rewritten = SyncedNode {
+        id: b,
+        parent: SyncedParent::Root,
+        name: name("b2"),
+        remote: link("b"),
+        kind: file(bound(1, 20, 11, 1_700_000_001, 6), 4, "rb2"),
+    };
+    let transaction = state.begin().unwrap();
+    transaction.replace_synced(&rewritten).unwrap();
+    transaction.delete_synced(a).unwrap();
+    assert!(transaction.delete_synced(a).is_err());
+    assert!(
+        transaction
+            .replace_synced(&SyncedNode {
+                id: SyncedId(999),
+                ..rewritten.clone()
+            })
+            .is_err()
+    );
+    transaction.commit().unwrap();
+    assert_eq!(state.load_synced().unwrap().nodes(), [rewritten]);
+
+    let transaction = state.begin().unwrap();
+    let c = transaction
+        .insert_synced(SyncedParent::Root, &name("c"), &link("c"), &folder(3))
+        .unwrap();
+    transaction.commit().unwrap();
+    assert!(c.0 > a.0 && c.0 > b.0, "{c:?} reuses an id");
+
+    // The mirror: a node rewritten in place, then removed.
+    let mut node = mirror().remove(2);
+    let transaction = state.begin().unwrap();
+    transaction.save_mirror_node(&node).unwrap();
+    node.presence = MirrorPresence::Gone(RemoteGone::Trashed);
+    node.absent_strikes = AbsentStrikes(1);
+    transaction.save_mirror_node(&node).unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(state.load_mirror().unwrap(), [node.clone()]);
+    let transaction = state.begin().unwrap();
+    transaction.delete_mirror_node(&node.link).unwrap();
+    assert!(transaction.delete_mirror_node(&node.link).is_err());
+    transaction.commit().unwrap();
+    assert!(state.load_mirror().unwrap().is_empty());
+}
+
+#[test]
+fn the_database_refuses_rows_that_break_the_synced_invariants() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let folder = |inode| SyncedKind::Folder {
+        local: LocalIdentity { device: 1, inode },
+    };
+    let transaction = state.begin().unwrap();
+    let a = transaction
+        .insert_synced(SyncedParent::Root, &name("a"), &link("a"), &folder(1))
+        .unwrap();
+    // Same place.
+    assert!(
+        transaction
+            .insert_synced(SyncedParent::Root, &name("a"), &link("other"), &folder(2))
+            .is_err()
+    );
+    // Same link.
+    assert!(
+        transaction
+            .insert_synced(SyncedParent::Root, &name("b"), &link("a"), &folder(3))
+            .is_err()
+    );
+    // Same local folder twice.
+    assert!(
+        transaction
+            .insert_synced(SyncedParent::Root, &name("c"), &link("c"), &folder(1))
+            .is_err()
+    );
+    // The same place under another parent is another place.
+    transaction
+        .insert_synced(SyncedParent::Node(a), &name("a"), &link("aa"), &folder(4))
+        .unwrap();
+    transaction.commit().unwrap();
+
+    // A parent deleted while a child still names it: refused at commit, nothing written.
+    let transaction = state.begin().unwrap();
+    transaction.delete_synced(a).unwrap();
+    assert!(transaction.commit().is_err());
+    assert_eq!(state.load_synced().unwrap().len(), 2);
+
+    // A missing parent is refused at commit too.
+    let transaction = state.begin().unwrap();
+    transaction
+        .insert_synced(
+            SyncedParent::Node(SyncedId(4242)),
+            &name("orphan"),
+            &link("orphan"),
+            &folder(9),
+        )
+        .unwrap();
+    assert!(transaction.commit().is_err());
+    assert_eq!(state.load_synced().unwrap().len(), 2);
+}
+
+#[test]
+fn an_inconsistent_synced_state_is_reported_never_repaired() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let transaction = state.begin().unwrap();
+    let file_row = transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("f"),
+            &link("f"),
+            &file(bound(1, 1, 1, 1, 1), 1, "r"),
+        )
+        .unwrap();
+    // The schema cannot say "the parent is a folder"; the engine's validation on load does.
+    transaction
+        .insert_synced(
+            SyncedParent::Node(file_row),
+            &name("under-a-file"),
+            &link("u"),
+            &file(bound(1, 2, 1, 1, 1), 1, "r"),
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+    assert!(matches!(
+        state.load_synced(),
+        Err(pdrive::state::LoadSyncedError::Tree(_))
+    ));
+    // Still there, as it was: nothing was deleted to make the state load.
+    drop(state);
+    let raw = rusqlite::Connection::open(home.path().join(DATABASE_FILE)).unwrap();
+    let rows: i64 = raw
+        .query_row("SELECT count(*) FROM synced", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 2);
+}
+
+#[test]
+fn a_transaction_that_is_not_committed_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    {
+        let transaction = state.begin().unwrap();
+        transaction.save_settings(&settings()).unwrap();
+        transaction
+            .insert_synced(
+                SyncedParent::Root,
+                &name("a"),
+                &link("a"),
+                &SyncedKind::Folder {
+                    local: LocalIdentity {
+                        device: 1,
+                        inode: 1,
+                    },
+                },
+            )
+            .unwrap();
+        for node in mirror() {
+            transaction.save_mirror_node(&node).unwrap();
+        }
+        transaction
+            .save_volume_state(&VolumeState {
+                cursor: None,
+                mode: RemoteMode::Bootstrap,
+                generation: Generation(0),
+            })
+            .unwrap();
+        for intent in intents() {
+            transaction.record_intent(&intent).unwrap();
+        }
+        // Dropped here: rolled back.
+    }
+    let check = |state: &StateDb| {
+        assert_eq!(state.load_settings().unwrap(), None);
+        assert!(state.load_synced().unwrap().is_empty());
+        assert!(state.load_mirror().unwrap().is_empty());
+        assert_eq!(state.load_volume_state().unwrap(), None);
+        assert!(state.load_intents().unwrap().is_empty());
+    };
+    check(&state);
+    drop(state);
+    check(&StateDb::open(home.path()).unwrap());
+}
+
+#[test]
+fn intents_learn_links_and_are_closed_one_by_one() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let transaction = state.begin().unwrap();
+    let ids: Vec<_> = intents()
+        .iter()
+        .map(|intent| transaction.record_intent(intent).unwrap())
+        .collect();
+    transaction.commit().unwrap();
+
+    // The upload's draft is created: its link is known before any event can echo it.
+    let transaction = state.begin().unwrap();
+    transaction
+        .add_intent_link(ids[0], &link("new-draft"))
+        .unwrap();
+    transaction.close_intent(ids[1]).unwrap();
+    assert!(transaction.close_intent(ids[1]).is_err());
+    transaction.commit().unwrap();
+
+    let mut expected = intents();
+    expected[0].remote.push(link("new-draft"));
+    expected.remove(1);
+    let loaded = state.load_intents().unwrap();
+    assert_eq!(
+        loaded.iter().map(|intent| intent.id).collect::<Vec<_>>(),
+        [ids[0], ids[2], ids[3]]
+    );
+    assert_eq!(
+        loaded
+            .into_iter()
+            .map(|intent| intent.intent)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    let transaction = state.begin().unwrap();
+    assert!(transaction.add_intent_link(ids[1], &link("late")).is_err());
+    for id in [ids[0], ids[2], ids[3]] {
+        transaction.close_intent(id).unwrap();
+    }
+    transaction.commit().unwrap();
+    assert!(state.load_intents().unwrap().is_empty());
+}
+
+#[test]
+fn the_mirror_becomes_the_engines_remote_observation() {
+    let observation = remote_observation(link("root"), &mirror()).unwrap();
+    assert_eq!(observation.root(), &link("root"));
+    assert_eq!(observation.nodes().len(), 6);
+    assert_eq!(
+        observation.get(&link("c-file")).map(|node| &node.kind),
+        Some(&RemoteKind::File(RemoteFile {
+            revision: revision("r2"),
+            sha1: Some(Sha1Digest([9; 20])),
+        }))
+    );
+    assert_eq!(
+        observation
+            .get(&link("b-folder-unknown"))
+            .map(|node| &node.kind),
+        Some(&RemoteKind::Folder(Completeness::Unknown(UnknownReason(
+            "listing interrupted".to_owned()
+        ))))
+    );
+    assert_eq!(
+        observation
+            .get(&link("e-undecryptable"))
+            .map(|node| &node.name),
+        Some(&RemoteName::Undecryptable)
+    );
+    assert_eq!(
+        observation
+            .get(&link("f-unsyncable"))
+            .map(|node| &node.name),
+        Some(&RemoteName::Unsyncable(InvalidName::ContainsSlash))
+    );
+    let gone: HashMap<_, _> = ["g-trashed", "h-left", "i-absent"]
+        .into_iter()
+        .map(|name| (name, observation.gone(&link(name))))
+        .collect();
+    assert_eq!(
+        gone,
+        HashMap::from([
+            ("g-trashed", Some(RemoteGone::Trashed)),
+            ("h-left", Some(RemoteGone::LeftScope)),
+            ("i-absent", Some(RemoteGone::ConfirmedAbsent)),
+        ])
+    );
+    assert!(observation.get(&link("g-trashed")).is_none());
+
+    // The synced root is the frame of the mirror, never one of its nodes.
+    assert!(remote_observation(link("a-folder"), &mirror()).is_err());
+}
+
+#[test]
+fn a_second_instance_is_refused_by_the_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let first = StateDb::open(home.path()).unwrap();
+    assert!(matches!(
+        StateDb::open(home.path()),
+        Err(OpenStateError::Locked(_))
+    ));
+    drop(first);
+    StateDb::open(home.path()).unwrap();
+}
+
+#[test]
+fn a_database_of_another_schema_version_is_refused_and_left_intact() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let mut state = StateDb::open(home.path()).unwrap();
+        let transaction = state.begin().unwrap();
+        transaction.save_settings(&settings()).unwrap();
+        transaction.commit().unwrap();
+    }
+    let database = home.path().join(DATABASE_FILE);
+    {
+        let raw = rusqlite::Connection::open(&database).unwrap();
+        raw.execute_batch("PRAGMA user_version = 99").unwrap();
+    }
+    let before = file_bytes(&database);
+
+    let error = StateDb::open(home.path()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenStateError::SchemaMismatch {
+                found: 99,
+                expected: SCHEMA_VERSION,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("pdrive reset"), "{error}");
+    assert_eq!(file_bytes(&database), before);
+    // The data is still there: only Louis decides to start over.
+    let raw = rusqlite::Connection::open(&database).unwrap();
+    let rows: i64 = raw
+        .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn a_database_of_another_application_or_a_damaged_file_is_refused_and_left_intact() {
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join(DATABASE_FILE);
+    {
+        let raw = rusqlite::Connection::open(&database).unwrap();
+        raw.execute_batch("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('mine');")
+            .unwrap();
+    }
+    let before = file_bytes(&database);
+    assert!(matches!(
+        StateDb::open(home.path()),
+        Err(OpenStateError::NotPdrive(_))
+    ));
+    assert_eq!(file_bytes(&database), before);
+
+    std::fs::write(&database, b"this is not a database, but someone's file").unwrap();
+    let before = file_bytes(&database);
+    assert!(matches!(
+        StateDb::open(home.path()),
+        Err(OpenStateError::Damaged { .. })
+    ));
+    assert_eq!(file_bytes(&database), before);
+}
+
+#[test]
+fn a_database_whose_pages_are_damaged_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let mut state = StateDb::open(home.path()).unwrap();
+        let transaction = state.begin().unwrap();
+        for index in 0..2_000_u64 {
+            transaction
+                .insert_synced(
+                    SyncedParent::Root,
+                    &name(&format!("folder-{index:05}")),
+                    &link(&format!("l{index}")),
+                    &SyncedKind::Folder {
+                        local: LocalIdentity {
+                            device: 1,
+                            inode: index,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    let database = home.path().join(DATABASE_FILE);
+    let mut bytes = file_bytes(&database);
+    let page = 4096;
+    assert!(bytes.len() > 8 * page);
+    // Scribble over a few whole pages of the table and its indexes (a bad sector, a write torn
+    // by a disk that lies about `fsync`).
+    for start in [3 * page, 5 * page, 7 * page] {
+        for byte in &mut bytes[start..start + page] {
+            *byte = 0xa5;
+        }
+    }
+    std::fs::write(&database, &bytes).unwrap();
+    let error = StateDb::open(home.path()).unwrap_err();
+    assert!(matches!(error, OpenStateError::Damaged { .. }), "{error}");
+    assert_eq!(file_bytes(&database), bytes);
+}

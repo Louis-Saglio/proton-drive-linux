@@ -42,6 +42,20 @@ reprise propre après coupure réseau, veille, arrêt et redémarrage ; lancé p
   sinon documenté.
 - `./gate.sh` vert.
 
+## Hérité du ticket 012
+
+- Le scan complet (`local::scan::scan`) ne rend qu'un **instantané** : chaque dossier relu à la fin
+  doit être tel qu'il a été lu, sinon l'arbre est reparcouru (3 fois) puis `KeptChanging`. Sur un
+  arbre où l'utilisateur travaille sans cesse, le démon doit réessayer avec un délai (et le dire
+  dans `status`), jamais se contenter d'une observation déchirée.
+- Un **rescan partiel** (les dossiers marqués sales par inotify) n'a pas cette garantie d'office :
+  un fichier qui sort d'un dossier rescanné vers un dossier non rescanné disparaît de la vue.
+  Règle à tenir : tout dossier source **et** destination d'un `IN_MOVED_FROM`/`IN_MOVED_TO` est
+  rescanné dans le même passage, avec le même contrôle final (réexamen de chaque dossier lu), et un
+  événement reçu pendant le passage le recommence ; à défaut, scan complet.
+- Le démon tient la base ouverte (`StateDb`, verrou d'instance) pendant toute sa vie : les
+  commandes de diagnostic qui l'ouvrent échouent alors sur `Locked`, ce qui est voulu.
+
 ## Fichiers concernés
 
 `crates/pdrive/src/daemon/`, `crates/pdrive/src/local/watch.rs`, `packaging/pdrive.service`,

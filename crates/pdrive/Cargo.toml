@@ -7,7 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+pdrive-engine = { path = "../engine" }
 pdrive-proton = { path = "../proton" }
+# The state database (ARCHITECTURE § 5): transactions that survive a crash or a power cut (WAL,
+# `synchronous=FULL`), constraints checked by the database itself. `bundled`: the same SQLite in
+# the tests and on Louis's machine, whatever the system library; no default feature (the
+# statement cache and the WebAssembly back end are not needed).
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# SHA-1 of a local file, the content identity the engine compares with Proton's declared digest
+# (ARCHITECTURE § 6.2). Same version as pdrive-proton's: no new crate is compiled.
+sha1 = "0.10"
+# The random identifier of the `.pdrive/root-id` marker, straight from the kernel
+# (`getrandom(2)`). Same version as pdrive-proton's.
+getrandom = "0.4"
 # Une quinzaine de sous-commandes à terme : aide, erreurs d'usage et options cohérentes sans
 # analyseur maison.
 clap = { version = "4", features = ["derive"] }
@@ -23,6 +35,9 @@ thiserror = "2"
 fake-proton = { path = "../fake-proton" }
 # Dossiers temporaires pour le fichier de session des tests.
 tempfile = "3"
+# Allocateur global de test qui mesure le pic du tas (scan de 50 000 fichiers, `scan_large.rs`),
+# comme pour les transferts de pdrive-proton ; déjà dans l'arbre.
+peak_alloc = "0.3"
 # Lire le fichier de session de l'essai réel (jetons comparés aux sorties, jamais affichés) ; déjà
 # dans l'arbre par pdrive-proton.
 serde_json = "1"

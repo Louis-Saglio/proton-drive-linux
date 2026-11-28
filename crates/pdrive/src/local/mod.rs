@@ -1,6 +1,8 @@
-//! Local files written by the commands: a download goes to a part file beside its target, and
-//! takes the target's name only once it has verified, never over a file that exists
-//! (ARCHITECTURE § 8.2).
+//! The local side: the scan of the synced folder ([`scan`]), and the files written by the
+//! commands — a download goes to a part file beside its target, and takes the target's name only
+//! once it has verified, never over a file that exists (ARCHITECTURE § 8.2).
+
+pub mod scan;
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};

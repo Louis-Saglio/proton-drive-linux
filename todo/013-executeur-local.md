@@ -67,3 +67,21 @@ Sémantique des actions locales du plan (`pdrive_engine::Action`) :
   (ARCHITECTURE § 9).
 - Les tests de l'exécuteur peuvent réutiliser les scénarios du moteur : l'exécuteur strict de
   `crates/engine/tests/common/mod.rs` dit, action par action, ce qui est attendu.
+
+## Hérité du ticket 012
+
+- La table `audit` n'existe pas encore : l'ajouter au `SCHEMA` de `crates/pdrive/src/state.rs` et
+  incrémenter `SCHEMA_VERSION` (une base de la version 1 est alors refusée, jamais migrée :
+  acceptable, rien n'est publié). Mêmes conventions : `STRICT`, une erreur par fonction,
+  écriture par `StateTransaction`.
+- Lignes `synced` : `StateTransaction::insert_synced` (la base choisit l'id, jamais réutilisé)
+  pour `RowRef::New`, `replace_synced` pour `RowRef::Existing`, `delete_synced` (dans n'importe
+  quel ordre pour un sous-arbre : la clé étrangère du parent est vérifiée au `commit`). La place
+  unique est vérifiée **à chaque instruction** : dans une transaction, supprimer les lignes
+  `forgets` avant d'écrire la ligne qui reprend leur place.
+- Intentions : `record_intent` (transaction à elle seule, **avant** l'effet), `close_intent` dans
+  la transaction qui écrit le résultat. `IntentKind::RenameLocalToConflictCopy` porte déjà la copie,
+  son identité attendue et la ligne mise de côté pour la reprise.
+- Le scan (`local::scan`) lit les dossiers par descripteur, sans suivre les liens ; l'exécuteur
+  devrait faire de même pour ses préconditions (`openat` relatif au parent avec `O_NOFOLLOW`,
+  `statx`), plutôt que des chemins absolus résolus à chaque appel.
