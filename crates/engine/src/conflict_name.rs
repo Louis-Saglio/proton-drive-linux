@@ -205,14 +205,32 @@ pub fn swap_name<S: BuildHasher>(
     taken: &HashSet<NodeName, S>,
 ) -> Option<NodeName> {
     (1..=taken.len() + 1).find_map(|attempt| {
-        let prefix = format!(".pdrive-swap-{attempt}-");
-        let budget = MAX_NAME_BYTES.saturating_sub(prefix.len());
-        let candidate = format!(
-            "{prefix}{}",
-            truncate_at_char_boundary(original.as_str(), budget)
-        );
-        NodeName::new(candidate)
+        NodeName::new(swap_candidate(original, attempt))
             .ok()
             .filter(|name| !taken.contains(name))
     })
+}
+
+fn swap_candidate(original: &NodeName, attempt: usize) -> String {
+    let prefix = format!(".pdrive-swap-{attempt}-");
+    let budget = MAX_NAME_BYTES.saturating_sub(prefix.len());
+    format!(
+        "{prefix}{}",
+        truncate_at_char_boundary(original.as_str(), budget)
+    )
+}
+
+/// Whether `candidate` is one of the names [`swap_name`] gives `original`: a node parked there
+/// is already out of the way, and needs no other parking name.
+#[must_use]
+pub fn is_swap_name_of(candidate: &NodeName, original: &NodeName) -> bool {
+    let Some(rest) = candidate.as_str().strip_prefix(".pdrive-swap-") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest.get(..digits)
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .is_some_and(|attempt| {
+            attempt > 0 && swap_candidate(original, attempt) == candidate.as_str()
+        })
 }

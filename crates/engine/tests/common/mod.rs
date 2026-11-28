@@ -5,7 +5,7 @@
 
 #![allow(dead_code, reason = "each test file uses part of the harness")]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
@@ -121,6 +121,8 @@ pub struct World {
     /// Contents written by the user (a later edit of the same local file replaces its entry).
     pub written: Vec<String>,
     pub reports: Vec<String>,
+    /// Every setup step and perturbation, as the calls that replay it (for a failing case).
+    pub trace: Vec<String>,
     counter: u64,
 }
 
@@ -174,6 +176,11 @@ impl World {
                 SyncedParent::Root => None,
                 SyncedParent::Node(parent) => Some(parent),
             };
+            assert!(
+                names.len() <= self.synced.len(),
+                "cycle among the synced rows at {}",
+                id.0
+            );
         }
         names.reverse();
         names.join("/")
@@ -189,6 +196,7 @@ impl World {
     }
 
     pub fn synced_folder(&mut self, path: &str) {
+        self.trace.push(format!("synced_folder({path:?})"));
         let path = split(path);
         let identity = self.identity();
         let link = format!("L{}", self.next());
@@ -225,6 +233,8 @@ impl World {
     }
 
     pub fn synced_file(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("synced_file({path:?}, {content:?})"));
         let path = split(path);
         let identity = self.identity();
         let signature = self.signature(content);
@@ -296,17 +306,13 @@ impl World {
             Some(node) if !new_inode => node.identity,
             _ => self.identity(),
         };
-        if let Some(LocalNode {
-            kind: LocalKind::File {
-                content: previous, ..
-            },
-            ..
-        }) = self.local.get(&key)
-            && let Some(position) = self.written.iter().position(|written| written == previous)
-        {
-            // The user overwrote their own version: not pdrive's to keep.
-            self.written.remove(position);
-        }
+        let previous = match self.local.get(&key) {
+            Some(LocalNode {
+                kind: LocalKind::File { content, .. },
+                ..
+            }) => Some(content.clone()),
+            _ => None,
+        };
         self.written.push(content.to_owned());
         self.local.insert(
             key,
@@ -321,24 +327,48 @@ impl World {
                 not_utf8: false,
             },
         );
+        if let Some(previous) = previous {
+            self.forgive(&previous);
+        }
+    }
+
+    /// The user destroyed a version of their own: if no copy of it exists anywhere (it was
+    /// never synced), it is not pdrive's to keep. A version pdrive had already copied stays
+    /// owed: that copy must survive (in a trash or the revision history).
+    fn forgive(&mut self, content: &str) {
+        if !self
+            .present_contents()
+            .iter()
+            .any(|present| present == content)
+            && let Some(position) = self.written.iter().position(|written| written == content)
+        {
+            self.written.remove(position);
+        }
     }
 
     /// Creates or edits in place (same inode).
     pub fn local_write(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("local_write({path:?}, {content:?})"));
         self.local_file_write(path, content, true, false);
     }
 
     pub fn local_write_unhashed(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("local_write_unhashed({path:?}, {content:?})"));
         self.local_file_write(path, content, false, false);
     }
 
     /// An editor's save: a new inode under the same name.
     pub fn local_replace(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("local_replace({path:?}, {content:?})"));
         self.local_file_write(path, content, true, true);
     }
 
     /// The observer hashes a file the plan asked about.
     pub fn local_hash(&mut self, path: &str) {
+        self.trace.push(format!("local_hash({path:?})"));
         if let Some(LocalNode {
             kind: LocalKind::File { hashed, .. },
             ..
@@ -350,6 +380,7 @@ impl World {
 
     /// New modification time, same bytes.
     pub fn local_touch(&mut self, path: &str) {
+        self.trace.push(format!("local_touch({path:?})"));
         let key = split(path);
         let content = match &self.local[&key].kind {
             LocalKind::File { content, .. } => content.clone(),
@@ -368,12 +399,14 @@ impl World {
     }
 
     pub fn local_hard_link(&mut self, path: &str) {
+        self.trace.push(format!("local_hard_link({path:?})"));
         if let LocalKind::File { links, .. } = &mut self.local.get_mut(&split(path)).unwrap().kind {
             *links = HardLinks::Multiple;
         }
     }
 
     pub fn local_mkdir(&mut self, path: &str) {
+        self.trace.push(format!("local_mkdir({path:?})"));
         let identity = self.identity();
         self.local.insert(
             split(path),
@@ -386,6 +419,7 @@ impl World {
     }
 
     pub fn local_symlink(&mut self, path: &str) {
+        self.trace.push(format!("local_symlink({path:?})"));
         let identity = self.identity();
         self.local.insert(
             split(path),
@@ -400,16 +434,33 @@ impl World {
     /// A file whose real name is not UTF-8 (`placeholder` stands for it in the test).
     pub fn local_not_utf8(&mut self, placeholder: &str, content: &str) {
         self.local_write(placeholder, content);
+        self.trace.pop();
+        self.trace
+            .push(format!("local_not_utf8({placeholder:?}, {content:?})"));
         self.local.get_mut(&split(placeholder)).unwrap().not_utf8 = true;
     }
 
     pub fn local_remove(&mut self, path: &str) {
+        self.trace.push(format!("local_remove({path:?})"));
         let key = split(path);
+        let removed: Vec<String> = self
+            .local
+            .iter()
+            .filter(|(candidate, _)| candidate.starts_with(&key))
+            .filter_map(|(_, node)| match &node.kind {
+                LocalKind::File { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
         self.local
             .retain(|candidate, _| !candidate.starts_with(&key));
+        for content in removed {
+            self.forgive(&content);
+        }
     }
 
     pub fn local_move(&mut self, from: &str, to: &str) {
+        self.trace.push(format!("local_move({from:?}, {to:?})"));
         let from = split(from);
         let to = split(to);
         let moved: Vec<(Vec<String>, LocalNode)> = self
@@ -429,6 +480,7 @@ impl World {
 
     /// The folder's listing fails: its content is not observed.
     pub fn local_unreadable(&mut self, path: &str) {
+        self.trace.push(format!("local_unreadable({path:?})"));
         self.local.get_mut(&split(path)).unwrap().kind = LocalKind::Folder(Completeness::Unknown(
             UnknownReason("permission denied".to_owned()),
         ));
@@ -448,6 +500,10 @@ impl World {
                 RemoteNameState::Undecryptable => "<undecryptable>".to_owned(),
             });
             current = entry.parent.clone();
+            assert!(
+                names.len() <= self.remote.len(),
+                "cycle in the remote tree at {link}"
+            );
         }
         names.reverse();
         names.join("/")
@@ -498,15 +554,21 @@ impl World {
     }
 
     pub fn remote_write(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("remote_write({path:?}, {content:?})"));
         self.remote_file_write(path, content, true);
     }
 
     pub fn remote_write_without_sha1(&mut self, path: &str, content: &str) {
+        self.trace
+            .push(format!("remote_write_without_sha1({path:?}, {content:?})"));
         self.remote_file_write(path, content, false);
     }
 
     /// A new revision whose content is the same (a client re-uploaded it).
     pub fn remote_same_content_revision(&mut self, path: &str) {
+        self.trace
+            .push(format!("remote_same_content_revision({path:?})"));
         let link = self.link(path);
         let revision = format!("R{}", self.next());
         if let RemoteContent::File { revision: slot, .. } =
@@ -517,6 +579,7 @@ impl World {
     }
 
     pub fn remote_mkdir(&mut self, path: &str) {
+        self.trace.push(format!("remote_mkdir({path:?})"));
         let key = split(path);
         let parent = self.remote_parent_link(&key);
         let link = format!("L{}", self.next());
@@ -548,6 +611,7 @@ impl World {
 
     /// Trashed by another client; the mirror learned it for the whole subtree.
     pub fn remote_trash(&mut self, path: &str) {
+        self.trace.push(format!("remote_trash({path:?})"));
         let link = self.link(path);
         for gone in self.remote_subtree(&link) {
             let entry = self.remote.remove(&gone).unwrap();
@@ -558,16 +622,44 @@ impl World {
         }
     }
 
-    /// Trashed, but the mirror only knows about the folder itself.
+    /// Trashed, but the mirror only knows about the folder itself (what was below it is in
+    /// Proton's trash all the same).
     pub fn remote_trash_top_only(&mut self, path: &str) {
+        self.trace.push(format!("remote_trash_top_only({path:?})"));
         let link = self.link(path);
         for gone in self.remote_subtree(&link) {
-            self.remote.remove(&gone);
+            let entry = self.remote.remove(&gone).unwrap();
+            if let RemoteContent::File { content, .. } = entry.content {
+                self.remote_trash.push((gone, Some(content)));
+            }
+        }
+        self.gone.insert(link, RemoteGone::Trashed);
+    }
+
+    /// Trashed, as the real mirror learns it (note 10, a single event per subtree): it cascades
+    /// the verdict onto every descendant it knew (each synced node), not onto what it never saw.
+    pub fn remote_trash_known(&mut self, path: &str) {
+        self.trace.push(format!("remote_trash_known({path:?})"));
+        let link = self.link(path);
+        let known: HashSet<String> = self
+            .synced
+            .values()
+            .map(|row| row.remote.0.clone())
+            .collect();
+        for gone in self.remote_subtree(&link) {
+            let entry = self.remote.remove(&gone).unwrap();
+            if let RemoteContent::File { content, .. } = entry.content {
+                self.remote_trash.push((gone.clone(), Some(content)));
+            }
+            if known.contains(&gone) {
+                self.gone.insert(gone, RemoteGone::Trashed);
+            }
         }
         self.gone.insert(link, RemoteGone::Trashed);
     }
 
     pub fn remote_move(&mut self, from: &str, to: &str) {
+        self.trace.push(format!("remote_move({from:?}, {to:?})"));
         let link = self.link(from);
         let key = split(to);
         let parent = self.remote_parent_link(&key);
@@ -577,16 +669,22 @@ impl World {
     }
 
     pub fn remote_rename_raw(&mut self, path: &str, raw: &str) {
+        self.trace
+            .push(format!("remote_rename_raw({path:?}, {raw:?})"));
         let link = self.link(path);
         self.remote.get_mut(&link).unwrap().name = RemoteNameState::Raw(raw.to_owned());
     }
 
     pub fn remote_make_undecryptable(&mut self, path: &str) {
+        self.trace
+            .push(format!("remote_make_undecryptable({path:?})"));
         let link = self.link(path);
         self.remote.get_mut(&link).unwrap().name = RemoteNameState::Undecryptable;
     }
 
     pub fn remote_add_undecryptable(&mut self, parent: &str) -> String {
+        self.trace
+            .push(format!("remote_add_undecryptable({parent:?})"));
         let parent = if parent.is_empty() {
             ROOT.to_owned()
         } else {
@@ -610,11 +708,13 @@ impl World {
 
     /// Missing from the mirror without any proof of deletion.
     pub fn remote_vanish(&mut self, path: &str) {
+        self.trace.push(format!("remote_vanish({path:?})"));
         let link = self.link(path);
         self.hidden.push(link);
     }
 
     pub fn remote_incomplete(&mut self, path: &str) {
+        self.trace.push(format!("remote_incomplete({path:?})"));
         let link = self.link(path);
         self.remote.get_mut(&link).unwrap().content = RemoteContent::Folder(Completeness::Unknown(
             UnknownReason("not listed".to_owned()),
@@ -854,6 +954,29 @@ impl World {
         );
     }
 
+    /// A node the mirror does not show yet (created elsewhere, its event not read) holds the
+    /// name: Proton refuses the write (2500) and the action fails. The engine could not know;
+    /// a holder it could see is an engine bug ([`Self::assert_remote_free`]).
+    /// The error names the node (`ConflictLinkID`): the mirror reads it and shows it from now on.
+    fn remote_name_held_unseen(&mut self, parent: &str, name: &NodeName) -> bool {
+        let holder = self
+            .remote
+            .iter()
+            .find(|(link, entry)| {
+                entry.parent == parent
+                    && self.hidden.contains(link)
+                    && matches!(&entry.name, RemoteNameState::Valid(existing) if existing == name.as_str())
+            })
+            .map(|(link, _)| link.clone());
+        match holder {
+            Some(holder) => {
+                self.hidden.retain(|link| *link != holder);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn assert_remote_free(&self, parent: &str, name: &NodeName) {
         assert!(
             parent == ROOT
@@ -887,26 +1010,68 @@ impl World {
 
     /// Applies every action in order.
     pub fn apply(&mut self, plan: &Plan) {
-        self.run(plan, None);
+        self.apply_with(plan, &HashMap::new());
     }
 
     /// Applies the actions up to `crash`, whose side effect happens but whose `synced` write is
     /// lost (the process dies in between, ARCHITECTURE § 9); the rest never runs.
     pub fn apply_crashing(&mut self, plan: &Plan, crash: ActionId) {
-        self.run(plan, Some(crash));
+        self.apply_with(plan, &HashMap::from([(crash, Mishap::Crashes)]));
     }
 
-    fn run(&mut self, plan: &Plan, crash: Option<ActionId>) {
+    /// Applies the plan as the executor does when some actions go wrong: the dependents of an
+    /// action that failed (or whose answer was lost) are skipped, the rest goes on. Returns the
+    /// actions whose effect happened.
+    pub fn apply_with(
+        &mut self,
+        plan: &Plan,
+        mishaps: &HashMap<ActionId, Mishap>,
+    ) -> Vec<pdrive_engine::PlannedAction> {
         let mut rows: HashMap<ActionId, u64> = HashMap::new();
         let mut links: HashMap<ActionId, String> = HashMap::new();
+        let mut skipped: HashSet<ActionId> = HashSet::new();
+        let mut done = Vec::new();
         for planned in &plan.actions {
-            let before_crash = (crash == Some(planned.id)).then(|| self.synced.clone());
-            self.run_one(planned, &mut rows, &mut links);
-            if let Some(rows_before) = before_crash {
-                self.synced = rows_before;
-                return;
+            if planned
+                .depends_on
+                .iter()
+                .any(|dependency| skipped.contains(dependency))
+            {
+                skipped.insert(planned.id);
+                continue;
             }
+            match mishaps.get(&planned.id) {
+                None => {
+                    if self.run_one(planned, &mut rows, &mut links) == Effect::Refused {
+                        skipped.insert(planned.id);
+                        continue;
+                    }
+                }
+                Some(Mishap::Fails) => {
+                    skipped.insert(planned.id);
+                    continue;
+                }
+                Some(mishap @ (Mishap::LosesRecord | Mishap::Crashes)) => {
+                    let rows_before = self.synced.clone();
+                    let effect = self.run_one(planned, &mut rows, &mut links);
+                    self.synced = rows_before;
+                    // Nothing later may name what this action created: its row was never
+                    // written, and the executor only knows of a failure.
+                    rows.remove(&planned.id);
+                    links.remove(&planned.id);
+                    skipped.insert(planned.id);
+                    if effect == Effect::Done {
+                        done.push(planned.clone());
+                    }
+                    if *mishap == Mishap::Crashes {
+                        return done;
+                    }
+                    continue;
+                }
+            }
+            done.push(planned.clone());
         }
+        done
     }
 
     fn run_one(
@@ -914,7 +1079,7 @@ impl World {
         planned: &pdrive_engine::PlannedAction,
         rows: &mut HashMap<ActionId, u64>,
         links: &mut HashMap<ActionId, String>,
-    ) {
+    ) -> Effect {
         {
             let resolve_folder = |reference: &RemoteFolderRef| match reference {
                 RemoteFolderRef::Link(link) => link.0.clone(),
@@ -972,6 +1137,9 @@ impl World {
                         panic!("not a local file")
                     };
                     let parent = resolve_folder(&destination.parent);
+                    if self.remote_name_held_unseen(&parent, &destination.name) {
+                        return Effect::Refused;
+                    }
                     self.assert_remote_free(&parent, &destination.name);
                     let link = format!("L{}", self.next());
                     let revision = format!("R{}", self.next());
@@ -1189,6 +1357,9 @@ impl World {
                     let key = Self::local_key(source);
                     self.check_local(&key, &LocalExpectation::Folder(*identity));
                     let parent = resolve_folder(&destination.parent);
+                    if self.remote_name_held_unseen(&parent, &destination.name) {
+                        return Effect::Refused;
+                    }
                     self.assert_remote_free(&parent, &destination.name);
                     let link = format!("L{}", self.next());
                     self.remote.insert(
@@ -1256,7 +1427,16 @@ impl World {
                         link.0
                     );
                     let parent = resolve_folder(&to.parent);
+                    if self.remote_name_held_unseen(&parent, &to.name) {
+                        return Effect::Refused;
+                    }
                     self.assert_remote_free(&parent, &to.name);
+                    // Proton refuses a move under itself; the engine must never ask for one.
+                    assert!(
+                        !self.remote_subtree(&link.0).contains(&parent),
+                        "{} moved under itself",
+                        link.0
+                    );
                     let entry = self.remote.get_mut(&link.0).unwrap();
                     entry.parent = parent;
                     entry.name = RemoteNameState::Valid(to.name.as_str().to_owned());
@@ -1339,6 +1519,7 @@ impl World {
                 Action::ReportUnsyncable { .. } => {}
             }
         }
+        Effect::Done
     }
 
     /// Plans and applies until a plan has nothing left to do; returns the number of cycles
@@ -1421,6 +1602,44 @@ impl World {
         );
     }
 
+    /// Every content that exists anywhere: on either side (frozen nodes included), in either
+    /// trash, in the revision history.
+    pub fn present_contents(&self) -> Vec<String> {
+        let mut present: Vec<String> = self
+            .local
+            .values()
+            .filter_map(|node| match &node.kind {
+                LocalKind::File { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        present.extend(
+            self.remote
+                .values()
+                .filter_map(|entry| match &entry.content {
+                    RemoteContent::File { content, .. } => Some(content.clone()),
+                    RemoteContent::Folder(_) => None,
+                }),
+        );
+        present.extend(
+            self.local_trash
+                .iter()
+                .chain(&self.remote_trash)
+                .filter_map(|(_, content)| content.clone()),
+        );
+        present.extend(self.remote_history.iter().cloned());
+        present
+    }
+
+    /// Like [`Self::assert_nothing_lost`], also counting what sits frozen on either side (a
+    /// file under a name Linux cannot hold, an undecryptable node).
+    pub fn assert_nothing_lost_anywhere(&self) {
+        let present = self.present_contents();
+        for content in &self.written {
+            assert!(present.contains(content), "content {content:?} was lost");
+        }
+    }
+
     /// Every content ever written by a perturbation is somewhere: a file on either side, or in
     /// either trash.
     pub fn assert_nothing_lost(&self) {
@@ -1441,6 +1660,26 @@ impl World {
             assert!(present.contains(content), "content {content:?} was lost");
         }
     }
+}
+
+/// Whether an action's effect happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Done,
+    /// The world refused it for a reason the engine could not see (the action fails).
+    Refused,
+}
+
+/// How one action of a plan goes wrong (ARCHITECTURE § 8, § 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mishap {
+    /// No effect (refused, network down): its dependents are skipped, the rest goes on.
+    Fails,
+    /// The effect happens but its answer is lost (a timeout after the server did it): its row
+    /// is not written, its dependents are skipped, the rest goes on.
+    LosesRecord,
+    /// The effect happens and the process dies before writing its row: nothing else runs.
+    Crashes,
 }
 
 /// Sorted, for comparisons that do not depend on order.

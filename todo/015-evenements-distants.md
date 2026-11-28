@@ -34,6 +34,21 @@ déduire une suppression d'une absence, et en absorbant l'écho de nos propres �
   S1–S15 sont vérifiés par un test de modèle (opérations distantes aléatoires, pannes aléatoires).
 - `./gate.sh` vert.
 
+## Hérité du ticket 011 (contrat du miroir, ARCHITECTURE § 6.2)
+
+- Le moteur ne déduit plus côté distant une suppression d'un ancêtre supprimé : **chaque** nœud
+  synchronisé disparu doit avoir son propre verdict dans `RemoteObservation::gone`. Le miroir
+  cascade donc le retrait d'un dossier (corbeille, suppression, sortie du périmètre) sur tous les
+  descendants qu'il connaît, et garde ces verdicts tant qu'une ligne `synced` les nomme (une
+  restauration du dossier donne un nouveau lien à sa ligne : seul le miroir connaît encore les
+  anciens liens des descendants).
+- Il n'affirme le retrait d'un dossier qu'après avoir relu ce qui en est sorti (un nœud déplacé
+  hors du dossier avant sa mise à la corbeille n'est pas parti).
+- Un refus 2500 (nom pris) nomme le lien en conflit : le relire, pour que le cycle suivant le voie.
+- Un nœud jamais vu par le miroir sous un dossier que pdrive met à la corbeille part avec lui dans
+  la corbeille Proton (course inévitable, sans perte) ; le test de modèle du critère ci-dessous le
+  tolère, mais pas qu'un nœud connu soit supprimé sans verdict.
+
 ## Fichiers concernés
 
 `crates/proton/src/events.rs`, `crates/engine/src/remote_decision.rs`,

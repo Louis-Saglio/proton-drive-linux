@@ -471,10 +471,18 @@ fn folder_moved_locally_and_deleted_remotely_comes_back_whole() {
     settle(&mut world);
 }
 
+/// What was in the folder may have left it before the trash (ticket 011): until the mirror
+/// proves each child gone too, the local folder stays.
 #[test]
-fn folder_trashed_remotely_known_only_at_its_top_trashes_the_local_folder() {
+fn folder_trashed_remotely_known_only_at_its_top_waits_for_its_children_s_verdicts() {
     let mut world = base();
     world.remote_trash_top_only("docs");
+    assert_eq!(plan(&world), lines(&["report docs: DeletionBlocked"]));
+    let link = world.synced[&world.synced_id("docs/a.txt").0]
+        .remote
+        .0
+        .clone();
+    world.gone.insert(link, pdrive_engine::RemoteGone::Trashed);
     assert_eq!(plan(&world), lines(&["trash-local docs"]));
     settle(&mut world);
 }

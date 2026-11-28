@@ -21,7 +21,9 @@ pub enum DeletionProof {
     AbsentFromCompleteFolder,
     /// The verdict of a remote read by ID.
     Remote(RemoteGone),
-    /// Not observed, under a synced folder itself deleted on the same side.
+    /// Not observed locally, under a synced folder itself deleted locally (a complete scan sees
+    /// whatever left it). Never on the remote side: there, only the mirror knows what left a
+    /// folder before its trash, and it proves each node it knew.
     AncestorDeleted,
 }
 
@@ -125,6 +127,14 @@ impl Pairing {
             .flatten()
             .map(crate::model::LocalEntryId)
     }
+
+    /// Whether a synced node's remote version was found again: its index in
+    /// [`RemoteObservation::nodes`] (by link, or the node pdrive was restoring, § 9).
+    #[must_use]
+    pub fn remote_index(&self, id: SyncedId) -> Option<usize> {
+        let position = *self.positions.get(&id)?;
+        self.remote_of_synced.get(position).copied().flatten()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,34 +212,35 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
         }
     }
     let anchoring = anchor_remote(remote);
-    // Remotely gone for sure: proven, or absent under a node gone for sure.
-    let mut remote_gone: Vec<Gone> = Vec::with_capacity(nodes.len());
-    for (position, node) in nodes.iter().enumerate() {
-        let absent = remote_of_synced.get(position) == Some(&None);
-        let parent_gone = match node.parent {
-            SyncedParent::Root => false,
-            SyncedParent::Node(parent) => {
-                synced
-                    .position(parent)
-                    .and_then(|parent| remote_gone.get(parent))
-                    == Some(&Gone::Proven)
-            }
-        };
-        remote_gone.push(
-            if absent && (remote.gone(&node.remote).is_some() || parent_gone) {
+    // Remotely gone for sure: absent and proven so by the mirror, node by node. Never deduced
+    // from a gone ancestor: what left the folder before it was trashed, and is missing from the
+    // mirror since, would be taken for gone (ticket 011). The mirror cascades the verdict of a
+    // folder onto every descendant it knows (ARCHITECTURE § 6.2).
+    let remote_gone: Vec<Gone> = nodes
+        .iter()
+        .enumerate()
+        .map(|(position, node)| {
+            if remote_of_synced.get(position) == Some(&None) && remote.gone(&node.remote).is_some()
+            {
                 Gone::Proven
             } else {
                 Gone::NotProven
-            },
-        );
-    }
+            }
+        })
+        .collect();
 
     // 2. Local, by inode, for folders and singly linked files of the synced kind.
-    let by_identity: HashMap<_, usize> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(position, node)| node.local_identity().map(|identity| (identity, position)))
-        .collect();
+    //    An inode two rows share (the links of a hard-linked file, one row each) names neither:
+    //    those are paired by place.
+    let mut by_identity: HashMap<_, Option<usize>> = HashMap::new();
+    for (position, node) in nodes.iter().enumerate() {
+        if let Some(identity) = node.local_identity() {
+            by_identity
+                .entry(identity)
+                .and_modify(|shared| *shared = None)
+                .or_insert(Some(position));
+        }
+    }
     for (index, entry) in entries.iter().enumerate() {
         let identifies = match &entry.kind {
             LocalEntryKind::Folder(_) => true,
@@ -239,7 +250,7 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
         if !identifies {
             continue;
         }
-        if let Some(&position) = by_identity.get(&entry.identity)
+        if let Some(&Some(position)) = by_identity.get(&entry.identity)
             && nodes.get(position).map(super::model::SyncedNode::node_kind)
                 == kind_of_entry(&entry.kind)
             && local_of_synced.get(position) == Some(&None)
@@ -503,12 +514,10 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
                     }
                 }
             }
+            // Each node needs its own verdict (see `remote_gone` above).
             None => match remote.gone(&node.remote) {
                 Some(gone) => Delta::Deleted(DeletionProof::Remote(gone)),
-                None => match parent_position.and_then(|parent| remote_delta.get(parent)) {
-                    Some(Delta::Deleted(_)) => Delta::Deleted(DeletionProof::AncestorDeleted),
-                    _ => Delta::Unknown(UnknownCause::NotObserved),
-                },
+                None => Delta::Unknown(UnknownCause::NotObserved),
             },
         };
         remote_delta.push(remote_change);

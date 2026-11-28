@@ -562,7 +562,7 @@ recrée la base (et donc impose une resynchronisation par fusion, sans suppressi
 | Table | Contenu |
 | --- | --- |
 | `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
-| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). |
+| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). L'identité locale est unique entre dossiers, et un dossier ne partage la sienne avec aucun fichier ; deux fichiers peuvent la partager (les liens d'un fichier à liens multiples, synchronisés par chemin, une ligne chacun : ticket 011) — pas d'index `UNIQUE` sur `(dev, ino)`. |
 | `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `state` (actif/corbeille), `name` (ou erreur de déchiffrement), `revision_id`, `previous_revision_id`, `size`, `sha1`, `seen_generation`, `absent_strikes`. Aucun chemin stocké. |
 | `volume_state` | curseur d'événements, mode (`Bootstrap`/`Steady`/`Resync`/`Stopped(raison)`), génération. |
 | `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). |
@@ -613,11 +613,21 @@ enum Delta { Unchanged, Created, Deleted(Proof), Changed { content: bool, moved:
   Jamais le mtime distant. SHA-1 distant inconnu (révision sans `XAttr`, cas réel, § 4.5) : une
   révision différente compte comme un changement de contenu (on ne déduit jamais « même
   contenu » d'une absence).
-- `Deleted` exige une preuve : local = absent d'un dossier `Complete` ; distant = verdict de
-  relecture par ID (corbeille explicite, sortie de périmètre, ou absence constatée deux fois) ;
-  des deux côtés, absent sous un dossier lui-même supprimé du même côté (`AncestorDeleted` : le
-  miroir n'a besoin de la preuve que pour le dossier mis à la corbeille — il doit donc avoir relu
-  ce qui en est sorti avant de l'affirmer). Sans preuve : `Unknown`, le nœud est gelé.
+- `Deleted` exige une preuve : local = absent d'un dossier `Complete`, ou absent sous un dossier
+  lui-même supprimé localement (`AncestorDeleted` : le scan complet voit, par inode, tout ce qui
+  en est sorti) ; distant = verdict de relecture par ID (corbeille explicite, sortie de périmètre,
+  ou absence constatée deux fois), **nœud par nœud**. Sans preuve : `Unknown`, le nœud est gelé.
+- **Contrat du miroir distant** (révisé au ticket 011, à tenir par le ticket 015) : un seul
+  événement décrit le retrait de tout un sous-arbre (note 10) ; le miroir **cascade** ce verdict sur
+  chaque descendant qu'il connaît (toute ligne `synced` en fait partie), et ne l'affirme qu'après
+  avoir relu ce qui en est sorti. Le moteur ne déduit plus côté distant une suppression d'un ancêtre
+  supprimé : un nœud sorti du dossier avant sa mise à la corbeille, puis absent du miroir, aurait
+  été pris pour supprimé (et sa version locale mise à la corbeille) ; et la restauration d'un
+  dossier (qui donne un nouveau lien à sa ligne) aurait fait perdre leur preuve à ses descendants,
+  gelés alors pour toujours sans rapport. Un dossier distant mis à la corbeille dont un descendant
+  synchronisé n'a pas encore de verdict n'est donc pas supprimé localement (`DeletionBlocked`,
+  passager). Un refus 2500 (nom pris par un nœud que le miroir ne montre pas encore) nomme le
+  lien en conflit : le miroir le relit.
 
 Mis en œuvre au ticket 010 (`crates/engine/src/delta.rs`), avec en plus :
 
@@ -711,7 +721,24 @@ Règles générales (inspirées du moteur Windows et de Dropbox, note 07 § 5 et
   dossier créé là où est assis un fichier qui doit y entrer) : un des nœuds est garé sous un nom
   caché libre `.pdrive-swap-N-nom`, puis rejoint sa place. La ligne d'un nœud garé dont l'autre côté
   est déjà à sa place enregistre la place de garage : un arrêt entre les deux laisse au cycle
-  suivant un simple déplacement du côté garé.
+  suivant un simple déplacement du côté garé. Précisé au ticket 011 (interblocages et boucles
+  trouvés par les tests de propriétés) : un nœud **à mettre à la corbeille** qui occupe une place
+  voulue est garé lui aussi (sa ligne avec lui, pour qu'un échec de la corbeille ne se lise pas
+  comme un déplacement par l'utilisateur), puis mis à la corbeille depuis le garage ; un nom de
+  garage évite aussi les places que tiennent des lignes ; une ligne déjà garée sous un nom de
+  garage de ce nom y reste tant que sa place est tenue (par une ligne gelée, par exemple) au lieu
+  d'en changer à chaque cycle ; la corbeille d'un dossier n'attend plus un descendant dont la ligne
+  en est déjà sortie, mais attend tant qu'une ligne descendante y pend encore (une ligne orpheline
+  rendrait `synced` invalide : mieux vaut `Stalled`, signalé).
+- **Dépendances des lignes** (ticket 011) : une action qui donne à une ligne une place libérée plus
+  tôt dans le plan (oubli, corbeille, déplacement) dépend de l'action qui la libère ; une ligne
+  placée sous une ligne que le plan déplace, elle ou l'un de ses ancêtres, dépend de ces
+  déplacements (sinon un échec laisserait
+  deux lignes à la même place, ou un cycle de parents). Une révision (téléchargée ou envoyée)
+  attend les déplacements de son propre nœud (un fichier téléchargé est un nouvel inode : un
+  déplacement émis après lui attendrait l'ancien).
+- Une ligne **mise de côté** retrouvée par l'appariement avec le contenu distant (téléchargement
+  fait mais non enregistré, § 9) est adoptée, liée au fichier retrouvé.
 - **Copies de conflit** : conflit d'édition → le distant garde son nom et sa place ; la version
   locale devient la copie **là où l'utilisateur l'a laissée** (son dossier local), puis est envoyée.
   Collision de noms → gagne le nœud déjà à cette place à distance, sinon celui déjà là localement ;
@@ -1084,6 +1111,30 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    fin sous un nom, dans une copie de conflit ou dans une corbeille), **idempotence** (un cycle de
    plus ne fait rien), **une exclusion ne supprime rien**, **une observation incomplète ne supprime
    rien**. La graine fautive est affichée et l'entrée réduite.
+   Mis en œuvre au ticket 011 (`crates/engine/tests/properties.rs`, sur le monde de
+   `tests/common`) : arbre synchronisé de profondeur ≤ 3, noms tirés d'un petit ensemble qui
+   provoque les collisions (casse, extension, fichier caché, nom de copie de conflit, nom de garage,
+   `.pdrive`) ; en une à trois manches, des perturbations indépendantes de chaque côté (dont
+   éditions et créations identiques des deux côtés, déplacements croisés formant un cycle, fichiers
+   non hachés, révisions sans SHA-1, liens multiples, liens symboliques, noms non UTF-8, noms
+   distants inapplicables, nœuds indéchiffrables, dossier local illisible, listing distant
+   incomplet, nœud absent du miroir) puis des cycles dont les actions échouent, perdent leur réponse
+   (effet fait, ligne non écrite), ou dont le plan s'arrête ou plante ; les demandes de hachage sont
+   satisfaites dans la boucle ; le refus 2500 d'un nom pris par un nœud invisible apprend le nœud au
+   miroir. Invariants : exécuteur strict à chaque action, lignes valides après chaque cycle, jamais
+   `Stalled` ni `NoConflictName`, repos en ≤ 10 cycles avec ce qui est gelé puis après levée des
+   observations incomplètes, convergence exacte sans rapport quand rien d'insynchronisable n'a été
+   créé (sinon hors de ce que les rapports gèlent, par fermeture à travers les trois arbres),
+   aucune perte (frais gelés compris), plan déterministe et cycle suivant identique, et rien de ce
+   qu'une observation incomplète cache ni de ce que pdrive ne peut lire n'est supprimé (à la course
+   près d'un nœud que le miroir ne montre pas, emporté vers la corbeille Proton avec un dossier que
+   le moteur ne savait pas le contenir). Une seconde propriété engendre des dossiers de 0 à 70
+   fichiers et des suppressions de dossiers entiers : sans confirmation, rien n'est supprimé
+   au-delà des seuils, ni par cycle ni au total jusqu'au repos, et rien localement tant que le
+   miroir n'est pas `Steady` ; après confirmation, tout converge. La gate fixe la graine (jamais
+   rouge par hasard) et passe 1 024 cas par propriété (environ 15 s en debug) ; `PROPTEST_CASES` et `PROPTEST_RNG_SEED` (passées par
+   `cargo --config 'env.…'`) règlent une campagne longue. La propriété « une exclusion ne supprime
+   rien » attend les exclusions (ticket 019).
 3. **Injection de crash** (`pdrive`, ports en mémoire) : interrompre l'orchestrateur à chaque frontière
    (avant/après effet de bord, avant/après transaction), recharger depuis la base, continuer, et
    revérifier les invariants du point 2.

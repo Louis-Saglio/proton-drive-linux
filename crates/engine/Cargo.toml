@@ -8,3 +8,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Tests de propriétés à graine (ticket 011, ARCHITECTURE § 15.2) : générateurs composables,
+# graine reproductible, réduction de l'entrée fautive et persistance des échecs, qu'il serait
+# déraisonnable de réécrire. Sans `fork`/`timeout` : les cas tournent dans le processus du test ;
+# `handle-panics` tait les paniques intermédiaires de la réduction (le harnais panique sur toute
+# précondition violée).
+proptest = { version = "1.12.0", default-features = false, features = ["std", "handle-panics"] }

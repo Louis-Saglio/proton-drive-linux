@@ -116,8 +116,12 @@ fn absent_under_an_unreadable_folder_is_unknown() {
     assert_eq!(deltas(&world, "docs"), (Delta::Unchanged, Delta::Unchanged));
 }
 
+/// Locally, a complete scan sees whatever left a deleted folder (by inode): what is absent
+/// below it is deleted with it. Remotely, a node may have left the folder before its trash and
+/// be missing from the mirror since: each node needs its own verdict, which the mirror gives by
+/// cascading the folder's onto what it knew (ticket 011).
 #[test]
-fn absent_under_a_deleted_folder_is_deleted_on_both_sides() {
+fn absent_under_a_deleted_folder_is_deleted_locally_but_needs_its_own_proof_remotely() {
     let mut world = base();
     world.local_remove("docs");
     world.remote_trash_top_only("docs");
@@ -132,7 +136,19 @@ fn absent_under_a_deleted_folder_is_deleted_on_both_sides() {
         deltas(&world, "docs/a.txt"),
         (
             Delta::Deleted(DeletionProof::AncestorDeleted),
-            Delta::Deleted(DeletionProof::AncestorDeleted)
+            Delta::Unknown(UnknownCause::NotObserved)
+        )
+    );
+    let link = world.synced[&world.synced_id("docs/a.txt").0]
+        .remote
+        .0
+        .clone();
+    world.gone.insert(link, RemoteGone::Trashed);
+    assert_eq!(
+        deltas(&world, "docs/a.txt"),
+        (
+            Delta::Deleted(DeletionProof::AncestorDeleted),
+            Delta::Deleted(DeletionProof::Remote(RemoteGone::Trashed))
         )
     );
 }

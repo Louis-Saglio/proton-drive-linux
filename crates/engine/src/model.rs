@@ -347,7 +347,8 @@ impl SyncedTree {
                 return Err(InvalidSyncedTree::DuplicateId(row.id));
             }
         }
-        let mut identities = HashSet::new();
+        let mut folder_identities = HashSet::new();
+        let mut file_identities = HashSet::new();
         let mut links = HashSet::new();
         let mut names = HashSet::new();
         let mut children: HashMap<SyncedParent, Vec<usize>> = HashMap::new();
@@ -364,10 +365,21 @@ impl SyncedTree {
             if !names.insert((row.parent, row.name.clone())) {
                 return Err(InvalidSyncedTree::DuplicateName(row.id));
             }
-            if let Some(identity) = row.local_identity()
-                && !identities.insert(identity)
-            {
-                return Err(InvalidSyncedTree::DuplicateLocalIdentity(row.id));
+            // Files may share an inode: the links of a hard-linked file are synced by path, one
+            // row each (ARCHITECTURE § 6.2). A folder has a single path.
+            if let Some(identity) = row.local_identity() {
+                let shared = match row.node_kind() {
+                    NodeKind::Folder => {
+                        !folder_identities.insert(identity) || file_identities.contains(&identity)
+                    }
+                    NodeKind::File => {
+                        file_identities.insert(identity);
+                        folder_identities.contains(&identity)
+                    }
+                };
+                if shared {
+                    return Err(InvalidSyncedTree::DuplicateLocalIdentity(row.id));
+                }
             }
             if !links.insert(row.remote.clone()) {
                 return Err(InvalidSyncedTree::DuplicateLink(row.id));

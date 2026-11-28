@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use pdrive_engine::conflict_name::{
-    ConflictLabel, ConflictTime, DeviceName, InvalidDeviceName, conflict_copy_name, swap_name,
+    ConflictLabel, ConflictTime, DeviceName, InvalidDeviceName, conflict_copy_name,
+    is_swap_name_of, swap_name,
 };
 use pdrive_engine::{NodeKind, NodeName};
 
@@ -185,4 +186,20 @@ fn swap_names_are_hidden_and_free() {
         swap_name(&long, &HashSet::new()).unwrap().as_str().len(),
         255
     );
+}
+
+/// A row already parked for this name keeps its parking name (ticket 011, livelock).
+#[test]
+fn parking_names_are_recognized_as_such() {
+    let original = name("a");
+    assert!(is_swap_name_of(&name(".pdrive-swap-1-a"), &original));
+    assert!(is_swap_name_of(&name(".pdrive-swap-12-a"), &original));
+    assert!(!is_swap_name_of(&name(".pdrive-swap-0-a"), &original));
+    assert!(!is_swap_name_of(&name(".pdrive-swap-01-a"), &original));
+    assert!(!is_swap_name_of(&name(".pdrive-swap-1-b"), &original));
+    assert!(!is_swap_name_of(&name(".pdrive-swap--a"), &original));
+    assert!(!is_swap_name_of(&name("a"), &original));
+    let long = name(&"é".repeat(127));
+    let parked = swap_name(&long, &HashSet::new()).unwrap();
+    assert!(is_swap_name_of(&parked, &long));
 }

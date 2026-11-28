@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::conflict_name::{ConflictLabel, conflict_copy_name, swap_name};
+use crate::conflict_name::{ConflictLabel, conflict_copy_name, is_swap_name_of, swap_name};
 use crate::delta::{Anchoring, Delta, Pairing, UnknownCause, pair};
 use crate::model::{
     Completeness, InvalidName, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
@@ -1778,6 +1778,10 @@ struct Scheduler<'a> {
     /// may hold the same place after any action.
     row_places: HashMap<Ix, RowPlace>,
     row_slots: HashMap<RowPlace, Ix>,
+    /// The action that frees each row place this plan frees.
+    row_vacated: HashMap<RowPlace, ActionId>,
+    /// The last action that gives each row a place in this plan.
+    row_written: HashMap<Ix, ActionId>,
     last_structural: HashMap<(Side, Ix), ActionId>,
     vacated: HashMap<(Side, Place), ActionId>,
     moved_out: HashMap<(Side, Ix), Vec<ActionId>>,
@@ -1872,6 +1876,8 @@ impl<'a> Scheduler<'a> {
             rows,
             row_places,
             row_slots,
+            row_vacated: HashMap::new(),
+            row_written: HashMap::new(),
             last_structural: HashMap::new(),
             vacated: HashMap::new(),
             moved_out: HashMap::new(),
@@ -2090,12 +2096,23 @@ impl<'a> Scheduler<'a> {
                 LocalEntryKind::File(file),
                 RemoteKind::File(remote),
             ) => {
-                let LocalFileBinding::Bound(synced_state) = synced_file.local else {
-                    return None;
-                };
                 let current = LocalFileState {
                     identity: entry.identity,
                     signature: file.signature,
+                };
+                let LocalFileBinding::Bound(synced_state) = synced_file.local else {
+                    // Set aside, and found again with the remote content: the download that
+                    // put it back was done but not recorded (§ 9). Bound to it now.
+                    let sha1 = file.sha1?;
+                    return (remote.sha1 == Some(sha1)).then(|| SyncedRecord {
+                        place,
+                        remote: node.link.clone(),
+                        kind: RecordKind::File {
+                            local: current,
+                            sha1,
+                            revision: remote.revision.clone(),
+                        },
+                    });
                 };
                 RecordKind::File {
                     local: if !local_delta.edited() || same_content_both_edited {
@@ -2122,7 +2139,13 @@ impl<'a> Scheduler<'a> {
             remote: node.link.clone(),
             kind,
         };
-        let current = SyncedRecord {
+        (Some(&record) != self.current_record(ix).as_ref()).then_some(record)
+    }
+
+    /// The row of a synced item as it is, if it is a complete one (not set aside).
+    fn current_record(&self, ix: Ix) -> Option<SyncedRecord> {
+        let synced = self.planner.synced_node(ix)?;
+        Some(SyncedRecord {
             place: RowPlace {
                 parent: synced_parent_ref(synced.parent),
                 name: synced.name.clone(),
@@ -2136,35 +2159,46 @@ impl<'a> Scheduler<'a> {
                         sha1: file.sha1,
                         revision: file.revision.clone(),
                     },
-                    LocalFileBinding::SetAside => return Some(record),
+                    LocalFileBinding::SetAside => return None,
                 },
             },
-        };
-        (record != current).then_some(record)
+        })
     }
 
     fn row_slot_free(&self, ix: Ix, place: &RowPlace) -> bool {
         self.row_slots.get(place).is_none_or(|&holder| holder == ix)
     }
 
-    fn record_row(&mut self, ix: Ix, place: RowPlace) {
-        self.release_row(ix);
+    /// The row of `ix` takes `place` when action `by` succeeds.
+    fn record_row(&mut self, ix: Ix, place: RowPlace, by: ActionId) {
+        self.release_row(ix, by);
+        self.row_written.insert(ix, by);
         self.row_slots.insert(place.clone(), ix);
         self.row_places.insert(ix, place);
     }
 
-    fn release_row(&mut self, ix: Ix) {
+    /// The row of `ix` leaves its place (or goes) when action `by` succeeds.
+    fn release_row(&mut self, ix: Ix, by: ActionId) {
         if let Some(previous) = self.row_places.remove(&ix)
             && self.row_slots.get(&previous) == Some(&ix)
         {
             self.row_slots.remove(&previous);
+            self.row_vacated.insert(previous, by);
         }
     }
 
-    /// `place` if no other row holds it, else a hidden free name beside it.
+    /// `place` if no other row holds it, else a hidden free name beside it: the one the row
+    /// already parks under, if it does (another one each cycle would never come to rest while
+    /// the place stays held, by a frozen row for instance).
     fn free_row_place(&self, ix: Ix, place: RowPlace) -> Option<RowPlace> {
         if self.row_slot_free(ix, &place) {
             return Some(place);
+        }
+        if let Some(current) = self.row_places.get(&ix)
+            && current.parent == place.parent
+            && is_swap_name_of(&current.name, &place.name)
+        {
+            return Some(current.clone());
         }
         let taken: HashSet<NodeName> = self
             .row_slots
@@ -2256,11 +2290,13 @@ impl<'a> Scheduler<'a> {
                 Some((side, self.planner.target(op.item)?.clone()))
             })
             .collect();
+        // A node to trash waits for what must leave it first; when it also sits where a node
+        // must be created or moved, it is parked too (then trashed from there).
         let moves: Vec<(Op, Side, Blocked)> = blocked
             .iter()
             .filter_map(|&(op, reason)| match op.kind {
-                OpKind::MoveLocal => Some((op, Side::Local, reason)),
-                OpKind::MoveRemote => Some((op, Side::Remote, reason)),
+                OpKind::MoveLocal | OpKind::TrashLocal => Some((op, Side::Local, reason)),
+                OpKind::MoveRemote | OpKind::TrashRemote => Some((op, Side::Remote, reason)),
                 _ => None,
             })
             .filter(|(op, _, _)| !self.parked.contains(&op.item))
@@ -2271,9 +2307,10 @@ impl<'a> Scheduler<'a> {
                 .is_some_and(|place| wanted.contains(&(*side, place.clone())))
         });
         let choice = sitting_on_wanted.or_else(|| {
-            moves
-                .iter()
-                .find(|(_, _, reason)| *reason == Blocked::NameHeld)
+            moves.iter().find(|(op, _, reason)| {
+                *reason == Blocked::NameHeld
+                    && matches!(op.kind, OpKind::MoveLocal | OpKind::MoveRemote)
+            })
         });
         let Some(&(op, side, _)) = choice else {
             return false;
@@ -2283,24 +2320,39 @@ impl<'a> Scheduler<'a> {
     }
 
     fn park(&mut self, ix: Ix, side: Side) -> bool {
-        let Some(target) = self.planner.target(ix).cloned() else {
+        // A node to trash has no target: it is parked beside where it is.
+        let target = self.planner.target(ix).cloned();
+        let to_trash = matches!(self.planner.fate(ix), Some(Fate::Gone { .. }));
+        if target.is_none() && !to_trash {
             return false;
-        };
+        }
         let Some(current) = self.layout(side).place(ix).cloned() else {
             return false;
         };
         let layout = self.layout(side);
-        let into_target_parent = layout.contains_parent(target.parent)
-            && target
-                .parent
-                .is_none_or(|parent| !layout.is_within(parent, ix));
-        let parent = if into_target_parent {
-            target.parent
-        } else {
-            current.parent
+        let parent = match &target {
+            Some(target)
+                if layout.contains_parent(target.parent)
+                    && target
+                        .parent
+                        .is_none_or(|parent| !layout.is_within(parent, ix)) =>
+            {
+                target.parent
+            }
+            _ => current.parent,
         };
         let mut names: HashSet<NodeName> = self.local.names_in(parent).cloned().collect();
         names.extend(self.remote.names_in(parent).cloned());
+        // Nor a place a row still holds (the row of a node gone from there, a user's folder
+        // that happens to bear a parking name): the parked row may have to take it.
+        if let Some(row_parent) = self.row_of(parent) {
+            names.extend(
+                self.row_slots
+                    .keys()
+                    .filter(|slot| slot.parent == row_parent)
+                    .map(|slot| slot.name.clone()),
+            );
+        }
         for index in 0..self.planner.items.len() {
             if let Some(live) = self.planner.live(Ix(index))
                 && live.target.parent == parent
@@ -2312,7 +2364,22 @@ impl<'a> Scheduler<'a> {
             return false;
         };
         let parking = Place { parent, name };
-        let completes = if self.layout(side.other()).place(ix) == Some(&target) {
+        let completes = if to_trash {
+            // Its row follows, so that a trash failing after the park leaves a row that says
+            // where pdrive put it (else the next cycle would see a move by the user, which
+            // beats the deletion).
+            let Some(parent) = self.row_of(parking.parent) else {
+                return false;
+            };
+            let place = RowPlace {
+                parent,
+                name: parking.name.clone(),
+            };
+            if !self.row_slot_free(ix, &place) {
+                return false;
+            }
+            Completion::Records(place)
+        } else if self.layout(side.other()).place(ix) == target.as_ref() {
             match self.row_of(parking.parent) {
                 Some(parent) => Completion::Records(RowPlace {
                     parent,
@@ -2366,12 +2433,60 @@ impl<'a> Scheduler<'a> {
         self.emit(id, action, depends_on, ix);
         self.apply_move(side, ix, &current, parking, id);
         if let Completion::Records(place) = completes {
-            self.record_row(ix, place);
+            self.record_row(ix, place, id);
         }
         true
     }
 
     fn emit(&mut self, id: ActionId, action: Action, mut depends_on: Vec<ActionId>, ix: Ix) {
+        // A row may only take a place the action that freed it did free: if that one fails,
+        // the place is still held (`UNIQUE(parent, name)`).
+        let recorded = match &action {
+            Action::Adopt { record, .. } => Some(&record.place),
+            Action::MoveLocal {
+                completes: Completion::Records(place),
+                ..
+            }
+            | Action::MoveRemote {
+                completes: Completion::Records(place),
+                ..
+            }
+            | Action::Upload { place, .. }
+            | Action::Download { place, .. }
+            | Action::CreateLocalFolder { place, .. }
+            | Action::CreateRemoteFolder { place, .. } => Some(place),
+            _ => None,
+        };
+        depends_on.extend(
+            recorded
+                .and_then(|place| self.row_vacated.get(place))
+                .copied(),
+        );
+        // Nor hang under rows this plan places elsewhere (the parent's, or any above it) before
+        // that is done: if one fails, the rows could form a cycle (a folder put under its former
+        // child).
+        if let Some(RowPlace {
+            parent: SyncedParentRef::Node(parent),
+            ..
+        }) = recorded
+            && let Some(position) = self.planner.synced.position(*parent)
+        {
+            let mut current = Ix(position);
+            for _ in 0..=self.row_places.len() {
+                depends_on.extend(self.row_written.get(&current).copied());
+                current = match self.row_places.get(&current).map(|place| &place.parent) {
+                    Some(SyncedParentRef::Node(id)) => match self.planner.synced.position(*id) {
+                        Some(position) => Ix(position),
+                        None => break,
+                    },
+                    Some(SyncedParentRef::CreatedBy(action)) => {
+                        depends_on.push(*action);
+                        break;
+                    }
+                    _ => break,
+                };
+            }
+        }
         depends_on.sort();
         depends_on.dedup();
         depends_on.retain(|&dependency| dependency != id);
@@ -2407,6 +2522,35 @@ impl<'a> Scheduler<'a> {
         if let Some(moves) = self.pending_moves.get_mut(&side) {
             moves.remove(&op.item);
         }
+    }
+
+    /// Whether the row of `child`, where this plan has put it so far, still hangs below the
+    /// row of `ancestor`: one parked or moved out already no longer holds it back (its later
+    /// moves may need the name `ancestor` frees).
+    fn row_hangs_under(&self, child: Ix, ancestor: Ix) -> bool {
+        let mut current = child;
+        for _ in 0..=self.row_places.len() {
+            let parent = match self.row_places.get(&current).map(|place| &place.parent) {
+                None | Some(SyncedParentRef::Root) => return false,
+                Some(SyncedParentRef::Node(id)) => match self.planner.synced.position(*id) {
+                    Some(position) => Ix(position),
+                    None => return false,
+                },
+                Some(SyncedParentRef::CreatedBy(action)) => {
+                    let created = SyncedParentRef::CreatedBy(*action);
+                    match self.rows.iter().find(|(_, row)| **row == created) {
+                        Some((&ix, _)) => ix,
+                        None => return false,
+                    }
+                }
+            };
+            if parent == ancestor {
+                return true;
+            }
+            current = parent;
+        }
+        // A cycle among the planned rows: keep waiting rather than guess.
+        true
     }
 
     /// Synced descendants (in the synced tree) whose own actions must come first: they leave
@@ -2456,6 +2600,11 @@ impl<'a> Scheduler<'a> {
                 record.place = self
                     .free_row_place(ix, record.place)
                     .ok_or(Blocked::Waiting)?;
+                if Some(&record) == self.current_record(ix).as_ref() {
+                    // Its place is held: the row stays parked where it is.
+                    self.done_with(op);
+                    return Ok(());
+                }
                 let row = self.row_ref(ix);
                 let mut depends_on = previous;
                 depends_on
@@ -2468,15 +2617,15 @@ impl<'a> Scheduler<'a> {
                 if row == RowRef::New {
                     self.rows.insert(ix, SyncedParentRef::CreatedBy(id));
                 }
-                self.record_row(ix, place);
+                self.record_row(ix, place, id);
             }
             OpKind::Forget => {
                 let node = self.planner.synced_node(ix).ok_or(Blocked::Waiting)?;
                 let waits = self.rehomed_descendants(ix, &HashSet::new());
-                if waits
-                    .iter()
-                    .any(|child| self.pending.get(child).copied().unwrap_or(0) > 0)
-                {
+                // Every row below must have left it (or go with it): one left hanging, with
+                // nothing planned to move it, would lose its parent. Better stalled (and
+                // reported) than an invalid `synced`.
+                if waits.iter().any(|&child| self.row_hangs_under(child, ix)) {
                     return Err(Blocked::Waiting);
                 }
                 let mut depends_on = previous;
@@ -2484,7 +2633,7 @@ impl<'a> Scheduler<'a> {
                     depends_on.extend(self.ops_of.get(&child).cloned().unwrap_or_default());
                 }
                 self.emit(id, Action::Forget { node: node.id }, depends_on, ix);
-                self.release_row(ix);
+                self.release_row(ix, id);
             }
             OpKind::MoveLocal | OpKind::ConflictRename | OpKind::MoveRemote => {
                 let side = if op.kind == OpKind::MoveRemote {
@@ -2565,7 +2714,7 @@ impl<'a> Scheduler<'a> {
                 self.emit(id, action, depends_on, ix);
                 self.apply_move(side, ix, &current, target, id);
                 if let Completion::Records(place) = completes {
-                    self.record_row(ix, place);
+                    self.record_row(ix, place, id);
                 }
             }
             OpKind::CreateLocal | OpKind::CreateRemote => {
@@ -2645,9 +2794,19 @@ impl<'a> Scheduler<'a> {
                 if row == RowRef::New {
                     self.rows.insert(ix, SyncedParentRef::CreatedBy(id));
                 }
-                self.record_row(ix, place_record);
+                self.record_row(ix, place_record, id);
             }
             OpKind::DownloadRevision | OpKind::UploadRevision => {
+                // After the node's own moves, even when one of them waits for a name freed later
+                // in the plan: a downloaded revision is a new local file, and a move emitted
+                // after it would expect the old one.
+                if self
+                    .pending_moves
+                    .values()
+                    .any(|moving| moving.contains(&ix))
+                {
+                    return Err(Blocked::Waiting);
+                }
                 let node = self.planner.synced_node(ix).ok_or(Blocked::Waiting)?;
                 let link = self.planner.node(ix).ok_or(Blocked::Waiting)?.link.clone();
                 let path = self.local.path(ix).ok_or(Blocked::Waiting)?;
@@ -2703,10 +2862,10 @@ impl<'a> Scheduler<'a> {
                 }
                 let forgets_items = self.forgotten_with(ix, side);
                 let waits = self.rehomed_descendants(ix, &forgets_items);
-                if waits
-                    .iter()
-                    .any(|child| self.pending.get(child).copied().unwrap_or(0) > 0)
-                {
+                // Every row below must have left it (or go with it): one left hanging, with
+                // nothing planned to move it, would lose its parent. Better stalled (and
+                // reported) than an invalid `synced`.
+                if waits.iter().any(|&child| self.row_hangs_under(child, ix)) {
                     return Err(Blocked::Waiting);
                 }
                 let node = self.planner.synced_node(ix).ok_or(Blocked::Waiting)?;
@@ -2741,7 +2900,7 @@ impl<'a> Scheduler<'a> {
                 };
                 self.emit(id, action, depends_on, ix);
                 for gone in forgets_items {
-                    self.release_row(gone);
+                    self.release_row(gone, id);
                 }
                 self.layout_mut(side).remove_subtree(ix);
                 self.vacated.insert((side, place), id);
