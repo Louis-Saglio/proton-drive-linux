@@ -64,6 +64,18 @@ pub struct ProtonDrive<'a> {
     root: Resolved<'a>,
     /// Every node decrypted so far (all below the synced folder), folders with their key.
     listed: HashMap<ids::LinkId, ListedNode>,
+    events_read: EventsRead,
+}
+
+/// What this adapter read of the volume's event stream (`pdrive sync --stats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventsRead {
+    /// Pages of events received (a `Refresh` answer is not one).
+    pub pages: u64,
+    /// Events in those pages, wherever on the volume they happened.
+    pub events: u64,
+    /// `Refresh` answers, and cursors the server refused.
+    pub resyncs: u64,
 }
 
 fn engine_link(link: &ids::LinkId) -> LinkId {
@@ -111,7 +123,14 @@ impl<'a> ProtonDrive<'a> {
             drive,
             root,
             listed: HashMap::new(),
+            events_read: EventsRead::default(),
         }
+    }
+
+    /// What was read of the event stream so far.
+    #[must_use]
+    pub fn events_read(&self) -> EventsRead {
+        self.events_read
     }
 
     fn root_link(&self) -> &ids::LinkId {
@@ -337,7 +356,10 @@ impl RemoteDrive for ProtonDrive<'_> {
         };
         let page = match proton_events::events_since(self.client, self.my_files.volume(), &cursor) {
             Ok(page) => page,
-            Err(EventsSinceError::CursorRefused) => return Err(EventsError::CursorRefused),
+            Err(EventsSinceError::CursorRefused) => {
+                self.events_read.resyncs += 1;
+                return Err(EventsError::CursorRefused);
+            }
             Err(EventsSinceError::VolumeUnavailable) => return Err(EventsError::VolumeUnavailable),
             Err(_) if self.client.is_signed_out() => return Err(EventsError::SignedOut),
             Err(error) => {
@@ -347,33 +369,45 @@ impl RemoteDrive for ProtonDrive<'_> {
             }
         };
         Ok(match page {
-            proton_events::EventPage::Refresh { latest } => EventPage::Refresh {
-                latest: EventCursor(latest.as_str().to_owned()),
-            },
+            proton_events::EventPage::Refresh { latest } => {
+                self.events_read.resyncs += 1;
+                EventPage::Refresh {
+                    latest: EventCursor(latest.as_str().to_owned()),
+                }
+            }
             proton_events::EventPage::Events {
                 events,
                 next,
                 pagination,
-            } => EventPage::Events {
-                events: events
-                    .into_iter()
-                    .map(|event| RemoteEvent {
-                        kind: match event.kind {
-                            proton_events::EventKind::Delete => EventKind::Delete,
-                            proton_events::EventKind::Create => EventKind::Create,
-                            proton_events::EventKind::Update => EventKind::Update,
-                            proton_events::EventKind::UpdateMetadata => EventKind::UpdateMetadata,
-                            proton_events::EventKind::Unknown(_) => EventKind::Unknown,
-                        },
-                        link: event.link.as_ref().map(engine_link),
-                    })
-                    .collect(),
-                next: EventCursor(next.as_str().to_owned()),
-                pagination: match pagination {
-                    proton_events::Pagination::More => Pagination::More,
-                    proton_events::Pagination::Last => Pagination::Last,
-                },
-            },
+            } => {
+                self.events_read.pages += 1;
+                self.events_read.events = self
+                    .events_read
+                    .events
+                    .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
+                EventPage::Events {
+                    events: events
+                        .into_iter()
+                        .map(|event| RemoteEvent {
+                            kind: match event.kind {
+                                proton_events::EventKind::Delete => EventKind::Delete,
+                                proton_events::EventKind::Create => EventKind::Create,
+                                proton_events::EventKind::Update => EventKind::Update,
+                                proton_events::EventKind::UpdateMetadata => {
+                                    EventKind::UpdateMetadata
+                                }
+                                proton_events::EventKind::Unknown(_) => EventKind::Unknown,
+                            },
+                            link: event.link.as_ref().map(engine_link),
+                        })
+                        .collect(),
+                    next: EventCursor(next.as_str().to_owned()),
+                    pagination: match pagination {
+                        proton_events::Pagination::More => Pagination::More,
+                        proton_events::Pagination::Last => Pagination::Last,
+                    },
+                }
+            }
         })
     }
 

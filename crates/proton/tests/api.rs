@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use fake_proton::Fault;
 use pdrive_proton::account::{FetchUserInfoError, fetch_user_info};
-use pdrive_proton::api::{APP_VERSION, ApiCode, Method, NetworkPolicy, Route, SendError};
+use pdrive_proton::api::{APP_VERSION, ApiCode, Method, NetworkPolicy, Route, SendError, Traffic};
 use pdrive_proton::session::RequestError;
 
 #[test]
@@ -72,6 +72,30 @@ fn too_many_requests_waits_for_retry_after_then_succeeds() {
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(user.name.as_str(), "alice");
     assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn the_traffic_counts_every_attempt_and_the_time_waited() {
+    let fake = common::fake();
+    let (client, _store, _tokens) = common::memory_client(&fake, common::fast_policy());
+    assert_eq!(client.api().traffic(), Traffic::default());
+    fake.push_fault(Fault::Status {
+        status: 429,
+        retry_after: Some("1".to_owned()),
+    });
+
+    fetch_user_info(&client).unwrap();
+    fetch_user_info(&client).unwrap();
+
+    let traffic = client.api().traffic();
+    assert_eq!(traffic.api_requests, 3);
+    assert_eq!(
+        traffic.api_requests,
+        u64::try_from(fake.requests().len()).unwrap()
+    );
+    assert_eq!(traffic.retries, 1);
+    assert_eq!(traffic.block_transfers, 0);
+    assert!(traffic.paced >= Duration::from_secs(1), "{traffic:?}");
 }
 
 #[test]

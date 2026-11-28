@@ -162,6 +162,10 @@ enum Command {
         /// Carry out the deletions held back because there were too many at once.
         #[arg(long)]
         allow_deletions: bool,
+        /// Also print, last, what the run cost: requests sent to Proton, events read, time
+        /// spent waiting.
+        #[arg(long)]
+        stats: bool,
     },
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
@@ -305,6 +309,7 @@ pub fn run(
             session_file,
             once,
             allow_deletions,
+            stats,
         } => {
             if !once {
                 writeln!(
@@ -319,7 +324,8 @@ pub fn run(
             } else {
                 DeletionAllowance::AskFirst
             };
-            sync(session_file, deletions, environment, stdout, stderr)
+            let stats = if stats { Stats::Print } else { Stats::Quiet };
+            sync(session_file, deletions, stats, environment, stdout, stderr)
         }
     }
 }
@@ -1296,9 +1302,18 @@ fn init(
     Ok(Exit::Success)
 }
 
+/// Whether `sync` prints what the run cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stats {
+    Print,
+    Quiet,
+}
+
 /// The machine's clock, read in its own time zone.
 struct SystemClock {
     zone: local_time::Zone,
+    /// Slept in [`Clock::wait_until`]: for reads by ID to catch up with the events.
+    waited: std::time::Duration,
 }
 
 #[expect(
@@ -1327,17 +1342,21 @@ impl Clock for SystemClock {
         let now = self.now().unix;
         // Bounded: the refresh only waits for a read delay of a few seconds.
         let seconds = at.0.saturating_sub(now.0).clamp(0, 60);
-        std::thread::sleep(std::time::Duration::from_secs(seconds.unsigned_abs()));
+        let wait = std::time::Duration::from_secs(seconds.unsigned_abs());
+        std::thread::sleep(wait);
+        self.waited += wait;
     }
 }
 
 fn sync(
     session_file: Option<PathBuf>,
     deletions: DeletionAllowance,
+    stats: Stats,
     environment: &Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
+    let started = std::time::Instant::now();
     let mut db = match open_state(environment) {
         Ok(db) => db,
         Err(message) => return fail(stderr, &message),
@@ -1415,7 +1434,10 @@ fn sync(
         .ok()
         .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
         .unwrap_or_else(local_time::Zone::utc);
-    let mut clock = SystemClock { zone };
+    let mut clock = SystemClock {
+        zone,
+        waited: std::time::Duration::ZERO,
+    };
     // Lines are written as the sync goes; a write error is kept for the end, so that the sync
     // itself is never cut halfway by a closed terminal.
     let mut output: Result<(), std::io::Error> = Ok(());
@@ -1453,10 +1475,10 @@ fn sync(
             })
         });
     output.map_err(RunError::Output)?;
-    match outcome {
+    let exit = match outcome {
         Ok(Outcome::UpToDate) => {
             writeln!(stdout, "Up to date").map_err(RunError::Output)?;
-            Ok(Exit::Success)
+            Exit::Success
         }
         Ok(Outcome::Incomplete) => fail(
             stderr,
@@ -1464,7 +1486,7 @@ fn sync(
                 "Synced, except what is listed above ({})",
                 plural(problems, "problem")
             ),
-        ),
+        )?,
         Ok(Outcome::WaitingForConfirmation(mass)) => fail(
             stderr,
             &format!(
@@ -1472,10 +1494,53 @@ fn sync(
                  --allow-deletions` to move them to the trash)",
                 plural(mass.local + mass.remote, "deletion")
             ),
-        ),
-        Ok(Outcome::Stopped(problem)) => fail(stderr, &root_problem_message(problem, &settings)),
-        Err(message) => fail(stderr, &message),
+        )?,
+        Ok(Outcome::Stopped(problem)) => fail(stderr, &root_problem_message(problem, &settings))?,
+        Err(message) => fail(stderr, &message)?,
+    };
+    if stats == Stats::Print {
+        let line = stats_line(
+            remote.client.api().traffic(),
+            drive.events_read(),
+            remote.client.refreshes(),
+            clock.waited,
+            started.elapsed(),
+        );
+        writeln!(stderr, "{line}").map_err(RunError::Output)?;
     }
+    Ok(exit)
+}
+
+/// The last line of `pdrive sync --once --stats`. Only counts and durations: nothing of the
+/// session, of the account or of the files.
+fn stats_line(
+    traffic: pdrive_proton::api::Traffic,
+    events: remote::proton::EventsRead,
+    session_refreshes: u32,
+    waited_for_reads: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> String {
+    format!(
+        "Stats: {} to Proton ({} retried), {}, {} in {} ({} resynced), {}, {:.1} s waiting \
+         for reads to catch up, {:.1} s paced, {:.1} s in all",
+        plural(usize_of(traffic.api_requests), "request"),
+        traffic.retries,
+        plural(usize_of(traffic.block_transfers), "block transfer"),
+        plural(usize_of(events.events), "event"),
+        plural(usize_of(events.pages), "page"),
+        events.resyncs,
+        match session_refreshes {
+            1 => "1 session refresh".to_owned(),
+            count => format!("{count} session refreshes"),
+        },
+        waited_for_reads.as_secs_f64(),
+        traffic.paced.as_secs_f64(),
+        elapsed.as_secs_f64()
+    )
+}
+
+fn usize_of(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
 }
 
 /// What `pdrive ls` prints: one line per entry, and the problems to report.
@@ -1770,6 +1835,33 @@ mod tests {
             String::from_utf8(stdout).unwrap(),
             String::from_utf8(stderr).unwrap(),
         )
+    }
+
+    #[test]
+    fn the_stats_line_gives_counts_and_durations() {
+        let line = stats_line(
+            pdrive_proton::api::Traffic {
+                api_requests: 42,
+                block_transfers: 1,
+                retries: 2,
+                paced: std::time::Duration::from_millis(1_250),
+            },
+            remote::proton::EventsRead {
+                pages: 3,
+                events: 1,
+                resyncs: 0,
+            },
+            1,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(8_420),
+        );
+
+        assert_eq!(
+            line,
+            "Stats: 42 requests to Proton (2 retried), 1 block transfer, 1 event in 3 pages \
+             (0 resynced), 1 session refresh, 3.0 s waiting for reads to catch up, 1.2 s paced, \
+             8.4 s in all"
+        );
     }
 
     #[test]

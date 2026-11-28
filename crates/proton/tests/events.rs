@@ -140,7 +140,8 @@ fn each_change_comes_as_one_light_event_naming_its_link_and_nothing_more() {
 
     let docs = &folder.node().link_id;
     // One event per change of the folder's own link; the folder inside it gets one for its
-    // creation only, never for what happens to its parent (note 10 § 3.3).
+    // creation only, never for what happens to its parent (note 10 § 3.3). Rename, trash and
+    // restore are all `UpdateMetadata`, as the real server sent them (ticket 016).
     assert_eq!(
         events,
         vec![
@@ -148,7 +149,7 @@ fn each_change_comes_as_one_light_event_naming_its_link_and_nothing_more() {
             event(EventKind::Create, &inner.node().link_id),
             event(EventKind::UpdateMetadata, docs),
             event(EventKind::UpdateMetadata, docs),
-            event(EventKind::Update, docs),
+            event(EventKind::UpdateMetadata, docs),
         ]
     );
     assert_eq!(opened.latest(), last);

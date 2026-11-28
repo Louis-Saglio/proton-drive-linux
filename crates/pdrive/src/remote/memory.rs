@@ -473,7 +473,8 @@ impl MemoryDrive {
         if let Some(node) = self.nodes.get_mut(link) {
             node.trashed = false;
         }
-        self.record(EventKind::Update, link);
+        // The real server's type for a restore (ticket 016).
+        self.record(EventKind::UpdateMetadata, link);
         true
     }
 

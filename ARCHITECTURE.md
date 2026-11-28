@@ -1298,6 +1298,13 @@ Posé au ticket 014 :
   nothing was deleted (run `pdrive sync --once --allow-deletions` …)`, ou l'arrêt d'une garde de
   racine (`Error: the local folder is empty while files are synced; nothing was done (is … on a
   disk that is not mounted? nothing was deleted)`).
+  `--stats` (ticket 016) ajoute, en dernière ligne de la sortie d'erreur, ce que l'exécution a
+  coûté : `Stats: N requests to Proton (R retried), B block transfers, E events in P pages (S
+  resynced), K session refreshes, X s waiting for reads to catch up, Y s paced, Z s in all`.
+  Compteurs d'`ApiClient::traffic()` (chaque tentative, API et blocs séparés ; attente du
+  limiteur et entre tentatives), de l'adaptateur `ProtonDrive::events_read()` et de l'horloge
+  (`wait_until`). Que des nombres et des durées : rien de la session, du compte ni des fichiers.
+  Sert aux essais réels et servira au diagnostic du démon.
 - Contre le faux serveur (`PDRIVE_API_URL` sur `127.0.0.1`, seule surcharge acceptée), le
   limiteur de débit passe à 1 000 requêtes/s : il protège les serveurs de Proton, et un test de
   synchronisation en envoie des centaines.
@@ -1413,7 +1420,7 @@ tout passé, 2,4 Mio/s en envoi, 2,7 Mio/s en téléchargement pour 5 Mio. Reste
 versions), `image.png`, `aleatoire-10Mio.bin` et son `.sha256`, pour le contrôle dans
 l'application web (`docs/premier-essai.md`).
 
-Ticket 014 (28/11, `pdrive/tests/live_sync_once.rs`, une fois) : premier `pdrive sync --once`
+Ticket 014 (28/11, `pdrive/tests/live_sync_once.rs`, une fois ; test remplacé par `live_sync.rs` au ticket 016) : premier `pdrive sync --once`
 réel, **réussi du premier coup**, dans `sync-20261128T065047Z/` (remis à la corbeille) : envoi d'un
 petit arbre, exécution à vide, révision envoyée, révision téléchargée, fichier supprimé ailleurs
 vers la corbeille XDG (relecture par ID d'un nœud à la corbeille), suppression locale vers la
@@ -1429,6 +1436,26 @@ absorbé (la deuxième exécution ne fait rien, 4,4 s), révision envoyée par u
 compris : les événements étaient déjà dans le flux), suppression locale vers la corbeille
 Proton. 69,6 s en tout (première exécution 19 s), aucun écart, aucun CAPTCHA, aucun jeton dans
 une sortie.
+
+Ticket 016 (28/11, `pdrive/tests/live_sync.rs`, une fois, après la répétition contre le faux) :
+essai complet de `pdrive sync --once`, **réussi du premier coup**, dans `run-20261128T093101Z/`
+(remis à la corbeille) : envoi d'un arbre de 6 fichiers et 2 dossiers, exécution à vide, édition
+de chaque côté et fichier créé ailleurs, conflit d'édition (copie de conflit locale envoyée,
+relue identique par `get`), renommage et déplacement de chaque côté, dossier renommé ailleurs,
+suppression de chaque côté (corbeille Proton ; corbeille XDG temporaire), restauration ailleurs
+depuis la corbeille Proton (re-téléchargée), exécution finale à vide ; les deux côtés finissent
+avec les mêmes 9 entrées. Chaque changement d'ailleurs vu dès la première exécution qui suit.
+Mesures (`--stats` et sonde en processus) : une exécution à vide coûte 11 requêtes (0,8 à 4,4 s) ;
+le premier envoi 63 requêtes et 6 transferts de blocs (29 s) ; aucune nouvelle tentative, aucune
+attente du limiteur, aucun rafraîchissement de session ; chaque exécution qui ingère des
+événements attend 3 s (6 s quand elle écrit : l'écho de ses écritures est relu au cycle suivant,
+après un nouveau délai). Tous les événements étaient dans le flux à la première interrogation de
+la sonde (≤ 0,9–4,8 s, ouverture de la sonde comprise), et chaque relecture par ID faite aussitôt
+était déjà fraîche : aucun retard de réplica observé, le délai de 3 s est gardé par prudence.
+Types : création 1, révision 2, renommage, déplacement, corbeille **et restauration** 3 (le faux
+serveur et `MemoryDrive` émettaient 2 pour la restauration : corrigés), un seul événement par
+changement, aucun pour les parents ni pour les enfants d'un dossier renommé ; 0 événement
+étranger sur le volume pendant l'essai. 200 s, aucun CAPTCHA, aucun jeton dans une sortie.
 
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et

@@ -31,3 +31,15 @@ rafraîchissement / réponse inattendue, cadence d'événements ≥ 30 s.
 ## Fichiers concernés
 
 `crates/pdrive/tests/live_daemon.rs`, `crates/pdrive/src/`, `docs/premier-essai.md`.
+
+## Hérité du ticket 016
+
+- Squelette : `crates/pdrive/tests/live_sync.rs` (répétition contre le faux d'abord ; binaire avec
+  `--stats` ; changements « d'ailleurs » par les commandes de diagnostic, restauration par une
+  sonde en processus sandboxée). **La sonde n'est ouverte que le temps d'une étape, jamais
+  pendant que le binaire tourne** : deux clients vivants sur le même fichier de session
+  pourraient chacun faire tourner les jetons de l'autre. Avec un démon qui tourne en continu,
+  les changements d'ailleurs devront donc passer par des processus courts (les commandes de
+  diagnostic), pas par une sonde ouverte en parallèle.
+- Le dossier distant de chaque essai est un `run-<heure UTC>` sous `proton-drive-linux-tests/`,
+  remis à la corbeille à la fin ; `a-verifier-par-louis/` n'est jamais touché.

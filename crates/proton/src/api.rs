@@ -971,6 +971,26 @@ enum Outcome {
     Transport(ureq::Error),
 }
 
+/// What a client has sent since it was created: what a run cost Proton (`pdrive sync
+/// --stats`, the real-account trials).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Attempts at API requests, retries included.
+    pub api_requests: u64,
+    /// Attempts at block transfers with the storage servers, retries included.
+    pub block_transfers: u64,
+    /// Attempts that repeated an earlier one (of either kind).
+    pub retries: u64,
+    /// Time spent waiting before sending: for the pace, and between attempts (backoff,
+    /// `Retry-After`).
+    pub paced: Duration,
+}
+
+/// Saturating: a client would have to wait for half a million years to overflow.
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// Blocking client for the Proton API. Shared by reference between threads.
 pub struct ApiClient {
     agent: ureq::Agent,
@@ -979,6 +999,10 @@ pub struct ApiClient {
     limiter: Mutex<RateLimiter>,
     /// Latest server time seen, in Unix seconds; 0 until the first response.
     latest_server_time: AtomicU64,
+    api_requests: AtomicU64,
+    block_transfers: AtomicU64,
+    retries: AtomicU64,
+    paced_micros: AtomicU64,
 }
 
 impl ApiClient {
@@ -1006,12 +1030,27 @@ impl ApiClient {
             limiter: Mutex::new(RateLimiter::new(&policy)),
             policy,
             latest_server_time: AtomicU64::new(0),
+            api_requests: AtomicU64::new(0),
+            block_transfers: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            paced_micros: AtomicU64::new(0),
         }
     }
 
     #[must_use]
     pub fn base(&self) -> &ApiBase {
         &self.base
+    }
+
+    /// What this client has sent so far.
+    #[must_use]
+    pub fn traffic(&self) -> Traffic {
+        Traffic {
+            api_requests: self.api_requests.load(Ordering::Relaxed),
+            block_transfers: self.block_transfers.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
+            paced: Duration::from_micros(self.paced_micros.load(Ordering::Relaxed)),
+        }
     }
 
     /// Largest `Date` seen in a response so far.
@@ -1085,6 +1124,9 @@ impl ApiClient {
                 (Outcome::Success(bytes), _) => return Ok(bytes),
                 (_, Some(delay)) => {
                     std::thread::sleep(delay);
+                    self.paced_micros
+                        .fetch_add(micros(delay), Ordering::Relaxed);
+                    self.retries.fetch_add(1, Ordering::Relaxed);
                     attempt += 1;
                 }
                 (Outcome::Failure { failure, .. }, None) => {
@@ -1116,7 +1158,13 @@ impl ApiClient {
             .reserve(Instant::now());
         if !wait.is_zero() {
             std::thread::sleep(wait);
+            self.paced_micros.fetch_add(micros(wait), Ordering::Relaxed);
         }
+        match request {
+            Request::Api { .. } => &self.api_requests,
+            Request::Block { .. } | Request::BlockUpload { .. } => &self.block_transfers,
+        }
+        .fetch_add(1, Ordering::Relaxed);
         let sent = match request {
             Request::Api { route, body } => {
                 let url = format!("{}{}", self.base.url, route.target());

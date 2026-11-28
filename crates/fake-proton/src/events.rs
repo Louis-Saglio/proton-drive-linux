@@ -7,7 +7,8 @@
 //!
 //! - a committed node that appears: `Create` (1) — a draft produces nothing ([V] the event only
 //!   exists after the commit, note 10 § 3.1);
-//! - a node that goes to the trash: `UpdateMetadata` (3) with `IsTrashed`; restored: `Update` (2);
+//! - a node that goes to the trash: `UpdateMetadata` (3) with `IsTrashed`; restored from it:
+//!   `UpdateMetadata` (3) too ([V] ticket 016: the real server's type for a restore);
 //! - a new revision: `Update` (2); a rename or a move: `UpdateMetadata` (3), `ParentLinkID` the
 //!   new parent;
 //! - a committed node that disappears (deleted for good): `Delete` (0);
@@ -170,7 +171,8 @@ impl Journal {
                 _ if now.draft => None,
                 None => (now.state == 1).then_some(1),
                 Some(old) if old.draft => (now.state == 1).then_some(1),
-                Some(old) if old.state != now.state => Some(if now.state == 2 { 3 } else { 2 }),
+                // [V] Trashed and restored alike: `UpdateMetadata` (ticket 016, real account).
+                Some(old) if old.state != now.state => Some(3),
                 Some(old) if old.revision != now.revision => Some(2),
                 Some(old) if old.parent != now.parent || old.name_hash != now.name_hash => Some(3),
                 Some(_) => None,

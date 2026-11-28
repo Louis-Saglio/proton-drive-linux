@@ -159,11 +159,11 @@ Le « périmètre d'événements » d'un nœud est son volume, et un nœud ne ch
 |---|---|---|
 | Création d'un fichier | type 1, `ParentLinkID` = dossier parent. Émis à la validation de la première révision : un brouillon ne produit rien | [V] idée du commentaire de `WIN/Proton.Drive.Sdk.Sync.Client/Contracts/EventType.cs:10-14` ; [O, 2026-11-02] annexe A |
 | Dossier créé puis rempli (appli iPhone) | un type 1 par nœud, le dossier d'abord, puis chaque fichier nommant le dossier comme parent | [O, 2026-11-02] `OSI/src/events.rs:457-483` |
-| Nouvelle révision d'un fichier | type 2 | [V] `EventType.cs:16-19` (commentaire) ; aucune capture [S] |
+| Nouvelle révision d'un fichier | type 2 | [V] `EventType.cs:16-19` (commentaire) ; [O, 2026-11-28, ticket 016] un seul type 2 par `put --replace` |
 | Renommage | type 3 (osirison ne voit que « Updated ») ; `ParentLinkID` inchangé ; **le dossier parent ne reçoit aucun événement** | [O, 2026-10-10] `OSI/docs/adr/0006-shared-volume-event-scope.md:409-415` |
-| Déplacement dans le périmètre | type 3 ; `ParentLinkID` = **nouveau** parent ; l'ancien parent n'est pas fourni en v2 (seulement en v1 par `Data.FromParentLinkID`) | [V] `JS/internal/nodes/events.ts:39` ; `driveTypes:4310-4311` ; aucune capture [S] |
+| Déplacement dans le périmètre | type 3 ; `ParentLinkID` = **nouveau** parent ; l'ancien parent n'est pas fourni en v2 (seulement en v1 par `Data.FromParentLinkID`) | [V] `JS/internal/nodes/events.ts:39` ; `driveTypes:4310-4311` ; [O, 2026-11-28, ticket 016] un seul type 3 pour le nœud déplacé entre deux dossiers, aucun pour l'ancien ni le nouveau parent |
 | Mise à la corbeille | type 3 avec `IsTrashed=true` | [O, 2026-07] `OSI/src/events.rs:48-49`, `:499-506` ; [V] `JS/internal/nodes/events.ts:41-45` |
-| Restauration depuis la corbeille | type 2 ou 3 avec `IsTrashed=false` | [V] `JS/internal/nodes/events.ts:41-45` ; `refs/sdk/incubating/client/kt/sdk/src/main/kotlin/me/proton/drive/sdk/entity/DriveEvent.kt:11` (« moved to/from trash ») ; **jamais observé** par osirison, `OSI/CLAUDE.md:93` |
+| Restauration depuis la corbeille | **type 3** avec `IsTrashed=false` | [V] `JS/internal/nodes/events.ts:41-45` ; `refs/sdk/incubating/client/kt/sdk/src/main/kotlin/me/proton/drive/sdk/entity/DriveEvent.kt:11` (« moved to/from trash ») ; [O, 2026-11-28, ticket 016] un seul type 3 pour un fichier restauré dans son dossier d'origine (le faux serveur émettait 2 : corrigé) |
 | Suppression définitive | type 0 | [V] `CS/Events/NodeDeletedEvent.cs:5-12` ; forme exacte du `Link` non confirmée en réel, `OSI/src/events.rs:524-539` |
 | Nœud qui sort de ce que l'utilisateur peut voir | type 0 | [V] `CS/Events/NodeDeletedEvent.cs:5-7` (« or made no longer accessible to the user ») |
 | Nœud qui entre dans ce que l'utilisateur peut voir (déplacement, permission) | type 1 ou mise à jour | [V] `CS/Events/NodeUpdatedEvent.cs:5-7` |
@@ -602,14 +602,14 @@ Autres exemples synthétiques d'osirison : `OSI/tests/fixtures/volume-events-{cr
 À lever lors du premier essai réel (lecture seule d'abord, puis écritures dans un dossier de test), en capturant les pages brutes.
 
 1. **Durée de rétention** des événements et comportement exact d'un curseur expiré : toujours `Refresh=true`, jamais une liste tronquée ? Le contrat le dit, personne ne l'a mesuré.
-2. **Restauration depuis la corbeille** : type émis, valeur de `ParentLinkID`, cas du parent d'origine disparu. Jamais observée.
-3. **Déplacement** : forme de l'événement non capturée ; événements éventuels pour l'ancien et le nouveau parent (a priori aucun) ; cas d'un déplacement entre « My files » et un appareil.
-4. **Suppression définitive** : forme du `Link` d'un type 0 ; y a-t-il d'abord une mise à jour, puis un Delete au ramassage ?
+2. **Restauration depuis la corbeille** : type émis, valeur de `ParentLinkID`, cas du parent d'origine disparu. *Levée en partie le 28/11 (ticket 016)* : type 3, un seul événement ; le cas du parent disparu reste inconnu.
+3. **Déplacement** : forme de l'événement non capturée ; événements éventuels pour l'ancien et le nouveau parent (a priori aucun) ; cas d'un déplacement entre « My files » et un appareil. *Levée en partie le 28/11 (ticket 016)* : un type 3 pour le nœud seul, rien pour les parents ; un dossier renommé n'en reçoit qu'un, ses trois fichiers aucun. Le cas des appareils reste inconnu.
+4. **Suppression définitive** : forme du `Link` d'un type 0 ; y a-t-il d'abord une mise à jour, puis un Delete au ramassage ? *Toujours ouverte* : le brief interdit toute suppression définitive sur le vrai compte ; le type 0 n'est testé que contre le faux serveur.
 5. **Delete par perte d'accès** sur son propre volume : dans quels cas réels ?
 6. **Mise à jour d'un dossier sans événements pour ses enfants** : quelles opérations exactement ? La relecture `Shallow` de 10.4 est une précaution dont on ne sait pas si elle est nécessaire, ni si elle suffit.
 7. **Ordre** garanti ou non ; **regroupement** éventuel ; **taille de page**.
-8. **Retard de lecture après écriture** : ordre de grandeur sur `POST …/links` et `GET …/children`. Les délais proposés (3 s, deux constats à 30 s) sont des choix prudents, pas des mesures.
-9. **Le listing d'enfants** renvoie-t-il les enfants en corbeille ?
+8. **Retard de lecture après écriture** : ordre de grandeur sur `POST …/links` et `GET …/children`. Les délais proposés (3 s, deux constats à 30 s) sont des choix prudents, pas des mesures. *Mesuré le 28/11 (ticket 016, 10 changements de 6 sortes)* : chaque événement était dans le flux dès la première interrogation (0,9 à 4,8 s après la fin de l'écriture, temps d'ouverture de la sonde compris : la vraie latence est plus courte), et la relecture par ID faite aussitôt était **chaque fois déjà fraîche**, le listing aussi. Aucun retard observé ; le délai de 3 s est gardé (10 échantillons d'une nuit calme ne prouvent pas l'absence de réplicas en retard sous charge).
+9. **Le listing d'enfants** renvoie-t-il les enfants en corbeille ? (Le faux serveur ne les renvoie pas ; le ticket 016 relit par ID pour ne pas en dépendre.)
 10. **Limites de débit** : seuils inconnus ; 30 s est la valeur du SDK, pas une garantie.
 11. **Acceptation de `x-pm-appversion: external-drive-…`** sur ces endpoints : promise par le README, non testée (osirison usurpe la CLI).
 12. **Session révoquée ou mot de passe changé** : aucun signal dédié trouvé ; à vérifier dans la note sur l'authentification.

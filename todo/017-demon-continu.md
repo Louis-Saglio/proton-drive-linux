@@ -98,3 +98,18 @@ reprise propre après coupure réseau, veille, arrêt et redémarrage ; lancé p
   (pas de boucle) : le démon réessaie au tirage suivant.
 - `Problem::RemoteStillChecking(n)` dit qu'il reste des changements distants à confirmer : à
   publier dans `status` (« Syncing » plutôt que « Up to date »).
+
+## Hérité du ticket 016
+
+- Mesures réelles (`pdrive sync --once --stats`) : un cycle sans changement coûte 11 requêtes
+  (identité, clés, « Mes fichiers », dossier de test, chemin du dossier synchronisé, relecture de
+  la racine, une page d'événements) ; le démon, qui garde sa session et ses clés ouvertes, ne
+  paiera que la relecture de la racine et la page d'événements par tirage.
+- Une exécution qui écrit attend deux fois le délai de relecture (6 s) : l'écho de ses propres
+  écritures arrive au cycle suivant et ses marques attendent 3 s de plus. Le démon ne doit pas
+  bloquer pour cela : minuterie à `due_at` (déjà noté au ticket 015).
+- Sur le vrai serveur, tous les événements étaient dans le flux en moins d'une seconde environ
+  et toute relecture par ID immédiatement fraîche : la cadence de 30 s ±20 % du flux domine la
+  latence perçue, pas le délai de relecture.
+- `ApiClient::traffic()`, `ProtonDrive::events_read()` et l'attente de l'horloge sont les
+  compteurs à publier dans l'instantané d'état (diagnostic, `pdrive status --verbose` si besoin).

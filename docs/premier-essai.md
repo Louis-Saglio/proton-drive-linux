@@ -17,6 +17,7 @@ une nouvelle connexion. Aucun nom de fichier, aucun identifiant ni aucun jeton n
 
 | 28/11/2026 | 005 | Premières écritures : création de `proton-drive-linux-tests/` à la racine, puis dedans création, renommage, déplacement, corbeille et restauration de dossiers | Tout accepté du premier coup, chaque étape relue ; 0 rafraîchissement, 19 s. |
 | 28/11/2026 | 009 | Envoi et téléchargement de contenu dans `proton-drive-linux-tests/run-20261128T024649Z/` : fichiers de 0 o à 20 Mio, nouvelle révision, envoi concurrent refusé, envois interrompus nettoyés ; puis `pdrive mkdir`, `put`, `get`, `put --replace`, `ls`, `rm` depuis le binaire | Tout réussi du premier coup : chaque fichier relu identique (manifeste signé, taille et SHA-1 vérifiés) ; le serveur refuse lui-même une révision partie d'une version périmée ; 0 rafraîchissement, 0 CAPTCHA. Débits (version de test non optimisée, un bloc à la fois) : envoi 2 à 4 Mio/s, téléchargement 4 à 9 Mio/s. Le dossier `run-…` est à la corbeille. |
+| 28/11/2026 | 016 | Synchronisation dans les deux sens (`pdrive sync --once`) d'un dossier local temporaire avec `proton-drive-linux-tests/run-20261128T093101Z/` : envois, téléchargements, modifications de chaque côté, conflit, renommages, déplacements, suppressions vers chaque corbeille, restauration depuis la corbeille Proton | Tout réussi du premier coup ; chaque changement fait « ailleurs » vu dès la synchronisation suivante ; une copie de conflit nommée `a (conflicted copy <nom de ta machine> <date>).txt` a été créée dans ce dossier (comme Dropbox). Une synchronisation sans changement coûte 11 requêtes, moins d'une seconde à 4 s. Le dossier `run-…` est à la corbeille. |
 
 En dehors de `proton-drive-linux-tests/`, aucun contenu de fichier n'a été téléchargé ni
 déchiffré : seuls les noms et métadonnées ont été lus, comme le permet le brief. Dans ce dossier,
@@ -69,7 +70,8 @@ cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
 ```
 
 Même chose pour l'envoi et le téléchargement (`--test live_transfer`, environ une minute, ~50 Mio
-dans chaque sens) et pour le binaire (`-p pdrive --test live_cli`). Chacun crée un nouveau dossier
+dans chaque sens) pour le binaire (`-p pdrive --test live_cli`) et pour la synchronisation (`-p pdrive --test
+live_sync`, environ 4 minutes). Chacun crée un nouveau dossier
 horodaté dans `proton-drive-linux-tests/` et le remet à la corbeille à la fin ; `live_transfer`
 ajoute en plus un sous-dossier dans `a-verifier-par-louis/`.
 

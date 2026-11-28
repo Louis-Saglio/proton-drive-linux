@@ -361,6 +361,42 @@ fn a_local_tree_is_uploaded_then_nothing_more_happens() {
 }
 
 #[test]
+fn stats_count_what_the_run_sent_and_read() {
+    let world = World::new();
+    world.write("a.txt", b"alpha");
+    world.init();
+    world.synced();
+    let events_before = world.fake.events().len();
+    world.put("b.txt", b"bravo", false);
+    let events = world.fake.events().len() - events_before;
+    let requests_before = world.fake.requests().len();
+
+    let output = world.run(&["sync", "--once", "--stats"]);
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Downloaded b.txt\nUp to date\n");
+    let requests = world.fake.requests().split_off(requests_before);
+    let blocks = requests
+        .iter()
+        .filter(|request| request.header("pm-storage-token").is_some())
+        .count();
+    assert!(blocks >= 1);
+    let stderr = text(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let expected = format!(
+        "Stats: {} requests to Proton (0 retried), {blocks} block transfer",
+        requests.len() - blocks
+    );
+    assert!(stderr.starts_with(&expected), "{stderr}\n{expected}");
+    assert!(stderr.contains(&format!(", {events} event")), "{stderr}");
+    assert!(
+        stderr.contains("(0 resynced), 0 session refreshes, 0.0 s waiting for reads to catch up, "),
+        "{stderr}"
+    );
+    assert!(stderr.ends_with(" s in all\n"), "{stderr}");
+}
+
+#[test]
 fn a_remote_tree_is_downloaded() {
     let world = World::new();
     world.put("a.txt", b"alpha", false);
