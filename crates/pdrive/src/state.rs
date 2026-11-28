@@ -39,7 +39,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -186,7 +186,7 @@ CREATE TABLE audit (
     destination BLOB,
     cause TEXT NOT NULL CHECK (cause IN (
         'deleted_remotely', 'deleted_locally', 'edit_conflict', 'edited_during_download',
-        'left_by_interrupted_replacement')),
+        'left_by_interrupted_replacement', 'excluded')),
     CHECK ((event = 'trashed_remotely') = (destination IS NULL))
 ) STRICT;
 CREATE INDEX audit_at ON audit (at);
@@ -199,6 +199,17 @@ CREATE TABLE retry (
     attempts INTEGER NOT NULL CHECK (attempts > 0),
     next_attempt_at INTEGER NOT NULL,
     last_error TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Folders excluded from the sync (ticket 019, `pdrive exclude add`): by link, so that the
+-- exclusion follows the folder when another client moves it; the path is the one it was excluded
+-- under, shown when the mirror no longer places the folder. `removing_local`: recorded, its local
+-- copy not yet in the trash and its synced rows not yet forgotten (both done in the transaction
+-- that makes it `active`).
+CREATE TABLE exclusion (
+    link_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL CHECK (length(path) > 0),
+    stage TEXT NOT NULL CHECK (stage IN ('removing_local', 'active'))
 ) STRICT, WITHOUT ROWID;
 ";
 
@@ -2231,6 +2242,9 @@ pub enum AuditCause {
     EditedDuringDownload,
     /// Found in `.pdrive/tmp/` at startup, exchanged out by a replacement that stopped halfway.
     LeftByInterruptedReplacement,
+    /// Excluded from the sync (`pdrive exclude add`): the local copy of a folder that stays in
+    /// Proton Drive.
+    Excluded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2249,6 +2263,7 @@ fn stored_audit_cause(cause: AuditCause) -> &'static str {
         AuditCause::EditConflict => "edit_conflict",
         AuditCause::EditedDuringDownload => "edited_during_download",
         AuditCause::LeftByInterruptedReplacement => "left_by_interrupted_replacement",
+        AuditCause::Excluded => "excluded",
     }
 }
 
@@ -2354,6 +2369,7 @@ fn loaded_audit(stored: StoredAudit) -> Result<AuditEntry, InvalidAuditRow> {
         "edit_conflict" => AuditCause::EditConflict,
         "edited_during_download" => AuditCause::EditedDuringDownload,
         "left_by_interrupted_replacement" => AuditCause::LeftByInterruptedReplacement,
+        "excluded" => AuditCause::Excluded,
         _ => return Err(InvalidAuditRow::Shape),
     };
     Ok(AuditEntry {
@@ -2568,6 +2584,129 @@ impl StateDb {
 }
 
 // =============================================================================================
+// exclusion: selective sync (ticket 019)
+// =============================================================================================
+
+/// Where an exclusion is (ARCHITECTURE § 6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusionStage {
+    /// Recorded; the local copy is not in the trash yet, the synced rows are not forgotten yet.
+    RemovingLocal,
+    Active,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exclusion {
+    pub link: LinkId,
+    /// Below the local root, as it was excluded.
+    pub path: LocalPath,
+    pub stage: ExclusionStage,
+}
+
+fn stored_stage(stage: ExclusionStage) -> &'static str {
+    match stage {
+        ExclusionStage::RemovingLocal => "removing_local",
+        ExclusionStage::Active => "active",
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot record the exclusion of {path}: {source}")]
+pub struct SaveExclusionError {
+    path: LocalPath,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl StateTransaction<'_> {
+    /// Records an exclusion, or moves it to another stage.
+    pub fn save_exclusion(&self, exclusion: &Exclusion) -> Result<(), SaveExclusionError> {
+        self.transaction
+            .execute(
+                "INSERT OR REPLACE INTO exclusion (link_id, path, stage) VALUES (?1, ?2, ?3)",
+                params![
+                    exclusion.link.0,
+                    stored_path(&exclusion.path),
+                    stored_stage(exclusion.stage)
+                ],
+            )
+            .map(|_| ())
+            .map_err(|source| SaveExclusionError {
+                path: exclusion.path.clone(),
+                source,
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteExclusionError {
+    #[error("cannot remove the exclusion of link {link}: {source}", link = .link.0)]
+    Write {
+        link: LinkId,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("link {} is not excluded", .0.0)]
+    Missing(LinkId),
+}
+
+impl StateTransaction<'_> {
+    pub fn delete_exclusion(&self, link: &LinkId) -> Result<(), DeleteExclusionError> {
+        let changed = self
+            .transaction
+            .execute("DELETE FROM exclusion WHERE link_id = ?1", params![link.0])
+            .map_err(|source| DeleteExclusionError::Write {
+                link: link.clone(),
+                source,
+            })?;
+        if changed == 0 {
+            return Err(DeleteExclusionError::Missing(link.clone()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadExclusionsError {
+    #[error("cannot read the exclusions: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("the exclusion of link `{0}` is invalid")]
+    Row(String),
+}
+
+impl StateDb {
+    /// Every exclusion, by link.
+    pub fn load_exclusions(&self) -> Result<Vec<Exclusion>, LoadExclusionsError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT link_id, path, stage FROM exclusion ORDER BY link_id")
+            .map_err(LoadExclusionsError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(LoadExclusionsError::Read)?;
+        rows.map(|row| {
+            let (link, path, stage) = row.map_err(LoadExclusionsError::Read)?;
+            let stage = match stage.as_str() {
+                "removing_local" => ExclusionStage::RemovingLocal,
+                "active" => ExclusionStage::Active,
+                _ => return Err(LoadExclusionsError::Row(link)),
+            };
+            match (loaded_link(link.clone()), loaded_path(path)) {
+                (Ok(link), Ok(path)) => Ok(Exclusion { link, path, stage }),
+                _ => Err(LoadExclusionsError::Row(link)),
+            }
+        })
+        .collect()
+    }
+}
+
+// =============================================================================================
 // Reset (ticket 018)
 // =============================================================================================
 
@@ -2583,7 +2722,7 @@ pub enum ForgetSyncError {
 
 impl StateTransaction<'_> {
     /// `pdrive reset`: forgets what was synced, the remote mirror and its cursor, the journal and
-    /// the retries; keeps the settings and the audit. The next run is a first sync: a merge of
+    /// the retries; keeps the settings, the audit and the exclusions (the user's choice). The next run is a first sync: a merge of
     /// both sides, which deletes nothing (ARCHITECTURE § 6.4).
     pub fn forget_sync(&self) -> Result<(), ForgetSyncError> {
         // `intent_local` and `intent_remote` follow `intent` (ON DELETE CASCADE).

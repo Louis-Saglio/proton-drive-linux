@@ -626,7 +626,8 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
   sont stockés bit pour bit dans des entiers signés.
 - Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
   `intent_local`, `intent_remote`), `audit` au ticket 013, `retry` au ticket 014, `remote_dirty`
-  et `folder_scan` au ticket 015 (`SCHEMA_VERSION` = 4). `exclusion` arrive avec le ticket 019.
+  et `folder_scan` au ticket 015 (`SCHEMA_VERSION` = 4), `exclusion` au ticket 019
+  (`SCHEMA_VERSION` = 6, § 6.5).
 - `remote_dirty` (ticket 015) : `link_id`, `reason` (`verify` < `deleted` < `enumerated` <
   `created` < `updated` : deux marques se fondent dans la plus forte), `first_seen_at` (la
   patience de 15 min compte d'ici), `not_before` (relance et recul, qu'une nouvelle marque avance),
@@ -659,7 +660,7 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
 | `volume_state` | curseur d'événements (`NULL` avant l'amorçage), mode (`Bootstrap`/`Steady`/`Resync`, le `RemoteMode` du moteur ; un arrêt est un état du démon, pas du miroir), génération, `renewed_at` (heure Unix où le dernier amorçage ou renouvellement a posé le curseur : plancher des relectures, § 7.2 ; schéma 5, ticket 017). |
 | `remote_dirty`, `folder_scan` | nœuds distants à relire par ID et dossiers à examiner (note 10 § 10.2, ticket 015), écrits dans la même transaction que ce qui les a marqués (curseur compris). |
 | `intent` | journal des effets de bord en cours (§ 9) : la sorte d'action (`upload`, …, `conflict_copy`), les chemins locaux à rescanner (`intent_local`, ordonnés) et les liens distants à relire (`intent_remote`, complétés par `add_intent_link` dès qu'un lien est connu, le brouillon d'un envoi) ; pour un renommage en copie de conflit, le chemin de la copie, l'identité attendue et la ligne mise de côté (pas une clé étrangère : la ligne peut avoir disparu à la reprise). |
-| `exclusion` | dossiers exclus (synchronisation sélective) : `link_id`, chemin, état (`Active`, `RemovingLocal`). |
+| `exclusion` | dossiers exclus (synchronisation sélective, ticket 019) : `link_id` (clé : l'exclusion suit le dossier quand un autre client le déplace, et survit à une mise à la corbeille suivie d'une restauration, même lien), `path` (le chemin sous lequel il a été exclu, montré quand le miroir ne le place plus), `stage` (`removing_local` : enregistrée, copie locale pas encore à la corbeille, lignes `synced` gardées ; `active`). `reset` la garde (choix de l'utilisateur). La cause d'audit `excluded` dit une copie locale mise à la corbeille par une exclusion. |
 | `retry` | échecs par élément : tentatives, prochaine échéance, dernière erreur. |
 | `audit` | une ligne par action destructrice ou de conflit : date, action, chemin, cause. Conservée 90 jours. |
 
@@ -741,7 +742,7 @@ Mis en œuvre au ticket 010 (`crates/engine/src/delta.rs`), avec en plus :
 
 Fonction pure `reconcile(synced, local, remote, label) -> Plan` (ticket 010 ; `label` = nom de
 l'appareil et date-heure locale des copies de conflit, fournis par l'appelant : le moteur ne lit
-pas l'horloge ; les exclusions arriveront avec le ticket 019). Le plan est
+pas l'horloge ; les dossiers exclus, `Exclusions`, depuis le ticket 019, § 6.5). Le plan est
 **jetable** : recalculé à chaque cycle, jamais persisté (seul le journal d'intentions l'est, § 9).
 
 | Local \ Distant | inchangé | créé | contenu changé | déplacé/renommé | supprimé |
@@ -856,18 +857,84 @@ refusionne.
 
 ### 6.5 Synchronisation sélective (`exclude`)
 
-Sémantique Dropbox : un dossier exclu reste dans le nuage et quitte le disque.
+Sémantique Dropbox : un dossier exclu reste dans le nuage et quitte le disque ; **une exclusion ne
+produit jamais de suppression distante** (note 12 B197 : ajouter un motif d'exclusion mettait la
+copie distante à la corbeille, « dans la base, absent du parcours » lu comme une suppression).
+Mis en œuvre au ticket 019 (`crates/engine/src/exclusion.rs`, `crates/pdrive/src/sync/exclusion.rs`,
+`crates/pdrive/src/exclude.rs`).
 
-- `exclude add <dossier>` : refusé si le sous-arbre local n'est pas entièrement synchronisé (le
-  démon le dit, rien n'est perdu). Sinon, dans une transaction : ligne `exclusion` en
-  `RemovingLocal` + suppression des lignes `synced` du sous-arbre ; puis le dossier local part dans la
-  corbeille XDG ; puis `Active`. Un redémarrage entre les deux reprend l'étape manquante.
-- Un nœud exclu n'est ni scanné ni téléchargé ; ses événements sont ignorés ; **une exclusion ne
-  produit jamais de suppression distante** (propriété testée).
-- `exclude remove` : le sous-arbre redevient un « créé distant » et se télécharge ; un dossier local
-  de même nom est fusionné.
-- Un dossier local créé sous le nom d'un dossier exclu : signalé « selective sync conflict », ni
-  envoyé ni supprimé.
+- **Par lien.** Un dossier est exclu par son `link_id` : l'exclusion le suit quand un autre client
+  le déplace ou le renomme, et survit à une corbeille suivie d'une restauration. Seuls des dossiers
+  s'excluent (dossiers synchronisés, ou dossiers du miroir pas encore téléchargés).
+- **Le même filtre sur les trois états**, dans le moteur (`pair` et `reconcile` reçoivent
+  `Exclusions`) : un nœud distant exclu ou sous un dossier exclu (`Anchoring::Excluded`) n'est
+  apparié à rien et reste gelé (jamais téléchargé, jamais touché, ses événements sans effet) ; il
+  **tient sa place** distante, si bien qu'un dossier qui le contient n'est jamais mis à la
+  corbeille Proton (sa suppression locale est `DeletionBlocked` : le reste de son contenu part,
+  lui reste dans le nuage, et revient avec ce qu'il contient si le dossier exclu est inclus de
+  nouveau). Un nœud synchronisé qu'un autre client a déplacé dans un dossier exclu quitte la
+  synchronisation comme un nœud sorti du dossier synchronisé (`DeletionProof::Excluded`) : sa
+  copie locale va à la corbeille XDG si elle est inchangée (cause d'audit `excluded`, message
+  `Moved to the trash: x (moved in Proton Drive into a folder excluded from the sync, where it
+  stays)`), sinon l'édition gagne et est renvoyée comme un nouveau fichier — sauf si ce qu'il est
+  devenu ne se sait pas (nom indéchiffrable ou inapplicable, autre type) : il reste alors gelé, sa
+  copie locale gardée (peut-être la seule lisible, B212) et signalée sur sa ligne (trouvé par une
+  campagne longue de la propriété). Une entrée locale à la
+  place d'un dossier exclu (et tout ce qui est dessous) est gelée et signalée
+  (`SelectiveSyncConflict`, « selective sync conflict ») : ni envoyée ni supprimée. Ces places sont
+  calculées après l'appariement des créations (un dossier exclu dans un dossier créé des deux
+  côtés est trouvé où le dossier fusionné est) et prises aux copies de conflit.
+- **Le miroir suit aussi les sous-arbres exclus** (aucun changement à § 7.2) : `exclude remove`
+  trouve tout de suite ce qu'il faut télécharger. Le coût (relectures des événements d'un dossier
+  exclu) est à mesurer au ticket 022. Une ligne `synced` oubliée garde dans le miroir son nœud
+  encore actif (seuls les verdicts partent avec elle, et ce que pdrive met lui-même à la corbeille
+  Proton) : sans cela, un fichier déplacé dans un dossier exclu par un autre client n'était plus
+  connu du miroir et ne revenait jamais à l'inclusion (trouvé par la répétition de l'essai réel).
+- **`exclude add <dossier>`** : le moteur décide (`exclusion::excludable`, pur) sur un scan neuf
+  (haché là où la signature a changé : un fichier touché mais pas modifié reste synchronisé), la
+  base et le miroir. Refusé, rien n'est changé, si le sous-arbre local n'est pas entièrement
+  synchronisé : une entrée locale sans ligne (`is not in Proton Drive yet`), modifiée, déplacée ou
+  supprimée ici et pas encore propagée, un lien symbolique, un nom non UTF-8, un dossier illisible,
+  le dossier lui-même (ou un dossier au-dessus) déplacé d'un côté et pas encore synchronisé (le
+  dossier doit être au chemin demandé des deux côtés), ou un nœud dessous que pdrive ne peut pas
+  vérifier dans Proton Drive (`cannot be checked in Proton Drive` : nom indéchiffrable, absent du
+  miroir…).
+  Une modification distante pas encore téléchargée ne l'empêche pas (la version la plus récente est
+  dans le nuage). Un dossier désigné par son chemin dans le miroir n'est « seulement dans Proton
+  Drive » que si ni lui ni rien dessous n'a de ligne `synced` (sinon c'est un nœud synchronisé
+  déplacé par un autre client, pas encore appliqué ici : refusé, `changed in Proton Drive` ; trouvé
+  par une campagne longue : exclu par son nouveau chemin, il quittait le disque sans les
+  vérifications ci-dessus). Sinon, deux étapes,
+  chacune durable avant la suivante : (1) ligne `exclusion` en `removing_local` (les lignes `synced`
+  gardées : elles sont ce que la copie locale doit encore être) ; (2) le dossier local vers la
+  corbeille XDG, revérifié contenu compris (`TrashExpectation`, comme `TrashLocal`), puis **une**
+  transaction oublie les lignes du sous-arbre (et leurs échecs `retry`), passe l'exclusion en
+  `active` et écrit la ligne d'audit. Le ticket 019 a inversé l'ordre prévu (oubli des lignes dès
+  la première transaction) : avec les lignes gardées, une reprise sait encore vérifier la copie
+  locale, et un abandon laisse la synchronisation telle qu'elle était. Un refus de la corbeille
+  (dossier changé entre-temps, aucune corbeille) abandonne l'exclusion, rien n'est enlevé. Un dossier
+  seulement dans Proton Drive est exclu en une transaction ; un dossier déjà exclu ou sous un
+  dossier exclu ne change rien.
+- **Reprise** (`exclusion::resume`, à la fin de `sync::recover`, et avant `exclude add` sans démon) :
+  une exclusion restée en `removing_local` est terminée si la copie locale est encore telle que
+  synchronisée (corbeille, puis transaction) ou déjà absente (transaction seule), et abandonnée
+  sinon (ligne `exclusion` effacée : les lignes `synced` sont intactes, la synchronisation reprend
+  comme avant, rien n'est enlevé ; problème `not excluded after all`). Le moteur ne voit une
+  exclusion qu'`active`.
+- **`exclude remove`** : la ligne `exclusion` effacée ; le sous-arbre redevient un « créé distant »
+  et se télécharge ; un dossier local de même nom est fusionné (création/création, § 6.4).
+- **Sorties** (calquées sur `dropbox exclude`, chemins relatifs à la racine, triés) : `Excluded:`
+  puis les dossiers exclus (`list`, `add`), `No directories are being excluded.`, `No longer
+  excluded:` puis les dossiers inclus de nouveau ; chaque refus sur la sortie d'erreur, code 1.
+  Les dossiers sont montrés où le miroir les place maintenant, sinon sous le chemin enregistré.
+- **`filestatus`** d'un dossier exclu ou d'un chemin dessous : `excluded` (même une entrée locale en
+  conflit de synchronisation sélective : le problème est dans `status`).
+- Limites connues : le scan local parcourt encore une entrée en conflit de synchronisation
+  sélective (sans la synchroniser) ; les exclusions imbriquées sont gardées
+  telles quelles (inclure le parent laisse l'enfant exclu) ; un dossier exclu dont un ancêtre est
+  absent du miroir sans preuve n'est plus reconnu comme exclu, mais comme orphelin (gelé, jamais
+  supprimé) : sa place locale n'est alors plus réservée, et un dossier local créé là serait envoyé
+  puis refusé par Proton (nom pris, 2500), ce qui replanifie.
 
 ### 6.6 Décisions sur les événements distants
 
@@ -1345,7 +1412,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive daemon` | Le démon lui-même (lancé par systemd). |
 | `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json`. |
 | `pdrive filestatus [chemin…]` | `chemin: up to date | syncing | unsyncable (raison) | excluded | conflict | unwatched`, une ligne par chemin, alignées comme Dropbox. |
-| `pdrive exclude list|add|remove <dossier…>` | § 6.5 ; sorties calquées sur Dropbox (`Excluded:`, `No longer excluded:`). |
+| `pdrive exclude [list]|add|remove <dossier…>` | § 6.5 ; sorties calquées sur Dropbox (`Excluded:`, `No directories are being excluded.`, `No longer excluded:`), refus sur la sortie d'erreur et code 1. Démon en marche : par le socket ; arrêté : directement sur la base. |
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
 | `pdrive waybar` | § 12. |
@@ -1416,6 +1483,14 @@ Posé au ticket 018 (`crates/pdrive/src/{ipc.rs,cli.rs,daemon/serve.rs}`,
   SQLite, `RENAME_NOREPLACE`, base déplacée en dernier, dossier `fsync`), jamais de suppression ;
   réglages relus de l'ancienne en lecture seule s'ils se lisent (sinon `pdrive init` est demandé),
   nouvelle base créée.
+- **`exclude`** (ticket 019) : `{"request":"exclude_list"}` est servi depuis l'instantané (qui
+  tient les dossiers exclus, republiés après chaque exécution et chaque changement) ;
+  `exclude_add{paths}` et `exclude_remove{paths}` (chemins absolus, placés lexicalement comme ceux
+  de `filestatus`) lèvent `hold` et passent au contrôle comme `reset`, qui les sert entre deux
+  actions (un `DiskFs` ouvert pour l'occasion, la reprise de démarrage faite d'abord) puis lance une
+  exécution ; réponse `{"exclusions":{excluded, removed, refused}}`. Sans démon, la CLI fait le même
+  travail sur la base (verrou pris), après la seule reprise des exclusions (le reste du journal
+  attend la prochaine synchronisation, qui hache ce qu'il a touché).
 - **`start` / `stop`** : `systemctl --user start|stop pdrive.service` ; `Starting pdrive...` puis
   `Done!` quand le socket répond (30 s au plus), `pdrive is already running!`, `pdrive isn't
   running!`, `pdrive daemon stopped.` quand le socket ne répond plus (40 s au plus).
@@ -1652,8 +1727,14 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    au-delà des seuils, ni par cycle ni au total jusqu'au repos, et rien localement tant que le
    miroir n'est pas `Steady` ; après confirmation, tout converge. La gate fixe la graine (jamais
    rouge par hasard) et passe 1 024 cas par propriété (environ 15 s en debug) ; `PROPTEST_CASES` et `PROPTEST_RNG_SEED` (passées par
-   `cargo --config 'env.…'`) règlent une campagne longue. La propriété « une exclusion ne supprime
-   rien » attend les exclusions (ticket 019).
+   `cargo --config 'env.…'`) règlent une campagne longue. Ticket 019 : une troisième propriété
+   reprend la première avec des exclusions (`exclude add` tel que l'orchestrateur le fait si le
+   moteur l'accepte, `exclude remove`, dossier local créé à la place d'un dossier exclu) : aucun
+   plan ne met à la corbeille, ne déplace, ne télécharge ni n'écrit dans un dossier exclu, ni ne
+   met à la corbeille un dossier qui en contient un que le miroir montre ; au repos, les deux côtés
+   sont égaux hors des dossiers exclus et de ce qui est signalé (seuls `SelectiveSyncConflict` et
+   `DeletionBlocked` sans autre cause). Les mutants « exclusion ignorée par l'appariement » et
+   « un dossier exclu ne bloque pas la corbeille de son parent » la font échouer.
 3. **Injection de crash** (`pdrive`, ports en mémoire) : interrompre l'orchestrateur à chaque frontière
    (avant/après effet de bord, avant/après transaction), recharger depuis la base, continuer, et
    revérifier les invariants du point 2. Le port local en mémoire (`MemoryFs`, ticket 013) est

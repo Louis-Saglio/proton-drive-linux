@@ -11,6 +11,7 @@
 //! - [`reconcile`]: the plan (§ 6.3, § 6.4);
 //! - [`conflict_name`]: names of conflict copies;
 //! - [`guards`]: root checks and held deletions (§ 6.7);
+//! - [`exclusion`]: selective sync, the folders kept out of the disk (§ 6.5);
 //! - [`remote_decision`]: the remote mirror and what the remote events make of it (§ 6.6);
 //! - [`status`]: what `pdrive status` and `pdrive filestatus` say (§ 11).
 //!
@@ -18,6 +19,7 @@
 
 pub mod conflict_name;
 pub mod delta;
+pub mod exclusion;
 pub mod guards;
 pub mod model;
 pub mod reconcile;
@@ -26,6 +28,7 @@ pub mod status;
 
 pub use conflict_name::{ConflictLabel, ConflictTime, DeviceName, conflict_copy_name};
 pub use delta::{DeletionProof, Delta, Pairing, UnknownCause, pair};
+pub use exclusion::Exclusions;
 pub use model::*;
 pub use reconcile::{
     Action, ActionId, Completion, HashRequest, LocalExpectation, Plan, PlannedAction, RecordKind,

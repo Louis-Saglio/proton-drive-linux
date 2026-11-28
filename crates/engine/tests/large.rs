@@ -10,11 +10,11 @@ use std::time::Instant;
 
 use common::{digest, label};
 use pdrive_engine::{
-    Action, Completeness, ContentSignature, FileSize, HardLinks, LinkId, LocalEntry, LocalEntryId,
-    LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalIdentity, LocalName,
-    LocalObservation, ModificationTime, NodeName, RemoteFile, RemoteKind, RemoteName, RemoteNode,
-    RemoteObservation, RevisionId, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent,
-    SyncedTree, reconcile,
+    Action, Completeness, ContentSignature, Exclusions, FileSize, HardLinks, LinkId, LocalEntry,
+    LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalIdentity,
+    LocalName, LocalObservation, ModificationTime, NodeName, RemoteFile, RemoteKind, RemoteName,
+    RemoteNode, RemoteObservation, RevisionId, SyncedFile, SyncedId, SyncedKind, SyncedNode,
+    SyncedParent, SyncedTree, reconcile,
 };
 
 const FOLDERS: u64 = 100;
@@ -148,7 +148,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
     let remote = RemoteObservation::new(root, nodes, HashMap::new()).unwrap();
 
     let started = Instant::now();
-    let plan = reconcile(&synced, &local, &remote, &label());
+    let plan = reconcile(&synced, &local, &remote, &Exclusions::default(), &label());
     let elapsed = started.elapsed();
     eprintln!(
         "{} synced nodes planned in {elapsed:?} ({} actions)",

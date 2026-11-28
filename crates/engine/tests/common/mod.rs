@@ -5,8 +5,11 @@
 
 #![allow(dead_code, reason = "each test file uses part of the harness")]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use pdrive_engine::Exclusions;
+use pdrive_engine::LocalPath;
+use pdrive_engine::exclusion::{Excludable, NotExcludable, excludable};
 use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, Completeness, ConflictLabel, ConflictTime, ContentSignature, DeviceName,
@@ -121,6 +124,8 @@ pub struct World {
     /// Contents written by the user (a later edit of the same local file replaces its entry).
     pub written: Vec<String>,
     pub reports: Vec<String>,
+    /// Links of the folders excluded from the sync (`pdrive exclude add`).
+    pub excluded: BTreeSet<String>,
     /// Every setup step and perturbation, as the calls that replay it (for a failing case).
     pub trace: Vec<String>,
     counter: u64,
@@ -721,6 +726,96 @@ impl World {
         ));
     }
 
+    // --- selective sync --------------------------------------------------------------------
+
+    /// `pdrive exclude add`, as the orchestrator carries it out: refused unless the engine allows
+    /// it; otherwise the folder's rows forgotten, its local copy (with what it holds) to the
+    /// trash, its link excluded.
+    pub fn exclude(&mut self, path: &str) -> Result<(), NotExcludable> {
+        self.trace.push(format!("exclude({path:?})"));
+        let (observation, paths) = self.observation();
+        let target = LocalPath::new(split(path).iter().map(|part| name(part)).collect()).unwrap();
+        let excludable = excludable(
+            &self.synced_tree(),
+            &observation,
+            &self.remote_observation(),
+            &self.exclusions(),
+            &target,
+        )?;
+        let link = match excludable {
+            Excludable::Synced {
+                link, folder, rows, ..
+            } => {
+                for row in rows {
+                    self.synced.remove(&row.0);
+                }
+                let top = paths[folder.0].clone();
+                let trashed: Vec<Vec<String>> = self
+                    .local
+                    .keys()
+                    .filter(|key| key.starts_with(&top))
+                    .cloned()
+                    .collect();
+                for key in trashed {
+                    let node = self.local.remove(&key).unwrap();
+                    if let LocalKind::File { content, .. } = node.kind {
+                        self.local_trash.push((join(&key), Some(content)));
+                    }
+                }
+                link
+            }
+            Excludable::RemoteOnly { link } => link,
+        };
+        self.excluded.insert(link.0);
+        Ok(())
+    }
+
+    /// `pdrive exclude remove`: the excluded folder at `path` (in Proton Drive) is synced again.
+    pub fn include(&mut self, path: &str) {
+        self.trace.push(format!("include({path:?})"));
+        let link = self
+            .excluded
+            .iter()
+            .find(|link| self.remote_path(link) == path)
+            .unwrap_or_else(|| panic!("{path} is not excluded"))
+            .clone();
+        self.excluded.remove(&link);
+    }
+
+    /// Whether a remote node is an excluded folder or below one.
+    pub fn is_excluded(&self, link: &str) -> bool {
+        let mut current = link.to_owned();
+        for _ in 0..=self.remote.len() {
+            if self.excluded.contains(&current) {
+                return true;
+            }
+            match self.remote.get(&current) {
+                Some(entry) => current = entry.parent.clone(),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The remote tree outside the excluded folders: what the local side must equal.
+    pub fn included_remote_tree(&self) -> BTreeMap<String, Option<String>> {
+        self.remote
+            .iter()
+            .filter(|(link, entry)| {
+                matches!(entry.name, RemoteNameState::Valid(_)) && !self.is_excluded(link)
+            })
+            .map(|(link, entry)| {
+                (
+                    self.remote_path(link),
+                    match &entry.content {
+                        RemoteContent::File { content, .. } => Some(content.clone()),
+                        RemoteContent::Folder(_) => None,
+                    },
+                )
+            })
+            .collect()
+    }
+
     // --- observation and planning ----------------------------------------------------------
 
     pub fn synced_tree(&self) -> SyncedTree {
@@ -814,12 +909,17 @@ impl World {
         RemoteObservation::new(LinkId(ROOT.to_owned()), nodes, gone).unwrap()
     }
 
+    pub fn exclusions(&self) -> Exclusions {
+        Exclusions::new(self.excluded.iter().map(|link| LinkId(link.clone())))
+    }
+
     pub fn plan(&self) -> Plan {
         let (observation, _) = self.observation();
         reconcile(
             &self.synced_tree(),
             &observation,
             &self.remote_observation(),
+            &self.exclusions(),
             &label(),
         )
     }

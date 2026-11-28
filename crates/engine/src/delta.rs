@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use crate::exclusion::Exclusions;
 use crate::model::{
     Completeness, HardLinks, InvalidName, LinkId, LocalEntryKind, LocalFileBinding, LocalName,
     LocalObservation, NodeKind, RESERVED_ROOT_NAME, RemoteGone, RemoteKind, RemoteName,
@@ -25,6 +26,10 @@ pub enum DeletionProof {
     /// whatever left it). Never on the remote side: there, only the mirror knows what left a
     /// folder before its trash, and it proves each node it knew.
     AncestorDeleted,
+    /// Remote side only: the node is in a folder the user excluded from the sync (moved into it
+    /// by another client). It left the sync as a node moved out of the synced folder does: still
+    /// in Proton Drive, it leaves the disk (ARCHITECTURE § 6.5).
+    Excluded,
 }
 
 /// Why the engine cannot tell what happened to a node on one side: the node is frozen (no action
@@ -90,6 +95,8 @@ impl Delta {
 pub(crate) enum Anchoring {
     Rooted,
     Orphan,
+    /// An excluded folder, or below one: out of the sync, and never touched.
+    Excluded,
 }
 
 /// The result of pairing: positions in the synced tree (parents first), local entries and
@@ -190,8 +197,17 @@ fn kind_of_entry(kind: &LocalEntryKind) -> Option<NodeKind> {
 
 /// Pairs the three states and computes the deltas. Pure and total: whatever cannot be decided
 /// is a [`Delta::Unknown`].
+///
+/// A remote node in an excluded folder (or the folder itself) is paired with nothing: it is out
+/// of the sync. A synced node now there was moved into it by another client: remotely, it is
+/// gone from the sync ([`DeletionProof::Excluded`]).
 #[must_use]
-pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObservation) -> Pairing {
+pub fn pair(
+    synced: &SyncedTree,
+    local: &LocalObservation,
+    remote: &RemoteObservation,
+    exclusions: &Exclusions,
+) -> Pairing {
     let nodes = synced.nodes();
     let entries = local.entries();
     let remote_nodes = remote.nodes();
@@ -199,10 +215,14 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
     let mut synced_of_local: Vec<Option<usize>> = vec![None; entries.len()];
     let mut remote_of_synced: Vec<Option<usize>> = vec![None; nodes.len()];
     let mut synced_of_remote: Vec<Option<usize>> = vec![None; remote_nodes.len()];
+    let anchoring = anchor_remote(remote, exclusions);
+    let excluded = |index: usize| anchoring.get(index) == Some(&Anchoring::Excluded);
 
     // 1. Remote, by link.
     for (position, node) in nodes.iter().enumerate() {
-        if let Some(index) = remote.position(&node.remote) {
+        if let Some(index) = remote.position(&node.remote)
+            && !excluded(index)
+        {
             bind(
                 position,
                 index,
@@ -211,7 +231,6 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
             );
         }
     }
-    let anchoring = anchor_remote(remote);
     // Remotely gone for sure: absent and proven so by the mirror, node by node. Never deduced
     // from a gone ancestor: what left the folder before it was trashed, and is missing from the
     // mirror since, would be taken for gone (ticket 011). The mirror cascades the verdict of a
@@ -350,6 +369,7 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
                 continue;
             };
             if synced_of_remote.get(index).copied().flatten().is_none()
+                && !excluded(index)
                 && let RemoteName::Valid(name) = &node.name
                 && let Some(&entry_index) = entries_by_place.get(&(local_parent, name.as_str()))
                 && let Some(position) = synced_of_local.get(entry_index).copied().flatten()
@@ -517,7 +537,37 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
             // Each node needs its own verdict (see `remote_gone` above).
             None => match remote.gone(&node.remote) {
                 Some(gone) => Delta::Deleted(DeletionProof::Remote(gone)),
-                None => Delta::Unknown(UnknownCause::NotObserved),
+                None => match remote
+                    .position(&node.remote)
+                    .filter(|&index| excluded(index))
+                {
+                    // Moved into an excluded folder: out of the sync, unless what it is now
+                    // cannot be known — then it stays frozen, its local copy kept (it may be
+                    // the only one that can be read, note 12 B212).
+                    Some(index) => match remote_nodes
+                        .get(index)
+                        .map(|found| (&found.name, &found.kind))
+                    {
+                        Some((RemoteName::Undecryptable, _)) => {
+                            Delta::Unknown(UnknownCause::Undecryptable)
+                        }
+                        Some((RemoteName::Unsyncable(invalid), _)) => {
+                            Delta::Unknown(UnknownCause::RemoteNameUnsyncable(*invalid))
+                        }
+                        Some((RemoteName::Valid(_), RemoteKind::File(_)))
+                            if matches!(node.kind, SyncedKind::File(_)) =>
+                        {
+                            Delta::Deleted(DeletionProof::Excluded)
+                        }
+                        Some((RemoteName::Valid(_), RemoteKind::Folder(_)))
+                            if matches!(node.kind, SyncedKind::Folder { .. }) =>
+                        {
+                            Delta::Deleted(DeletionProof::Excluded)
+                        }
+                        _ => Delta::Unknown(UnknownCause::KindChanged),
+                    },
+                    None => Delta::Unknown(UnknownCause::NotObserved),
+                },
             },
         };
         remote_delta.push(remote_change);
@@ -541,8 +591,9 @@ pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObserv
 }
 
 /// Follows each remote node's parents up to the synced root; a missing parent or a cycle (which
-/// a consistent mirror never has) makes the node an orphan.
-fn anchor_remote(remote: &RemoteObservation) -> Vec<Anchoring> {
+/// a consistent mirror never has) makes the node an orphan; an excluded folder on the way makes
+/// it excluded.
+fn anchor_remote(remote: &RemoteObservation, exclusions: &Exclusions) -> Vec<Anchoring> {
     let nodes = remote.nodes();
     let mut anchoring: Vec<Option<Anchoring>> = vec![None; nodes.len()];
     for start in 0..nodes.len() {
@@ -559,6 +610,9 @@ fn anchor_remote(remote: &RemoteObservation) -> Vec<Anchoring> {
             let Some(node) = nodes.get(current) else {
                 break Anchoring::Orphan;
             };
+            if exclusions.contains(&node.link) {
+                break Anchoring::Excluded;
+            }
             if node.parent == *remote.root() {
                 break Anchoring::Rooted;
             }

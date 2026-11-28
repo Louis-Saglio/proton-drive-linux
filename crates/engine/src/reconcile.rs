@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::conflict_name::{ConflictLabel, conflict_copy_name, is_swap_name_of, swap_name};
 use crate::delta::{Anchoring, Delta, Pairing, UnknownCause, pair};
+use crate::exclusion::Exclusions;
 use crate::model::{
     Completeness, InvalidName, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
     LocalFileState, LocalIdentity, LocalName, LocalObservation, LocalPath, NodeKind, NodeName,
@@ -155,6 +156,10 @@ pub enum UnsyncableReason {
     NoConflictName,
     /// No order could be found for this node's actions (not expected to happen).
     Stalled,
+    /// A local node where a folder excluded from the sync is in Proton Drive (« selective sync
+    /// conflict »): neither uploaded nor deleted, until it is renamed or the folder included
+    /// again.
+    SelectiveSyncConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -283,19 +288,24 @@ pub struct Plan {
 // =============================================================================================
 
 /// Computes the plan. Pure and total: what cannot be decided is frozen (and reported when the
-/// user can do something about it), never guessed.
+/// user can do something about it), never guessed. What `exclusions` hold, and what is below
+/// them in the mirror, is out of the sync: never downloaded, never touched, never trashed with a
+/// folder above it ([`crate::exclusion`]).
 #[must_use]
 pub fn reconcile(
     synced: &SyncedTree,
     local: &LocalObservation,
     remote: &RemoteObservation,
+    exclusions: &Exclusions,
     label: &ConflictLabel,
 ) -> Plan {
-    let pairing = pair(synced, local, remote);
+    let pairing = pair(synced, local, remote, exclusions);
     let mut planner = Planner::new(synced, local, remote, &pairing, label);
     planner.initial_fates();
     planner.propagate_freezes();
     planner.pair_creations();
+    planner.freeze_selective_conflicts();
+    planner.propagate_freezes();
     planner.decide_placements();
     planner.settle();
     planner.schedule()
@@ -480,6 +490,9 @@ struct Planner<'a> {
     /// Kept across settling rounds: the items they are about stay frozen.
     collision_reports: Vec<(Subject, UnsyncableReason)>,
     hash_requests: Vec<usize>,
+    /// Where excluded folders are (the topmost of each excluded subtree): their names are
+    /// taken, and nothing local there is synced.
+    excluded_places: HashSet<Place>,
 }
 
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, value: T) {
@@ -615,6 +628,7 @@ impl<'a> Planner<'a> {
             settle_reports: Vec::new(),
             collision_reports: Vec::new(),
             hash_requests: Vec::new(),
+            excluded_places: HashSet::new(),
         }
     }
 
@@ -811,6 +825,59 @@ impl<'a> Planner<'a> {
 
     // --- stage 1: fates ----------------------------------------------------------------------
 
+    /// Where the topmost excluded folders are: under the root or a folder in the sync.
+    fn find_excluded_places(&mut self) {
+        for (index, node) in self.remote.nodes().iter().enumerate() {
+            if self.pairing.anchoring.get(index) != Some(&Anchoring::Excluded) {
+                continue;
+            }
+            let RemoteName::Valid(name) = &node.name else {
+                continue;
+            };
+            let parent = if node.parent == *self.remote.root() {
+                None
+            } else {
+                match self.remote.position(&node.parent) {
+                    Some(parent)
+                        if self.pairing.anchoring.get(parent) == Some(&Anchoring::Rooted) =>
+                    {
+                        match self.remote_item(parent) {
+                            Some(parent) => Some(parent),
+                            None => continue,
+                        }
+                    }
+                    _ => continue,
+                }
+            };
+            self.excluded_places.insert(Place {
+                parent,
+                name: name.clone(),
+            });
+        }
+    }
+
+    /// A local node where an excluded folder is: frozen and reported. After the creations are
+    /// paired, so that an excluded folder in a folder that both sides created is found where the
+    /// merged folder is.
+    fn freeze_selective_conflicts(&mut self) {
+        self.find_excluded_places();
+        if self.excluded_places.is_empty() {
+            return;
+        }
+        for index in 0..self.items.len() {
+            let ix = Ix(index);
+            if self
+                .local_place(ix)
+                .is_some_and(|place| self.excluded_places.contains(&place))
+            {
+                self.set_fate(ix, Fate::Frozen);
+                if let Some(subject) = self.local_subject(ix) {
+                    self.report(subject, UnsyncableReason::SelectiveSyncConflict);
+                }
+            }
+        }
+    }
+
     /// What is frozen or deferred before anything is decided, and why.
     fn initial_fates(&mut self) {
         for index in 0..self.items.len() {
@@ -907,14 +974,17 @@ impl<'a> Planner<'a> {
             UnknownCause::LocalNameNotUtf8 => self
                 .local_subject(ix)
                 .map(|subject| (subject, UnsyncableReason::LocalNameNotUtf8)),
+            // A node in an excluded folder is paired with nothing: its row is the subject.
             UnknownCause::RemoteNameUnsyncable(invalid) => self
                 .remote_subject(ix)
+                .or_else(|| self.synced_subject(ix))
                 .map(|subject| (subject, UnsyncableReason::RemoteNameUnsyncable(invalid))),
             UnknownCause::ReservedName => self
                 .remote_subject(ix)
                 .map(|subject| (subject, UnsyncableReason::ReservedName)),
             UnknownCause::Undecryptable => self
                 .remote_subject(ix)
+                .or_else(|| self.synced_subject(ix))
                 .map(|subject| (subject, UnsyncableReason::RemoteUndecryptable)),
             UnknownCause::KindChanged => self
                 .synced_subject(ix)
@@ -1549,6 +1619,13 @@ impl<'a> Planner<'a> {
         let mut taken: HashMap<Option<Ix>, HashSet<NodeName>> = HashMap::new();
         let mut pinned: HashSet<Place> = HashSet::new();
         let mut claims: BTreeMap<Place, Vec<Ix>> = BTreeMap::new();
+        for place in &self.excluded_places {
+            taken
+                .entry(place.parent)
+                .or_default()
+                .insert(place.name.clone());
+            pinned.insert(place.clone());
+        }
         for index in 0..self.items.len() {
             let ix = Ix(index);
             let current = [self.local_place(ix), self.remote_place(ix)];

@@ -23,8 +23,8 @@ use pdrive_engine::status::{
 };
 use pdrive_engine::{LocalPath, NodeName, RESERVED_ROOT_NAME};
 
-use super::{Log, Message};
-use crate::ipc::{self, FileView, ProblemView, Reply, Request, StatusView};
+use super::{ExclusionChange, Log, Message};
+use crate::ipc::{self, ExclusionsView, FileView, ProblemView, Reply, Request, StatusView};
 use crate::state::StateReader;
 
 /// A problem of the last run, as shown.
@@ -51,6 +51,9 @@ pub struct Snapshot {
     pub still_checking: usize,
     pub held_deletions: usize,
     pub problems: Vec<ShownProblem>,
+    /// The folders excluded from the sync, where they are now (`pdrive exclude list`, and
+    /// `excluded` in `pdrive filestatus` for them and what is below them).
+    pub excluded: BTreeSet<LocalPath>,
 }
 
 impl Snapshot {
@@ -64,6 +67,7 @@ impl Snapshot {
             still_checking: 0,
             held_deletions: 0,
             problems: Vec::new(),
+            excluded: BTreeSet::new(),
         }
     }
 
@@ -119,6 +123,13 @@ impl Snapshot {
 
     fn is_pending(&self, path: Option<&LocalPath>) -> bool {
         has_pending(&self.noticed, path) || has_pending(&self.planned, path)
+    }
+
+    /// Whether a path is an excluded folder or below one.
+    fn is_excluded(&self, path: &LocalPath) -> bool {
+        self.excluded
+            .iter()
+            .any(|top| path.components().starts_with(top.components()))
     }
 }
 
@@ -298,6 +309,36 @@ fn answer(request: Request, context: &Context) -> Reply {
                 Err(_) => gone(),
             }
         }
+        Request::ExcludeList => Reply::Exclusions(ExclusionsView {
+            excluded: context
+                .shared
+                .read(|snapshot| snapshot.excluded.iter().map(ToString::to_string).collect()),
+            removed: Vec::new(),
+            refused: Vec::new(),
+        }),
+        Request::ExcludeAdd { paths } => change_exclusions(ExclusionChange::Add, paths, context),
+        Request::ExcludeRemove { paths } => {
+            change_exclusions(ExclusionChange::Remove, paths, context)
+        }
+    }
+}
+
+/// `pdrive exclude add|remove`: carried out by the control thread between two actions, like a
+/// reset (it is the only writer); the reply once done.
+fn change_exclusions(change: ExclusionChange, paths: Vec<String>, context: &Context) -> Reply {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    context.hold.store(true, Ordering::SeqCst);
+    let sent = context.sender.send(Message::Exclude {
+        change,
+        paths,
+        reply: sender,
+    });
+    match (sent, receiver.recv()) {
+        (Ok(()), Ok(Ok(view))) => Reply::Exclusions(view),
+        (Ok(()), Ok(Err(message))) => Reply::Error { message },
+        _ => Reply::Error {
+            message: "the daemon is stopping".to_owned(),
+        },
     }
 }
 
@@ -319,8 +360,9 @@ fn normalized(path: &Path) -> Option<PathBuf> {
     clean.is_absolute().then_some(clean)
 }
 
-/// Where `path` is relative to the synced folder at `root`.
-fn place_of(path: &Path, root: &Path) -> Place {
+/// Where `path` is relative to the synced folder at `root` (never [`Place::Excluded`]: the
+/// exclusions are the snapshot's).
+pub(crate) fn place_of(path: &Path, root: &Path) -> Place {
     let (Some(path), Some(root)) = (normalized(path), normalized(root)) else {
         return Place::Outside;
     };
@@ -354,7 +396,16 @@ fn path_status(
     reader: &std::cell::OnceCell<Option<StateReader>>,
 ) -> FileStatus {
     let path = Path::new(asked);
-    let place = place_of(path, &context.local_root);
+    let place = match place_of(path, &context.local_root) {
+        Place::Inside(inside)
+            if context
+                .shared
+                .read(|snapshot| snapshot.is_excluded(&inside)) =>
+        {
+            Place::Excluded
+        }
+        place => place,
+    };
     let on_disk = if std::fs::symlink_metadata(path).is_ok() {
         OnDisk::Present
     } else {

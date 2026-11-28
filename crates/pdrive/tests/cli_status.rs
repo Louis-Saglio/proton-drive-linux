@@ -1,6 +1,7 @@
 //! `pdrive status`, `filestatus`, `pause`, `resume`, `reset`, `start`, `stop` end to end (ticket
-//! 018): the real binary as daemon and as command line, the fake Proton server, a temporary home
-//! with its own `XDG_RUNTIME_DIR` (the control socket), the daemon's delays shortened.
+//! 018), and `exclude` (ticket 019): the real binary as daemon and as command line, the fake
+//! Proton server, a temporary home with its own `XDG_RUNTIME_DIR` (the control socket), the
+//! daemon's delays shortened.
 //!
 //! What another user's process sees cannot be tested without a second account on the machine:
 //! the decision is a pure function tested in `ipc.rs` (`only_the_same_user_is_answered`), the
@@ -1033,4 +1034,176 @@ fn the_socket_is_the_users_only_and_subscribers_hear_every_change() {
     answers.read_line(&mut line).unwrap();
     assert!(line.contains("\"status\""), "{line}");
     daemon.terminate();
+}
+
+/// `pdrive <args>` run in the synced folder (relative paths are the user's there).
+fn pdrive_here(world: &World, args: &[&str]) -> Output {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    world.command_in(&world.session, &args, &world.local())
+}
+
+#[test]
+fn exclude_while_running_takes_a_folder_off_the_disk_and_never_out_of_proton_drive() {
+    let world = World::new();
+    world.write("docs/a.txt", b"a");
+    world.write("docs/sub/c.txt", b"c");
+    world.write("keep.txt", b"kept");
+    let daemon = world.daemon(FAST);
+    world.wait_state(&daemon, "up_to_date");
+
+    let output = world.pdrive(&["exclude"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), "No directories are being excluded.\n");
+
+    // Not entirely synced (paused, a file written meanwhile): refused, nothing removed.
+    let output = world.pdrive(&["pause"]);
+    assert!(output.status.success());
+    world.write("docs/new.txt", b"not uploaded yet");
+    let output = pdrive_here(&world, &["exclude", "add", "docs"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout));
+    assert_eq!(
+        text(&output.stderr),
+        "cannot exclude docs: docs/new.txt is not in Proton Drive yet; nothing was changed (try \
+         again once it is synced)\n"
+    );
+    assert_eq!(text(&output.stdout), "No directories are being excluded.\n");
+    assert!(world.local_has("docs/new.txt", b"not uploaded yet"));
+    assert!(world.local_has("docs/a.txt", b"a"));
+    let output = world.pdrive(&["resume"]);
+    assert!(output.status.success());
+    assert!(
+        eventually(PATIENCE, || world
+            .remote_has("docs/new.txt", b"not uploaded yet")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+
+    // Synced: excluded, to the XDG trash; Proton Drive keeps it.
+    let output = pdrive_here(&world, &["exclude", "add", "docs"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Excluded:\ndocs\n");
+    assert!(!world.local().join("docs").exists());
+    assert!(
+        world
+            .home
+            .path()
+            .join("data/Trash/files/docs/a.txt")
+            .exists()
+    );
+    assert!(world.remote_has("docs/a.txt", b"a"));
+    assert!(world.remote_has("docs/sub/c.txt", b"c"));
+    let output = world.pdrive(&["exclude", "list"]);
+    assert_eq!(text(&output.stdout), "Excluded:\ndocs\n");
+    assert_eq!(
+        world.filestatus(&["docs", "docs/a.txt", "keep.txt"]),
+        [
+            ("docs".to_owned(), "excluded".to_owned()),
+            ("docs/a.txt".to_owned(), "excluded".to_owned()),
+            ("keep.txt".to_owned(), "up to date".to_owned()),
+        ]
+    );
+    assert!(
+        daemon.log().contains("Excluded docs from the sync"),
+        "{}",
+        daemon.log()
+    );
+
+    // What another device adds to it is not downloaded.
+    world.put_elsewhere("docs/from-elsewhere.txt", b"elsewhere");
+    world.put_elsewhere("other.txt", b"other");
+    assert!(
+        eventually(PATIENCE, || world.local_has("other.txt", b"other")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    assert!(!world.local().join("docs").exists());
+
+    // A local folder of its name: a selective sync conflict, neither uploaded nor deleted.
+    world.write("docs/mine.txt", b"mine");
+    let json = world.wait_state(&daemon, "incomplete");
+    let problem = json["problems"][0]["problem"].as_str().unwrap().to_owned();
+    assert!(
+        problem.starts_with("docs: unsyncable (selective sync conflict"),
+        "{json}"
+    );
+    assert!(!world.remote_tree().contains_key("docs/mine.txt"));
+    assert_eq!(world.file_state("docs/mine.txt"), "excluded");
+
+    // Included again: downloaded and merged with the local folder.
+    let output = pdrive_here(&world, &["exclude", "remove", "docs"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "No longer excluded:\ndocs\n");
+    assert!(
+        eventually(PATIENCE, || world
+            .local_has("docs/from-elsewhere.txt", b"elsewhere")
+            && world.remote_has("docs/mine.txt", b"mine")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    assert!(world.local_has("docs/sub/c.txt", b"c"));
+    assert_eq!(world.file_state("docs/a.txt"), "up to date");
+    let output = pdrive_here(&world, &["exclude", "remove", "docs"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stderr), "docs is not excluded\n");
+    let output = world.pdrive(&["exclude", "remove", "/etc"]);
+    assert_eq!(
+        text(&output.stderr),
+        format!(
+            "/etc is not excluded: it is not in the synced folder ({})\n",
+            world.local().display()
+        )
+    );
+    // Nothing ever went to Proton Drive's trash.
+    let drive = world.fake.drive().unwrap();
+    let trashed: Vec<&str> = drive
+        .links
+        .iter()
+        .filter(|link| link.state != 1 && link.link_id != drive.root_link_id)
+        .map(|link| link.link_id.as_str())
+        .collect();
+    assert!(trashed.is_empty(), "trashed in Proton Drive: {trashed:?}");
+    daemon.terminate();
+}
+
+#[test]
+fn exclude_with_the_daemon_stopped_works_on_the_database() {
+    let world = World::new();
+    world.write("docs/a.txt", b"a");
+    world.write("keep.txt", b"kept");
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    let output = pdrive_here(&world, &["exclude", "add", "docs", "keep.txt", "/etc"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stdout), "Excluded:\ndocs\n");
+    assert_eq!(
+        text(&output.stderr),
+        format!(
+            "cannot exclude keep.txt: it is not a folder (only folders can be excluded)\n\
+             cannot exclude /etc: it is not in the synced folder ({})\n",
+            world.local().display()
+        )
+    );
+    assert!(!world.local().join("docs").exists());
+    let output = world.pdrive(&["exclude", "list"]);
+    assert_eq!(text(&output.stdout), "Excluded:\ndocs\n");
+
+    // The next sync leaves it alone: nothing trashed in Proton Drive, nothing downloaded.
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Up to date\n");
+    assert!(world.remote_has("docs/a.txt", b"a"));
+    assert!(!world.local().join("docs").exists());
+
+    let output = pdrive_here(&world, &["exclude", "remove", "docs"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "No longer excluded:\ndocs\n");
+    let output = world.pdrive(&["exclude", "list"]);
+    assert_eq!(text(&output.stdout), "No directories are being excluded.\n");
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(world.local_has("docs/a.txt", b"a"));
 }

@@ -20,6 +20,7 @@
 //! no local deletion is carried out until the mirror is `Steady` (bootstrap and `Refresh` hold
 //! them).
 
+pub mod exclusion;
 pub mod remote_mirror;
 
 use std::collections::{HashMap, HashSet};
@@ -30,11 +31,11 @@ use pdrive_engine::guards::{
     DeletionAllowance, LocalRootState, MassDeletion, RootProblem, check_roots, hold_deletions,
 };
 use pdrive_engine::{
-    Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, HashRequest, LinkId,
-    LocalEntryId, LocalExpectation, LocalFileBinding, LocalFileState, LocalName, LocalObservation,
-    LocalPath, NodeName, PlannedAction, RecordKind, RemoteFolderRef, RevisionId, RowPlace, RowRef,
-    Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent,
-    SyncedParentRef, SyncedTree, UnsyncableReason, reconcile,
+    Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, Exclusions,
+    HashRequest, LinkId, LocalEntryId, LocalExpectation, LocalFileBinding, LocalFileState,
+    LocalName, LocalObservation, LocalPath, NodeName, PlannedAction, RecordKind, RemoteFolderRef,
+    RevisionId, RowPlace, RowRef, Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind,
+    SyncedNode, SyncedParent, SyncedParentRef, SyncedTree, UnsyncableReason, reconcile,
 };
 
 use crate::local::scan::{HashPolicy, ScanError};
@@ -157,6 +158,12 @@ pub enum Effect {
         path: LocalPath,
         trashed_as: PathBuf,
     },
+    /// Moved by another client into a folder excluded from the sync: still in Proton Drive, its
+    /// local copy is in the trash.
+    TrashedLocallyAsExcluded {
+        path: LocalPath,
+        trashed_as: PathBuf,
+    },
     TrashedRemotely(String),
     ConflictCopy {
         path: LocalPath,
@@ -175,6 +182,12 @@ pub enum Effect {
     LeftoverTrashed {
         temporary: String,
         trashed_as: PathBuf,
+    },
+    /// Excluded from the sync (`pdrive exclude add`, finished at startup after a stop): it stays
+    /// in Proton Drive; its local copy is in the trash (`None`: it was not on the disk any more).
+    Excluded {
+        path: LocalPath,
+        trashed_as: Option<PathBuf>,
     },
 }
 
@@ -198,6 +211,11 @@ impl fmt::Display for Effect {
             Self::TrashedLocally { path, .. } => write!(
                 formatter,
                 "Moved to the trash: {path} (deleted in Proton Drive)"
+            ),
+            Self::TrashedLocallyAsExcluded { path, .. } => write!(
+                formatter,
+                "Moved to the trash: {path} (moved in Proton Drive into a folder excluded from \
+                 the sync, where it stays)"
             ),
             Self::TrashedRemotely(path) => write!(
                 formatter,
@@ -226,6 +244,22 @@ impl fmt::Display for Effect {
                 "Moved to the trash: .pdrive/tmp/{temporary}, left by an interrupted download, \
                  as {}",
                 trashed_as.display()
+            ),
+            Self::Excluded {
+                path,
+                trashed_as: Some(trashed_as),
+            } => write!(
+                formatter,
+                "Excluded {path} from the sync: it stays in Proton Drive; the local copy is in \
+                 the trash as {}",
+                trashed_as.display()
+            ),
+            Self::Excluded {
+                path,
+                trashed_as: None,
+            } => write!(
+                formatter,
+                "Excluded {path} from the sync: it stays in Proton Drive"
             ),
         }
     }
@@ -261,6 +295,11 @@ pub enum Problem {
     /// Remote changes not settled yet (an absence to confirm, a read that lags): the next run
     /// reads them again.
     RemoteStillChecking(usize),
+    /// An exclusion stopped halfway and given up at startup: the folder is synced as before.
+    NotExcluded {
+        path: String,
+        reason: String,
+    },
 }
 
 fn reason_text(reason: UnsyncableReason) -> String {
@@ -289,6 +328,11 @@ fn reason_text(reason: UnsyncableReason) -> String {
         }
         UnsyncableReason::NoConflictName => "no name is free for its conflict copy".to_owned(),
         UnsyncableReason::Stalled => "pdrive found no order to sync it in".to_owned(),
+        UnsyncableReason::SelectiveSyncConflict => {
+            "selective sync conflict: a folder of this name in Proton Drive is excluded from the \
+             sync (rename this one, or include that folder again with `pdrive exclude remove`)"
+                .to_owned()
+        }
     }
 }
 
@@ -311,6 +355,7 @@ impl Problem {
                 path.to_string(),
                 "the version edited during its download is in .pdrive/tmp".to_owned(),
             )),
+            Self::NotExcluded { path, reason } => Some((path.clone(), reason.clone())),
             Self::StuckLeftover { .. }
             | Self::LocalKeptChanging(_)
             | Self::NotSettled
@@ -353,6 +398,10 @@ impl fmt::Display for Problem {
                 formatter,
                 "{count} change(s) in Proton Drive are still being checked; run the sync again \
                  in a minute"
+            ),
+            Self::NotExcluded { path, reason } => write!(
+                formatter,
+                "{path}: not excluded after all ({reason}); it stays synced"
             ),
         }
     }
@@ -535,6 +584,8 @@ struct Cycle<'c> {
     generation: Generation,
     /// Row and link written by each earlier action, for `CreatedBy` references.
     created: HashMap<ActionId, (SyncedId, LinkId)>,
+    /// The folders excluded from the sync the plan was made with.
+    exclusions: Exclusions,
 }
 
 struct Runner<'r, L: LocalFs, R: RemoteDrive> {
@@ -577,6 +628,21 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
 
     fn root_link(&self) -> &LinkId {
         &self.settings.remote_root.link
+    }
+
+    /// Whether the mirror has a remote node in an excluded folder (or as one).
+    fn in_exclusion(&self, link: &LinkId, exclusions: &Exclusions) -> bool {
+        let mut current = link;
+        for _ in 0..=self.mirror.len() {
+            if exclusions.contains(current) {
+                return true;
+            }
+            match self.mirror.get(current) {
+                Some(node) if node.presence == MirrorPresence::Active => current = &node.parent,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The local path of a remote folder: the root, or a synced folder.
@@ -753,13 +819,26 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         writes: Writes,
     ) -> Result<Option<SyncedId>, Halt> {
         self.boundary(Boundary::AfterEffect)?;
+        // A forgotten row's verdict goes with it; a node still active in Proton Drive stays in
+        // the mirror (moved into an excluded folder: it is synced again if the folder is
+        // included again, ticket 019). What pdrive itself trashed leaves it (`unmirrors`).
         let mut forgotten_links: Vec<LinkId> = writes
             .forgets
             .iter()
             .filter_map(|id| self.rows.get(id))
             .map(|row| row.remote.clone())
-            .chain(writes.unmirrors.iter().cloned())
-            .filter(|link| self.mirror.contains_key(link))
+            .filter(|link| {
+                self.mirror
+                    .get(link)
+                    .is_some_and(|node| node.presence != MirrorPresence::Active)
+            })
+            .chain(
+                writes
+                    .unmirrors
+                    .iter()
+                    .filter(|link| self.mirror.contains_key(*link))
+                    .cloned(),
+            )
             .collect();
         forgotten_links.sort();
         forgotten_links.dedup();
@@ -1492,6 +1571,11 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 if !forgets.contains(node) {
                     forgets.push(*node);
                 }
+                // Not deleted: moved elsewhere into an excluded folder (ARCHITECTURE § 6.5).
+                let excluded = self
+                    .rows
+                    .get(node)
+                    .is_some_and(|row| self.in_exclusion(&row.remote, &cycle.exclusions));
                 self.commit_result(
                     Some(intent),
                     Some(&subject),
@@ -1503,14 +1587,25 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                             event: AuditEvent::TrashedLocally {
                                 trashed_as: trashed.trashed_as.clone(),
                             },
-                            cause: AuditCause::DeletedRemotely,
+                            cause: if excluded {
+                                AuditCause::Excluded
+                            } else {
+                                AuditCause::DeletedRemotely
+                            },
                         }),
                         ..Writes::default()
                     },
                 )?;
-                self.done(Effect::TrashedLocally {
-                    path: path.clone(),
-                    trashed_as: trashed.trashed_as,
+                self.done(if excluded {
+                    Effect::TrashedLocallyAsExcluded {
+                        path: path.clone(),
+                        trashed_as: trashed.trashed_as,
+                    }
+                } else {
+                    Effect::TrashedLocally {
+                        path: path.clone(),
+                        trashed_as: trashed.trashed_as,
+                    }
                 });
                 Ok(Settled::Done)
             }
@@ -1931,7 +2026,14 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 device: self.settings.device.clone(),
                 time: now.local,
             };
-            let mut plan = reconcile(&synced, &observed.observation, &remote_view, &label);
+            let exclusions = exclusion::active(self.db).map_err(Halt::State)?;
+            let mut plan = reconcile(
+                &synced,
+                &observed.observation,
+                &remote_view,
+                &exclusions,
+                &label,
+            );
             // Hash what the decisions need, then decide again before acting.
             if !plan.hash_requests.is_empty() {
                 let Some(rescanned) = self.scan(&synced, &plan.hash_requests, verify)? else {
@@ -1941,7 +2043,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     return Ok(Outcome::Stopped(problem));
                 }
                 observed = rescanned;
-                plan = reconcile(&synced, &observed.observation, &remote_view, &label);
+                plan = reconcile(
+                    &synced,
+                    &observed.observation,
+                    &remote_view,
+                    &exclusions,
+                    &label,
+                );
             }
             let paths = entry_paths(&observed.observation);
             for (entry, reason) in &observed.unreadable {
@@ -1967,6 +2075,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 now,
                 generation,
                 created: HashMap::new(),
+                exclusions,
             };
             let (progress, blocked) = self.execute(&guarded.plan.actions, &mut cycle)?;
             if !progress && requests.is_empty() {
@@ -2107,11 +2216,22 @@ pub enum RecoverError {
     KeptChanging(String),
 }
 
+impl From<exclusion::ResumeError> for RecoverError {
+    fn from(error: exclusion::ResumeError) -> Self {
+        match error {
+            exclusion::ResumeError::State(message) => Self::State(message),
+            exclusion::ResumeError::Local(message) => Self::Local(message),
+            error @ exclusion::ResumeError::KeptChanging => Self::KeptChanging(error.to_string()),
+        }
+    }
+}
+
 /// Before any cycle: `.pdrive/tmp/` emptied (its leftovers to the XDG trash, each with an audit
 /// line), old audit lines pruned, and the journal settled. A conflict copy whose rename happened
 /// but was not recorded records its set-aside row now — otherwise the engine would see the copy
 /// as the synced file moved and edited, and copy it again — and its audit line; every other
-/// intent is closed: the next cycle observes both sides entirely.
+/// intent is closed: the next cycle observes both sides entirely. Last, an exclusion stopped
+/// between its two steps is finished or given up ([`exclusion::resume`]).
 pub fn recover<L: LocalFs>(
     db: &mut StateDb,
     local: &mut L,
@@ -2226,6 +2346,7 @@ pub fn recover<L: LocalFs>(
             reason: stuck.reason,
         }));
     }
+    exclusion::resume(db, local, now, report)?;
     let mut verify: Vec<LocalPath> = intents
         .into_iter()
         .flat_map(|recorded| recorded.intent.local)

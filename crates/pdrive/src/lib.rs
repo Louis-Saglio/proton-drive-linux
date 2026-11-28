@@ -29,6 +29,7 @@ use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError
 
 mod cli;
 pub mod daemon;
+mod exclude;
 pub mod ipc;
 pub mod local;
 pub mod local_time;
@@ -232,6 +233,14 @@ enum Command {
     /// folder, or of a state database that cannot be read (it is moved aside, never deleted).
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Reset,
+    /// Selective sync: an excluded folder stays in Proton Drive and leaves this computer (its
+    /// local copy goes to the trash); nothing is ever deleted in Proton Drive. Without a
+    /// subcommand: `list`.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Exclude {
+        #[command(subcommand)]
+        action: Option<ExcludeAction>,
+    },
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
     /// /proton-drive-linux-tests.
@@ -276,6 +285,26 @@ enum Command {
         session_file: Option<PathBuf>,
         #[arg(required = true)]
         paths: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExcludeAction {
+    /// List the excluded folders.
+    List,
+    /// Exclude folders: refused for a folder that holds anything not synced yet (nothing is
+    /// changed then).
+    Add {
+        /// Folders of the synced folder.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Sync excluded folders again: they are downloaded (merged with a local folder of the same
+    /// name, if there is one).
+    Remove {
+        /// Excluded folders, where they would be in the synced folder.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -382,6 +411,25 @@ pub fn run(
         Command::Start => cli::start(environment, stdout, stderr),
         Command::Stop => cli::stop(environment, stdout, stderr),
         Command::Reset => cli::reset(environment, stdout, stderr),
+        Command::Exclude { action } => match action.unwrap_or(ExcludeAction::List) {
+            ExcludeAction::List => {
+                cli::exclude(cli::ExcludeCommand::List, &[], environment, stdout, stderr)
+            }
+            ExcludeAction::Add { paths } => cli::exclude(
+                cli::ExcludeCommand::Add,
+                &paths,
+                environment,
+                stdout,
+                stderr,
+            ),
+            ExcludeAction::Remove { paths } => cli::exclude(
+                cli::ExcludeCommand::Remove,
+                &paths,
+                environment,
+                stdout,
+                stderr,
+            ),
+        },
         Command::Sync {
             session_file,
             once,

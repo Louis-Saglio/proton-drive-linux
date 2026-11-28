@@ -1,5 +1,5 @@
 //! The commands that talk to the daemon (ARCHITECTURE § 11, ticket 018): `status`, `filestatus`,
-//! `pause`, `resume`, `start`, `stop`, `reset`. Their output follows `dropbox`'s
+//! `pause`, `resume`, `start`, `stop`, `reset`, `exclude` (ticket 019). Their output follows `dropbox`'s
 //! (`Up to date`, `Syncing 3 files`, `path: up to date`, `Starting pdrive...` / `Done!`); a daemon
 //! that does not run is `Not running`, exit code 3.
 
@@ -8,7 +8,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::ipc::{self, Client, ConnectError, FileView, Reply, Request, StatusView};
+use crate::ipc::{
+    self, Client, ConnectError, ExclusionsView, FileView, Reply, Request, StatusView,
+};
+use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::state::{OpenStateError, StateDb};
 use crate::{Environment, Exit, RESET_DONE, RunError, fail, local_time, reset_state};
 
@@ -467,6 +470,150 @@ pub fn reset(
     Ok(Exit::Success)
 }
 
+/// Which `pdrive exclude`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludeCommand {
+    List,
+    Add,
+    Remove,
+}
+
+/// `pdrive exclude` as `dropbox exclude` prints it: what is no longer excluded (`remove`), or the
+/// excluded folders (`list`, `add`), relative to the synced folder.
+fn render_exclusions(command: ExcludeCommand, view: &ExclusionsView) -> String {
+    let block = |title: &str, paths: &[String]| {
+        std::iter::once(title.to_owned())
+            .chain(paths.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match command {
+        ExcludeCommand::Remove if view.removed.is_empty() => String::new(),
+        ExcludeCommand::Remove => block("No longer excluded:", &view.removed),
+        ExcludeCommand::List | ExcludeCommand::Add if view.excluded.is_empty() => {
+            "No directories are being excluded.".to_owned()
+        }
+        ExcludeCommand::List | ExcludeCommand::Add => block("Excluded:", &view.excluded),
+    }
+}
+
+/// Without a daemon: on the state database directly (a daemon that runs holds its lock).
+fn exclude_here(
+    command: ExcludeCommand,
+    paths: &[String],
+    environment: &Environment,
+) -> Result<ExclusionsView, String> {
+    let mut db = crate::open_state(environment)?;
+    let settings = match db.load_settings() {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            return Err(
+                "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.".to_owned(),
+            );
+        }
+        Err(error) => return Err(format!("Error: {error}")),
+    };
+    let error = |message: String| format!("Error: {message}");
+    match command {
+        ExcludeCommand::List => crate::exclude::list(&db, &settings).map_err(error),
+        ExcludeCommand::Remove => crate::exclude::remove(&mut db, &settings, paths).map_err(error),
+        ExcludeCommand::Add => {
+            let data_home = crate::local::trash::data_home(
+                environment.data_home.as_deref(),
+                environment.home.as_deref(),
+            )
+            .map_err(|failure| error(failure.to_string()))?;
+            let mut local = match DiskFs::open(&settings.local_root, &data_home) {
+                Ok(local) => local,
+                Err(OpenDiskFsError::Root { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(crate::root_problem_message(
+                        pdrive_engine::guards::RootProblem::LocalRootMissing,
+                        &settings,
+                    ));
+                }
+                Err(failure) => return Err(error(failure.to_string())),
+            };
+            let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
+                .ok()
+                .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
+                .unwrap_or_else(local_time::Zone::utc);
+            let mut clock = crate::SystemClock {
+                zone,
+                waited: Duration::ZERO,
+            };
+            let now = crate::sync::Clock::now(&mut clock);
+            // An exclusion a stop left halfway is finished (or given up) first; the rest of the
+            // journal is the next sync's (it hashes what the stopped run touched).
+            crate::sync::exclusion::resume(&mut db, &mut local, now, &mut |_| {})
+                .map_err(|failure| error(failure.to_string()))?;
+            crate::exclude::add(&mut db, &settings, &mut local, paths, now, &mut |_| {})
+                .map_err(error)
+        }
+    }
+}
+
+pub fn exclude(
+    command: ExcludeCommand,
+    paths: &[PathBuf],
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let mut refused: Vec<String> = Vec::new();
+    let mut sent: Vec<String> = Vec::new();
+    for path in paths {
+        let absolute = match std::path::absolute(path) {
+            Ok(absolute) => absolute,
+            Err(error) => return fail(stderr, &format!("Error: {}: {error}", path.display())),
+        };
+        match absolute.into_os_string().into_string() {
+            Ok(text) => sent.push(text),
+            Err(_) => refused.push(format!(
+                "{}: its name is not valid UTF-8, it is not synced",
+                path.display()
+            )),
+        }
+    }
+    let request = match command {
+        ExcludeCommand::List => Request::ExcludeList,
+        ExcludeCommand::Add => Request::ExcludeAdd {
+            paths: sent.clone(),
+        },
+        ExcludeCommand::Remove => Request::ExcludeRemove {
+            paths: sent.clone(),
+        },
+    };
+    let here = |environment: &Environment| exclude_here(command, &sent, environment);
+    let view = match ask(environment, &request) {
+        Ok(Some(Reply::Exclusions(view))) => Ok(view),
+        Ok(Some(reply)) => Err(unexpected(&reply)),
+        Ok(None) => here(environment),
+        // Without XDG_RUNTIME_DIR the socket cannot be found: the database's lock still tells
+        // whether a daemon runs.
+        Err(_) if environment.runtime_dir.is_none() => here(environment),
+        Err(message) => Err(message),
+    };
+    let view = match view {
+        Ok(view) => view,
+        Err(message) => return fail(stderr, &message),
+    };
+    refused.extend(view.refused.iter().cloned());
+    for refusal in &refused {
+        writeln!(stderr, "{refusal}").map_err(RunError::Output)?;
+    }
+    let shown = render_exclusions(command, &view);
+    if !shown.is_empty() {
+        out(stdout, &shown)?;
+    }
+    Ok(if refused.is_empty() {
+        Exit::Success
+    } else {
+        Exit::Failure
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +670,31 @@ mod tests {
             "a.txt:              up to date\n\
              docs/long-name.pdf: syncing\n\
              é:                  unwatched"
+        );
+    }
+
+    #[test]
+    fn exclusions_are_printed_like_dropbox_prints_them() {
+        let view = |excluded: &[&str], removed: &[&str]| ExclusionsView {
+            excluded: excluded.iter().map(|path| (*path).to_owned()).collect(),
+            removed: removed.iter().map(|path| (*path).to_owned()).collect(),
+            refused: Vec::new(),
+        };
+        assert_eq!(
+            render_exclusions(ExcludeCommand::List, &view(&[], &[])),
+            "No directories are being excluded."
+        );
+        assert_eq!(
+            render_exclusions(ExcludeCommand::Add, &view(&["a", "b/c"], &[])),
+            "Excluded:\na\nb/c"
+        );
+        assert_eq!(
+            render_exclusions(ExcludeCommand::Remove, &view(&["b/c"], &["a"])),
+            "No longer excluded:\na"
+        );
+        assert_eq!(
+            render_exclusions(ExcludeCommand::Remove, &view(&["b/c"], &[])),
+            ""
         );
     }
 

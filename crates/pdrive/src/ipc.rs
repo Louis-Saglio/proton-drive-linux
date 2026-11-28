@@ -57,6 +57,16 @@ pub enum Request {
     Reset,
     /// The status now, then at every change.
     Subscribe,
+    /// `pdrive exclude list`.
+    ExcludeList,
+    /// `pdrive exclude add`: absolute paths of folders.
+    ExcludeAdd {
+        paths: Vec<String>,
+    },
+    /// `pdrive exclude remove`: absolute paths of excluded folders.
+    ExcludeRemove {
+        paths: Vec<String>,
+    },
 }
 
 /// A problem of the last run.
@@ -112,6 +122,17 @@ pub struct FileView {
     pub text: String,
 }
 
+/// What `pdrive exclude` did, and the exclusions as they are after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionsView {
+    /// The excluded folders, relative to the synced folder, sorted.
+    pub excluded: Vec<String>,
+    /// `exclude remove`: the folders no longer excluded.
+    pub removed: Vec<String>,
+    /// What was refused, one sentence each.
+    pub refused: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
@@ -129,6 +150,7 @@ pub enum Reply {
     Reset {
         message: String,
     },
+    Exclusions(ExclusionsView),
     Error {
         message: String,
     },

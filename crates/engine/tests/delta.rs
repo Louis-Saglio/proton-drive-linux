@@ -13,6 +13,7 @@ fn deltas(world: &World, path: &str) -> (Delta, Delta) {
         &world.synced_tree(),
         &observation,
         &world.remote_observation(),
+        &world.exclusions(),
     );
     pairing.deltas(world.synced_id(path)).unwrap()
 }

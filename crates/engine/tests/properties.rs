@@ -17,7 +17,11 @@
 //!   (an undecryptable node, a name Linux cannot hold, a symbolic link, a name that is not
 //!   UTF-8), is never deleted on either side;
 //! - the guards hold every deletion beyond the thresholds, over all the cycles until rest, and
-//!   every local deletion while the remote mirror is not settled.
+//!   every local deletion while the remote mirror is not settled;
+//! - whatever the sequence of exclusions (`pdrive exclude add`, `remove`) and changes, no plan
+//!   trashes, moves, downloads or writes into a folder excluded from the sync, nor trashes a
+//!   folder that holds one (ticket 019, note 12 B197); at rest, the local side equals Proton
+//!   Drive outside the excluded folders and what is reported.
 //!
 //! On failure, the seed and the reduced input are printed. The gate runs a fixed seed (never
 //! red at random); a long campaign changes the number of cases and the seed:
@@ -38,8 +42,8 @@ use pdrive_engine::guards::{
     hold_deletions,
 };
 use pdrive_engine::{
-    Action, ActionId, Completeness, LocalFileBinding, LocalIdentity, PlannedAction, Subject,
-    SyncedId, SyncedKind, UnsyncableReason, pair,
+    Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalIdentity, Plan, PlannedAction,
+    RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -241,6 +245,21 @@ enum Op {
         a: Index,
         b: Index,
     },
+    /// `pdrive exclude add` of a folder of Proton Drive, carried out as the orchestrator does if
+    /// the engine allows it (skipped otherwise).
+    Exclude {
+        folder: Index,
+    },
+    /// `pdrive exclude remove`.
+    Include {
+        exclusion: Index,
+    },
+    /// A local folder (with a file, perhaps) where an excluded folder is: a selective sync
+    /// conflict.
+    LocalAtExcluded {
+        exclusion: Index,
+        with_file: bool,
+    },
 }
 
 /// How a cycle's plan runs.
@@ -330,6 +349,20 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![40 => clean_op(), 1 => unsyncable_op()]
 }
 
+fn exclusion_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        3 => any::<Index>().prop_map(|folder| Op::Exclude { folder }),
+        1 => any::<Index>().prop_map(|exclusion| Op::Include { exclusion }),
+        1 => (any::<Index>(), any::<bool>())
+            .prop_map(|(exclusion, with_file)| Op::LocalAtExcluded { exclusion, with_file }),
+    ]
+}
+
+/// The ops of [`op`], and exclusions often enough that most cases have some.
+fn op_with_exclusions() -> impl Strategy<Value = Op> {
+    prop_oneof![40 => clean_op(), 1 => unsyncable_op(), 12 => exclusion_op()]
+}
+
 fn mishap() -> impl Strategy<Value = Mishap> {
     prop_oneof![
         Just(Mishap::Fails),
@@ -347,8 +380,12 @@ fn fault() -> impl Strategy<Value = Fault> {
 }
 
 fn case() -> impl Strategy<Value = Case> {
+    case_of(op())
+}
+
+fn case_of(op: impl Strategy<Value = Op>) -> impl Strategy<Value = Case> {
     let round = (
-        prop::collection::vec(op(), 0..8),
+        prop::collection::vec(op, 0..8),
         prop::collection::vec(fault(), 1..4),
     )
         .prop_map(|(ops, cycles)| Round { ops, cycles });
@@ -914,6 +951,104 @@ impl Run {
                 self.world.local_move(&join(&a), &join(&local_to));
                 self.world.remote_move(&join(&b), &join(&remote_to));
             }
+            Op::Exclude { folder } => {
+                let folders: Vec<String> = self
+                    .remote_folders()
+                    .into_iter()
+                    .filter(|(link, _)| link != ROOT && !self.world.is_excluded(link))
+                    .map(|(_, path)| path)
+                    .collect();
+                if folders.is_empty() {
+                    return;
+                }
+                let path = folder.get(&folders).clone();
+                // Refused when something below it is not synced: nothing changes then.
+                let _ = self.world.exclude(&path);
+            }
+            Op::Include { exclusion } => {
+                let excluded: Vec<String> = self.world.excluded.iter().cloned().collect();
+                if excluded.is_empty() {
+                    return;
+                }
+                let link = exclusion.get(&excluded).clone();
+                self.world.trace.push(format!("excluded.remove({link:?})"));
+                self.world.excluded.remove(&link);
+            }
+            Op::LocalAtExcluded {
+                exclusion,
+                with_file,
+            } => {
+                let places: Vec<Vec<String>> = self
+                    .world
+                    .excluded
+                    .iter()
+                    .filter_map(|link| self.remote_address(link))
+                    .map(|path| path.split('/').map(str::to_owned).collect::<Vec<_>>())
+                    .filter(|key: &Vec<String>| {
+                        let parent = &key[..key.len() - 1];
+                        (parent.is_empty()
+                            || matches!(
+                                self.world.local.get(parent).map(|node| &node.kind),
+                                Some(LocalKind::Folder(_))
+                            ))
+                            && self.local_free(key)
+                    })
+                    .collect();
+                if places.is_empty() {
+                    return;
+                }
+                let key = exclusion.get(&places).clone();
+                self.world.local_mkdir(&join(&key));
+                let file = child(&key, "c.txt");
+                if *with_file && self.local_free(&file) {
+                    let content = self.content();
+                    self.world.local_write(&join(&file), &content);
+                }
+            }
+        }
+    }
+
+    /// The links in the excluded folders that the engine can see (the mirror shows them and every
+    /// folder above them): no plan may act on them, and each must still be in Proton Drive after
+    /// the plan ran (nothing trashed them, nor a folder above them).
+    fn visible_excluded(&self) -> BTreeSet<String> {
+        self.world
+            .remote
+            .keys()
+            .filter(|link| self.world.is_excluded(link) && !self.unseen(link))
+            .cloned()
+            .collect()
+    }
+
+    /// No action of the plan touches what is excluded (ticket 019).
+    fn assert_leaves_excluded_alone(&self, plan: &Plan) {
+        if self.world.excluded.is_empty() {
+            return;
+        }
+        let inside = self.visible_excluded();
+        let touches = |link: &LinkId| inside.contains(&link.0);
+        let into = |folder: &RemoteFolderRef| matches!(folder, RemoteFolderRef::Link(link) if touches(link));
+        for planned in &plan.actions {
+            let wrong = match &planned.action {
+                Action::MoveRemote { link, to, .. } => touches(link) || into(&to.parent),
+                Action::TrashRemote { link, .. }
+                | Action::UploadRevision { link, .. }
+                | Action::Download { link, .. }
+                | Action::DownloadRevision { link, .. }
+                | Action::CreateLocalFolder { link, .. } => touches(link),
+                Action::Upload { destination, .. }
+                | Action::CreateRemoteFolder { destination, .. } => into(&destination.parent),
+                Action::Adopt { record, .. } => touches(&record.remote),
+                _ => false,
+            };
+            assert!(
+                !wrong,
+                "an action touches an excluded folder: {:?}",
+                self.world.describe(&Plan {
+                    actions: vec![planned.clone()],
+                    hash_requests: Vec::new(),
+                })
+            );
         }
     }
 
@@ -941,6 +1076,8 @@ impl Run {
             }
         }
         let plan = hold_deletions(plan, &synced, mode, allowance).plan;
+        self.assert_leaves_excluded_alone(&plan);
+        let excluded_before = self.visible_excluded();
         for request in &plan.hash_requests {
             let key: Vec<String> = request
                 .path
@@ -1009,6 +1146,15 @@ impl Run {
                 self.trashed_remote
                     .push((link.0.clone(), proven_gone.clone()));
             }
+        }
+        // A folder above an excluded one may go to the trash only once the excluded one has
+        // left it (moved out earlier in the plan): what matters is that it is still there.
+        for link in &excluded_before {
+            assert!(
+                self.world.remote.contains_key(link),
+                "{} (excluded) went to Proton Drive's trash",
+                self.world.remote_path(link)
+            );
         }
         (work, done)
     }
@@ -1317,16 +1463,41 @@ impl Run {
         let plan = self.world.plan();
         assert_eq!(plan, self.world.plan(), "planning is deterministic");
         assert!(plan.hash_requests.is_empty(), "nothing left to hash");
-        let reports: Vec<&Subject> = plan
+        let reported: Vec<(&Subject, UnsyncableReason)> = plan
             .actions
             .iter()
             .map(|planned| match &planned.action {
-                Action::ReportUnsyncable { subject, .. } => subject,
+                Action::ReportUnsyncable { subject, reason } => (subject, *reason),
                 other => panic!("work left at rest: {other:?}"),
             })
             .collect();
+        let reports: Vec<&Subject> = reported.iter().map(|(subject, _)| *subject).collect();
         self.world.assert_nothing_lost_anywhere();
         match self.syncability {
+            // An excluded folder stays in Proton Drive only; a local folder where it is, and a
+            // folder deleted here that holds it, are reported and left as they are.
+            _ if !self.world.excluded.is_empty() => {
+                if self.syncability == Syncability::Full {
+                    for (_, reason) in &reported {
+                        assert!(
+                            matches!(
+                                reason,
+                                UnsyncableReason::SelectiveSyncConflict
+                                    | UnsyncableReason::DeletionBlocked
+                            ),
+                            "reports without a cause: {:?}",
+                            self.world.describe(&plan)
+                        );
+                    }
+                }
+                let (local, remote) = self.excluded(&reports);
+                assert_eq!(
+                    self.visible_local(&local),
+                    self.visible_remote(&remote),
+                    "both sides must be equal outside of what is excluded or reported: {:?}",
+                    self.world.describe(&plan)
+                );
+            }
             Syncability::Full => {
                 assert!(
                     reports.is_empty(),
@@ -1357,7 +1528,12 @@ impl Run {
     fn excluded(&self, reports: &[&Subject]) -> (BTreeSet<Vec<String>>, BTreeSet<String>) {
         let (observation, paths) = self.world.observation();
         let remote_observation = self.world.remote_observation();
-        let pairing = pair(&self.world.synced_tree(), &observation, &remote_observation);
+        let pairing = pair(
+            &self.world.synced_tree(),
+            &observation,
+            &remote_observation,
+            &self.world.exclusions(),
+        );
         let paired_link = |id: SyncedId| {
             pairing
                 .remote_index(id)
@@ -1365,7 +1541,7 @@ impl Run {
                 .map(|node| node.link.0.clone())
         };
         let mut local: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut remote: BTreeSet<String> = BTreeSet::new();
+        let mut remote: BTreeSet<String> = self.world.excluded.clone();
         let mut rows: BTreeSet<u64> = BTreeSet::new();
         for subject in reports {
             match subject {
@@ -1631,6 +1807,37 @@ fn reconciliation_converges_terminates_and_loses_nothing() {
             }
             if index + 1 == rounds {
                 // Frozen as it is, the world still comes to rest, and keeps what it cannot see.
+                let mut rested = false;
+                for _ in 0..=10 {
+                    if !run.kept_cycle(&Fault::Clean, &mut protected) {
+                        rested = true;
+                        break;
+                    }
+                }
+                assert!(rested, "no rest after 10 working cycles");
+            }
+        }
+        run.heal();
+        run.world.trace.push("// healed".to_owned());
+        run.settle(RemoteMode::Steady, DeletionAllowance::Confirmed);
+        run.assert_rest();
+    });
+}
+
+#[test]
+fn exclusions_never_touch_an_excluded_folder_and_lose_nothing() {
+    check(case_of(op_with_exclusions()), |case, run| {
+        run.build(&case.tree);
+        let rounds = case.rounds.len();
+        for (index, round) in case.rounds.iter().enumerate() {
+            for op in &round.ops {
+                run.perturb(op);
+            }
+            let mut protected = run.protected();
+            for fault in &round.cycles {
+                run.kept_cycle(fault, &mut protected);
+            }
+            if index + 1 == rounds {
                 let mut rested = false;
                 for _ in 0..=10 {
                     if !run.kept_cycle(&Fault::Clean, &mut protected) {

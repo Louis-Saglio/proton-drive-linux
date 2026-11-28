@@ -71,3 +71,11 @@ rafraîchissement / réponse inattendue, cadence d'événements ≥ 30 s.
 - À faire ici : distinguer, dans les erreurs du port distant (`EventsError`, `ObserveRootError`,
   `ReadNodesError`…), « sans réponse » (transport, 5xx → `Offline`) d'un refus durable (4xx
   inattendu → `Error: …`). Aujourd'hui toute panne distante qui arrête une exécution est `Offline`.
+
+## Hérité du ticket 019
+
+- `pdrive exclude add|remove` passe par le socket quand le démon tourne (contrôle entre deux
+  actions, comme `reset`) ; l'essai réel du ticket 019 (`tests/live_exclude.rs`) l'a fait sans
+  démon, par `sync --once`. À refaire ici démon en marche : exclure un dossier du `run-…`, le faire
+  changer « ailleurs » (`put`, `mv` d'un fichier synchronisé dedans), vérifier que rien n'est
+  téléchargé ni mis à la corbeille Proton, puis l'inclure de nouveau.

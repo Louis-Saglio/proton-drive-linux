@@ -144,6 +144,8 @@ pub enum Place {
     Root,
     /// `.pdrive` at the root, or below it: pdrive's own, never synced.
     Reserved,
+    /// A folder excluded from the sync (`pdrive exclude add`), or below it.
+    Excluded,
     /// Below the synced folder, with a name pdrive could sync.
     Inside(LocalPath),
     /// Below the synced folder, but a component cannot be synced (not UTF-8, `.pdrive` deeper):
@@ -210,7 +212,7 @@ pub enum FileStatus {
 pub fn file_status(facts: &PathFacts) -> FileStatus {
     match &facts.place {
         Place::Outside => FileStatus::Unwatched,
-        Place::Reserved => FileStatus::Excluded,
+        Place::Reserved | Place::Excluded => FileStatus::Excluded,
         _ if facts.on_disk == OnDisk::Absent => FileStatus::DoesNotExist,
         Place::Unnameable(reason) => FileStatus::Unsyncable(reason.clone()),
         Place::Root | Place::Inside(_) => {
@@ -392,6 +394,7 @@ mod tests {
             FileStatus::Unwatched
         );
         assert_eq!(file_status(&facts(Place::Reserved)), FileStatus::Excluded);
+        assert_eq!(file_status(&facts(Place::Excluded)), FileStatus::Excluded);
         assert_eq!(file_status(&facts(Place::Root)), FileStatus::UpToDate);
         assert_eq!(
             file_status(&PathFacts {

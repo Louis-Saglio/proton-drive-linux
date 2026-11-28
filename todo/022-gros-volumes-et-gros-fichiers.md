@@ -103,3 +103,12 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
 - Chaque écriture locale de pdrive (un téléchargement publié) produit un événement inotify qui
   déclenche une exécution de plus, sans effet : à compter dans la mesure (deux requêtes de plus
   contre Proton par rafale de téléchargements).
+
+## Hérité du ticket 019
+
+- Le miroir suit aussi les sous-arbres exclus (événements relus, nœuds gardés) : c'est ce qui rend
+  `exclude remove` immédiat, mais un très gros dossier exclu (la raison d'exclure) coûte des
+  relectures et de la mémoire. À mesurer ; si c'est trop, ne plus examiner (`folder_scan`) les
+  dossiers exclus et les examiner `Deep` à l'inclusion.
+- `reconcile` et `pair` calculent l'appartenance aux dossiers exclus par une remontée des parents
+  mise en cache (linéaire) ; `exclusion::excludable` refait un `pair` complet par dossier exclu.

@@ -48,6 +48,7 @@ use pdrive_proton::drive::{
 };
 use pdrive_proton::session::RequestError;
 
+use crate::ipc::ExclusionsView;
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::local::watch::{self, Coverage, WatchSignal};
 use crate::remote::{EventPage, EventsError, RemoteDrive};
@@ -122,6 +123,13 @@ fn headline_key(headline: &Headline) -> (&'static str, Option<String>) {
     (headline.kind(), reason)
 }
 
+/// What `pdrive exclude` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusionChange {
+    Add,
+    Remove,
+}
+
 pub enum Message {
     Watch(WatchSignal),
     Stop,
@@ -133,6 +141,12 @@ pub enum Message {
     },
     /// `pdrive reset`, carried out between two runs; the reply is the message for the user.
     Reset(Sender<Result<String, String>>),
+    /// `pdrive exclude add|remove` (absolute paths), carried out between two runs.
+    Exclude {
+        change: ExclusionChange,
+        paths: Vec<String>,
+        reply: Sender<Result<ExclusionsView, String>>,
+    },
 }
 
 /// The machine's clock, in its own time zone. It never sleeps: what the refresh would wait for
@@ -305,7 +319,9 @@ fn effect_paths(effect: &Effect) -> Vec<LocalPath> {
         | Effect::CreatedLocalFolder(path)
         | Effect::CreatedRemoteFolder(path)
         | Effect::TrashedLocally { path, .. }
-        | Effect::EditTrashed { path, .. } => vec![path.clone()],
+        | Effect::TrashedLocallyAsExcluded { path, .. }
+        | Effect::EditTrashed { path, .. }
+        | Effect::Excluded { path, .. } => vec![path.clone()],
         Effect::MovedLocally { from, to } => vec![from.clone(), to.clone()],
         Effect::EditKeptAsConflictCopy { path, copy } => vec![path.clone(), copy.clone()],
         Effect::ConflictCopy { copy, .. } => vec![copy.clone()],
@@ -367,6 +383,8 @@ struct Control {
     confirm_deletions: bool,
     /// A request asked to look at everything again now: the wait in progress ends.
     wake: bool,
+    /// Where the XDG trash is (`$XDG_DATA_HOME`), for a local folder that leaves the disk.
+    data_home: PathBuf,
 }
 
 /// Why a wait ended early.
@@ -420,6 +438,57 @@ impl Control {
         self.schedule.look_again(now);
         Log::info("Reset: the synced state is forgotten; the next run merges both sides");
         Ok(crate::RESET_DONE.to_owned())
+    }
+
+    /// The exclusions where they are now, for `pdrive exclude list` and `filestatus`.
+    fn publish_exclusions(&mut self) {
+        match sync::exclusion::list(&self.db, &self.settings) {
+            Ok(listed) => self.publish(|snapshot| {
+                snapshot.excluded = listed.into_iter().map(|listed| listed.path).collect();
+            }),
+            Err(error) => Log::warn(&format!("Cannot read the exclusions: {error}")),
+        }
+    }
+
+    /// `pdrive exclude add|remove`, between two runs; the next run follows at once.
+    fn change_exclusions(
+        &mut self,
+        change: ExclusionChange,
+        paths: &[String],
+    ) -> Result<ExclusionsView, String> {
+        let view = match change {
+            ExclusionChange::Add => {
+                let mut local = DiskFs::open(&self.settings.local_root, &self.data_home)
+                    .map_err(|error| error.to_string())?;
+                // What a stop left is settled first, as before any run.
+                self.recover_once(&mut local)?;
+                let now = self.clock.now();
+                crate::exclude::add(
+                    &mut self.db,
+                    &self.settings,
+                    &mut local,
+                    paths,
+                    now,
+                    &mut |effect| Log::info(&effect.to_string()),
+                )?
+            }
+            ExclusionChange::Remove => {
+                let view = crate::exclude::remove(&mut self.db, &self.settings, paths)?;
+                for path in &view.removed {
+                    Log::info(&format!(
+                        "No longer excluded: {path} (it is synced again from Proton Drive)"
+                    ));
+                }
+                view
+            }
+        };
+        for refusal in &view.refused {
+            Log::warn(refusal);
+        }
+        self.publish_exclusions();
+        let now = self.now();
+        self.schedule.look_again(now);
+        Ok(view)
     }
 
     /// Waits for messages as long as the sync is paused; first, serves the request that raised
@@ -489,6 +558,19 @@ impl Control {
                     Log::error(&format!("Reset failed: {message}"));
                 }
                 // The client may have hung up meanwhile; the reset is done all the same.
+                let _ = reply.send(done);
+                self.wake = true;
+            }
+            Message::Exclude {
+                change,
+                paths,
+                reply,
+            } => {
+                self.hold.store(false, Ordering::SeqCst);
+                let done = self.change_exclusions(change, &paths);
+                if let Err(message) = &done {
+                    Log::error(&format!("Exclusion failed: {message}"));
+                }
                 let _ = reply.send(done);
                 self.wake = true;
             }
@@ -767,6 +849,8 @@ impl Control {
             snapshot.held_deletions = held_deletions;
             snapshot.activity = Activity::Running;
         });
+        // Another client may have moved an excluded folder.
+        self.publish_exclusions();
         Ok(())
     }
 
@@ -1062,8 +1146,10 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         recovery: None,
         confirm_deletions: false,
         wake: false,
+        data_home: data_home.clone(),
         settings,
     };
+    control.publish_exclusions();
     // Up once the database is open and the settings read: a session or a folder that is not
     // there yet is a status (`Needs attention`) the daemon waits out, not a failed start that
     // systemd would restart in a loop.
