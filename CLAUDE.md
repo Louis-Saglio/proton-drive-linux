@@ -29,7 +29,8 @@
 - Commentaires : le pourquoi, jamais le quoi. Code et identifiants en anglais ; documents en
   français ; sorties de la CLI en anglais, à la Dropbox.
 - `pdrive-engine` reste pur (aucune E/S, aucune dépendance de production). Seul
-  `pdrive-proton/src/crypto` importe `proton_rpgp` / `proton_srp`.
+  `pdrive-proton/src/crypto` importe `proton_rpgp` / `proton_srp` (hors `fake-proton`, crate de
+  test qui fabrique ses comptes directement avec `proton_rpgp`).
 - Aucune rétrocompatibilité, aucune migration de schéma tant que rien n'est publié.
 - Aucun secret (jeton, mot de passe de clés, clé) dans une sortie, un journal, une erreur, un test.
 - Outil manquant : l'ajouter, daté, à `missing_tools.md`.

@@ -235,6 +235,35 @@ vérification de signature sont un `enum` explicite (`Valid`, `Invalid`, `NotSig
 une signature invalide **n'empêche pas** la lecture (comme les SDK) mais est remontée dans `status`.
 Quand Crypto v2 arrivera, c'est ce module (et `drive/`) qui changera.
 
+Posé au ticket 002 : `LockedPrivateKey` (armure telle que l'API l'envoie, analysée au
+déverrouillage pour qu'une clé illisible soit l'échec de cette clé et non de la réponse),
+`UnlockedPrivateKey`, `PublicKey`, `ArmoredMessage`, `DetachedSignature`, `Plaintext` (effacé à la
+libération), tous avec un `Debug` qui ne montre rien de secret ; `decrypt_message`,
+`verify_detached` (à l'heure **serveur** + 60 s, la tolérance de `proton-crypto` ; sans heure
+serveur connue, on refuse de vérifier plutôt que de prendre l'horloge locale) ;
+`derive_key_passphrase` (bcrypt, pour la connexion du ticket 020). Profil `DEFAULT_PROFILE` de
+`proton-rpgp`. Le faux serveur (crate de test) importe aussi `proton-rpgp`, pour fabriquer ses
+comptes sans passer par ce module.
+
+### 4.4 bis Chaîne de clés du compte (`account/`)
+
+`GET core/v4/users` (clés utilisateur) puis `GET core/v4/addresses`, déverrouillage pur
+(`unlock_key_chain`) :
+
+- Clés utilisateur **actives** seulement (les inactives ne sont « pas dignes de confiance » et ne
+  sont jamais déverrouillées), par le mot de passe de clés. Primaire = première active marquée
+  `Primary`, sinon première active. Si la primaire refuse la phrase : erreur typée
+  `WrongKeyPassphrase` (le mot de passe de clés est faux) ; une autre clé qui échoue est listée,
+  pas fatale.
+- Clés d'adresse actives, de toutes les adresses (désactivées comprises : anciens partages) :
+  `Token` déchiffré par les clés utilisateur, `Signature` vérifiée par leurs clés publiques —
+  **une signature non valide rejette la clé** (jeton peut-être planté par le serveur) ; clé
+  héritée sans jeton : mot de passe de clés ; jeton sans signature (clé d'organisation) : refusé.
+- Adresses triées par `Order` (comme go-proton-api) ; adresse primaire = première **activée** ;
+  sa clé de signature = sa **première clé active**, et seulement si celle-ci est déverrouillée
+  (jamais de repli sur une autre clé).
+- Pas encore lus : les `Flags` des clés d'adresse (compromise, obsolète).
+
 ### 4.5 Drive
 
 Calqué sur le SDK (notes 02, 03, 10) :
@@ -639,6 +668,10 @@ succès. Le premier essai
 fait d'abord une **lecture** avec le jeton d'accès existant ; le premier rafraîchissement est observé
 avec soin (et la session réécrite avant toute autre requête). Si le rafraîchissement est refusé, la
 session est peut-être perdue : on s'arrête et on le note, sans réessayer.
+
+Ticket 002 (28/11) : la chaîne de clés de Louis se déverrouille entièrement avec le mot de passe
+de clés importé (clés utilisateur actives, toutes les clés d'adresse, clé de signature présente),
+sans rafraîchissement ni code d'erreur.
 
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et

@@ -14,17 +14,21 @@ use pdrive_proton::session::{
     AccessToken, AuthenticatedClient, KeyPassphrase, MemorySessionStore, RefreshToken, Session, Uid,
 };
 
-/// Base64 of 31 bytes, the size of a real key passphrase.
+/// 31 bytes, the size of a real key passphrase; it locks the fake account's user keys.
+pub const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
+/// [`KEY_PASSPHRASE`] in base64, as the session file stores it.
 pub const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
 
-pub fn fake() -> FakeProton {
-    FakeProton::start(FakeUser {
-        name: "alice".to_owned(),
-        email: "alice@proton.test".to_owned(),
+pub fn alice() -> FakeUser {
+    FakeUser {
         used_space: 1_288_490_189,
         max_space: 536_870_912_000,
-    })
-    .unwrap()
+        ..FakeUser::generated("alice", "alice@proton.test", KEY_PASSPHRASE).unwrap()
+    }
+}
+
+pub fn fake() -> FakeProton {
+    FakeProton::start(alice()).unwrap()
 }
 
 /// Short delays so that retry tests run in milliseconds.
@@ -48,7 +52,7 @@ pub fn session(tokens: &IssuedTokens) -> Session {
         Uid::new(tokens.uid.clone()),
         AccessToken::new(tokens.access_token.clone()),
         RefreshToken::new(tokens.refresh_token.clone()),
-        KeyPassphrase::new(b"salted-key-pass-of-thirty-one-b".to_vec()),
+        KeyPassphrase::new(KEY_PASSPHRASE.to_vec()),
     )
 }
 

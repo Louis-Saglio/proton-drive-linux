@@ -537,6 +537,14 @@ impl AuthenticatedClient {
         &self.api
     }
 
+    /// The key passphrase of the live session; `None` once the session has expired.
+    pub(crate) fn key_passphrase(&self) -> Option<KeyPassphrase> {
+        match &self.lock().state {
+            State::Live { session, .. } => Some(session.key_passphrase.clone()),
+            State::Expired => None,
+        }
+    }
+
     /// Number of successful refreshes since the client was created.
     #[must_use]
     pub fn refreshes(&self) -> u32 {

@@ -21,20 +21,32 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+/// Locks the fake account's user key.
+const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
+/// [`KEY_PASSPHRASE`] in base64, as the session file stores it.
+const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
+
 fn fake() -> FakeProton {
     FakeProton::start(FakeUser {
-        name: "alice".to_owned(),
-        email: "alice@proton.test".to_owned(),
         used_space: 1_288_490_189,
         max_space: 536_870_912_000,
+        ..FakeUser::generated("alice", "alice@proton.test", KEY_PASSPHRASE).unwrap()
     })
     .unwrap()
 }
 
 fn write_session_file(directory: &Path, tokens: &IssuedTokens) -> PathBuf {
+    write_session_file_with_key_pass(directory, tokens, KEY_PASSPHRASE_BASE64)
+}
+
+fn write_session_file_with_key_pass(
+    directory: &Path,
+    tokens: &IssuedTokens,
+    key_pass_base64: &str,
+) -> PathBuf {
     let path = directory.join("session.json");
     let document = format!(
-        r#"{{"client_uid":"{}","client_access_token":"{}","client_refresh_token":"{}","client_salted_key_pass":"AAAA","username":"alice"}}"#,
+        r#"{{"client_uid":"{}","client_access_token":"{}","client_refresh_token":"{}","client_salted_key_pass":"{key_pass_base64}","username":"alice"}}"#,
         tokens.uid, tokens.access_token, tokens.refresh_token
     );
     std::fs::write(&path, document).unwrap();
@@ -84,8 +96,12 @@ fn whoami_shows_the_account_and_its_storage() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "Logged in as alice\nUsed 1.2 GiB of 500 GiB\n"
+        "Logged in as alice\n\
+         Used 1.2 GiB of 500 GiB\n\
+         Keys unlocked: 1 user key, 1 address key\n\
+         Signing address: alice@proton.test\n"
     );
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
     assert_no_secret(&output, &tokens);
     let fresh = fake.tokens(&tokens.uid).unwrap();
     assert!(text(&std::fs::read(&path).unwrap()).contains(&fresh.refresh_token));
@@ -160,6 +176,32 @@ fn whoami_reports_an_expired_session_without_secrets() {
     assert!(text(&output.stderr).contains("Sign in again"));
     assert_no_secret(&output, &tokens);
     assert!(!text(&output.stderr).contains("already-consumed"));
+}
+
+#[test]
+fn whoami_reports_a_wrong_key_passphrase_without_secrets() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    // Base64 of "not-the-key-passphrase-of-alice": 31 bytes, but not the ones that lock
+    // alice's keys.
+    let wrong = "bm90LXRoZS1rZXktcGFzc3BocmFzZS1vZi1hbGljZQ==";
+    let path = write_session_file_with_key_pass(directory.path(), &tokens, wrong);
+
+    let output = pdrive()
+        .args(["whoami", "--session-file"])
+        .arg(&path)
+        .env("PDRIVE_API_URL", fake.base_url())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(text(&output.stderr).contains("key passphrase"), "{shown}");
+    assert_no_secret(&output, &tokens);
+    for secret in [wrong, "not-the-key-passphrase", "BEGIN PGP"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
 }
 
 #[test]

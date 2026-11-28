@@ -70,3 +70,24 @@ signatures. Aucun contenu de fichier n'est téléchargé.
   doit être marqué explicitement « sans effet, rejouable ».
 - Poser ici le limiteur global de débit (seau à jetons, ARCHITECTURE § 4.1), avant les listings
   par lots : il n'existe pas encore.
+
+## Hérité du ticket 002
+
+- `account::unlock_account_keys(&client, &user.keys)` rend `AccountKeys` : clés utilisateur
+  déverrouillées (primaire en tête), adresses triées par `Order`, **désactivées comprises** (les
+  anciens partages restent chiffrés vers elles), chacune avec ses clés déverrouillées
+  (`UnlockedAddress::keys()`) et sa clé de signature (`primary_key()` : première clé active, `None`
+  si elle n'a pas pu être déverrouillée — on ne signe jamais avec une autre). Clé de partage :
+  phrase secrète déchiffrée par les clés de **l'adresse du partage** (retrouvée par `AddressId`),
+  signature vérifiée avec les clés publiques de `creatorEmail` (note 04 § 6.3).
+- `crypto` fournit déjà `LockedPrivateKey::unlock(&[u8])`, `decrypt_message(&ArmoredMessage,
+  &[&UnlockedPrivateKey]) -> Plaintext` (effacé à la libération) et `verify_detached(données,
+  &DetachedSignature, &[&PublicKey], ServerTime) -> VerificationResult` (heure serveur + 60 s,
+  comme les SDK) ; les constructeurs `from_armored` sont `pub(crate)`. Une clé de nœud se
+  déverrouille avec ces briques. Le profil est `DEFAULT_PROFILE` ; le chiffrement AEAD des
+  nouveaux fichiers viendra au ticket 007.
+- Non traité : les `Flags` des clés d'adresse (bit 1 « non compromise » pour vérifier, bit 2
+  « non obsolète » pour chiffrer) ; à lire si un partage en dépend.
+- Faux serveur : `FakeUser::generated(nom, adresse, mot_de_passe_de_clés)` et les fabriques
+  `fake_proton::{user_key, address_key, legacy_address_key}`, directement sur `proton_rpgp` ;
+  `KeyMaterial` est la clé déverrouillée à réutiliser pour chiffrer une clé de partage.

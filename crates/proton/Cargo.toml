@@ -21,6 +21,12 @@ base64 = "0.22"
 zeroize = "1"
 # Un type d'erreur dédié par fonction faillible, sans répéter `Display`/`Error` à la main.
 thiserror = "2"
+# Crypto exacte de Proton (OpenPGP au profil Proton, AEAD/SEIPDv2 ; SRP et bcrypt du mot de
+# passe de clés) : socle de la crypto du SDK Drive officiel en C# (RESEARCH § 4–5). Dépôt
+# officiel épinglé par `rev` (le miroir n'a pas d'étiquettes) ; jamais les crates `proton-*` de
+# crates.io, republiés par un tiers. Seul `src/crypto.rs` les importe.
+proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
+proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 
 [dev-dependencies]
 # Faux serveur Proton : les tests parlent HTTP pour de vrai, jamais au vrai serveur.

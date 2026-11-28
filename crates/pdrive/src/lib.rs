@@ -11,9 +11,12 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use pdrive_proton::account::{FetchUserInfoError, fetch_user_info};
+use pdrive_proton::account::{
+    FetchUserInfoError, KeyUnlockFailure, UnlockAccountKeysError, UnlockKeyChainError,
+    fetch_user_info, unlock_account_keys,
+};
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
-use pdrive_proton::session::{AuthenticatedClient, FileSessionStore};
+use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
 /// What the process should report to its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub struct Environment {
 const THIRD_PARTY_NOTICE: &str =
     "This is a third-party application not officially supported by Proton.";
 
+const SIGNED_OUT: &str =
+    "Signed out: the Proton session has expired or was revoked. Sign in again.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pdrive",
@@ -54,7 +60,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show the Proton account in use and its storage.
+    /// Show the Proton account in use, its storage, and whether its keys unlock.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Whoami {
         /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
@@ -140,25 +146,95 @@ fn whoami(
         Ok(client) => client,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    match fetch_user_info(&client) {
-        Ok(user) => {
-            writeln!(stdout, "Logged in as {}", user.name.as_str()).map_err(RunError::Output)?;
-            writeln!(
-                stdout,
-                "Used {} of {}",
-                format_bytes(user.used_space.get()),
-                format_bytes(user.max_space.get())
-            )
-            .map_err(RunError::Output)?;
-            Ok(Exit::Success)
+    let user = match fetch_user_info(&client) {
+        Ok(user) => user,
+        Err(FetchUserInfoError::Request(RequestError::SessionExpired)) => {
+            return fail(stderr, SIGNED_OUT);
         }
-        Err(FetchUserInfoError::Request(pdrive_proton::session::RequestError::SessionExpired)) => {
-            fail(
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    writeln!(stdout, "Logged in as {}", user.name.as_str()).map_err(RunError::Output)?;
+    writeln!(
+        stdout,
+        "Used {} of {}",
+        format_bytes(user.used_space.get()),
+        format_bytes(user.max_space.get())
+    )
+    .map_err(RunError::Output)?;
+    let keys = match unlock_account_keys(&client, &user.keys) {
+        Ok(keys) => keys,
+        Err(UnlockAccountKeysError::Request(RequestError::SessionExpired)) => {
+            return fail(stderr, SIGNED_OUT);
+        }
+        Err(UnlockAccountKeysError::KeyChain(UnlockKeyChainError::WrongKeyPassphrase)) => {
+            return fail(
                 stderr,
-                "Signed out: the Proton session has expired or was revoked. Sign in again.",
-            )
+                "Error: the key passphrase of this session does not unlock the account keys. \
+                 Sign in again.",
+            );
         }
-        Err(error) => fail(stderr, &format!("Error: {error}")),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    writeln!(
+        stdout,
+        "Keys unlocked: {}, {}",
+        plural(keys.user_keys().len(), "user key"),
+        plural(keys.address_key_count(), "address key")
+    )
+    .map_err(RunError::Output)?;
+    match keys.primary_address() {
+        Some(address) if address.primary_key().is_some() => {
+            writeln!(stdout, "Signing address: {}", address.email().as_str())
+        }
+        Some(address) => writeln!(
+            stdout,
+            "Signing address: none (the primary key of {} could not be unlocked)",
+            address.email().as_str()
+        ),
+        None => writeln!(stdout, "Signing address: none (no enabled address)"),
+    }
+    .map_err(RunError::Output)?;
+    if !keys.failures().is_empty() {
+        writeln!(
+            stderr,
+            "Warning: {} could not be unlocked; what they protect is unreadable:",
+            plural(keys.failures().len(), "key")
+        )
+        .map_err(RunError::Output)?;
+        for failure in keys.failures() {
+            match failure {
+                KeyUnlockFailure::UserKey { key_id, error } => {
+                    writeln!(stderr, "  user key {}: {error}", key_id.as_str())
+                }
+                KeyUnlockFailure::AddressKey {
+                    address_id,
+                    key_id,
+                    error,
+                } => {
+                    let email = keys
+                        .addresses()
+                        .iter()
+                        .find(|address| address.id() == address_id)
+                        .map_or(address_id.as_str(), |address| address.email().as_str());
+                    writeln!(
+                        stderr,
+                        "  address key {} of {email}: {error}",
+                        key_id.as_str()
+                    )
+                }
+            }
+            .map_err(RunError::Output)?;
+        }
+    }
+    Ok(Exit::Success)
+}
+
+/// `1 user key`, `2 user keys`.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
     }
 }
 
@@ -249,6 +325,13 @@ mod tests {
         assert_eq!(exit, Exit::Failure);
         assert!(stdout.is_empty());
         assert!(stderr.contains("PDRIVE_SESSION_FILE"));
+    }
+
+    #[test]
+    fn counts_agree_with_their_noun() {
+        assert_eq!(plural(0, "user key"), "0 user keys");
+        assert_eq!(plural(1, "user key"), "1 user key");
+        assert_eq!(plural(2, "address key"), "2 address keys");
     }
 
     #[test]

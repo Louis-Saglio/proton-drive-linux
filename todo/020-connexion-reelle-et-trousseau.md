@@ -50,3 +50,15 @@ trousseau.
 
 `crates/proton/src/{account.rs,srp.rs,session.rs}`, `crates/fake-proton/src/auth.rs`,
 `crates/pdrive/src/{secret_store.rs,cli.rs}`.
+
+## Hérité du ticket 002
+
+- Dérivation prête et vérifiée sur les vecteurs de `proton-srp/tests/pmhash.rs` :
+  `crypto::derive_key_passphrase(&KeyPassword, &KeySalt) -> KeyPassphrase` (31 derniers caractères
+  de bcrypt `$2y$10$`), `KeySalt::from_base64` (16 octets exigés). Le SRP doit vivre dans
+  `crypto` (seul importateur de `proton_srp`), pas dans un `srp.rs` à part.
+- Validation du mot de passe de clés : `account::unlock_account_keys` rend
+  `UnlockKeyChainError::WrongKeyPassphrase` si la clé utilisateur primaire refuse la phrase : c'est
+  le signal « second mot de passe erroné, redemander » (note 04 § 5.1).
+- Sel par clé : associer le sel à l'`ID` de la clé utilisateur primaire (`LockedUserKey::id()`),
+  jamais « le premier de la liste ».

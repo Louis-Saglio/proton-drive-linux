@@ -143,6 +143,7 @@ pub struct RouteRefused {
 
 impl Route {
     pub(crate) const USERS: Route = Route::trusted(Method::Get, "core/v4/users");
+    pub(crate) const ADDRESSES: Route = Route::trusted(Method::Get, "core/v4/addresses");
     pub(crate) const REFRESH: Route = Route::trusted(Method::Post, "auth/v4/refresh");
 
     /// Checks `path` (relative to the API base) against the allow-list.
@@ -333,6 +334,12 @@ impl ServerTime {
     #[must_use]
     pub fn unix_seconds(self) -> u64 {
         self.0
+    }
+
+    /// Outside tests, a server time only ever comes from a response.
+    #[cfg(test)]
+    pub(crate) fn from_unix_seconds(seconds: u64) -> Self {
+        Self(seconds)
     }
 }
 
@@ -764,7 +771,7 @@ mod tests {
 
     #[test]
     fn crate_route_constants_are_on_the_allow_list() {
-        for route in [Route::USERS, Route::REFRESH] {
+        for route in [Route::USERS, Route::ADDRESSES, Route::REFRESH] {
             assert!(is_allowed(route.method(), route.path()), "{route:?}");
         }
     }

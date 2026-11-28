@@ -19,6 +19,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod keys;
+pub use keys::{
+    FakeAddress, FakeAddressKey, FakeUserKey, KeyFactoryError, KeyMaterial, address_key,
+    legacy_address_key, user_key,
+};
+
 /// The account served by the fake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeUser {
@@ -26,6 +32,38 @@ pub struct FakeUser {
     pub email: String,
     pub used_space: u64,
     pub max_space: u64,
+    /// In the order `core/v4/users` lists them.
+    pub user_keys: Vec<FakeUserKey>,
+    /// In the order `core/v4/addresses` lists them, which need not follow `order`: sorting is
+    /// the client's job (go-proton-api `address.go:23-25`).
+    pub addresses: Vec<FakeAddress>,
+}
+
+impl FakeUser {
+    /// An account the way sign-up makes it: one user key locked by `key_passphrase`, one
+    /// enabled address (`email`) with one key in the current, token-protected format.
+    pub fn generated(
+        name: &str,
+        email: &str,
+        key_passphrase: &[u8],
+    ) -> Result<Self, KeyFactoryError> {
+        let (user_key, material) = user_key("fake-user-key-1", email, key_passphrase)?;
+        let address_key = address_key("fake-address-key-1", email, &material, &material)?;
+        Ok(Self {
+            name: name.to_owned(),
+            email: email.to_owned(),
+            used_space: 0,
+            max_space: 0,
+            user_keys: vec![user_key],
+            addresses: vec![FakeAddress {
+                id: "fake-address-1".to_owned(),
+                email: email.to_owned(),
+                status: 1,
+                order: 1,
+                keys: vec![address_key],
+            }],
+        })
+    }
 }
 
 /// Tokens of a session opened on the fake, as a client would store them.
@@ -395,6 +433,10 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             Ok(()) => users(state),
             Err(reply) => reply,
         },
+        ("GET", "core/v4/addresses") => match authenticate(state, request) {
+            Ok(()) => addresses(state),
+            Err(reply) => reply,
+        },
         _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
     }
 }
@@ -431,9 +473,48 @@ fn users(state: &State) -> Reply {
             "UsedSpace": user.used_space,
             "MaxSpace": user.max_space,
             "MaxUpload": user.max_space,
-            "Keys": [],
+            "Keys": user.user_keys.iter().map(|key| json!({
+                "ID": key.id,
+                "Version": 3,
+                "PrivateKey": key.private_key,
+                "Primary": i64::from(key.primary),
+                "Active": i64::from(key.active),
+            })).collect::<Vec<_>>(),
         }
     }))
+}
+
+fn addresses(state: &State) -> Reply {
+    // [V] shape of go-proton-api `address_types.go` and `api-core-types.ts:8168-8338`; Token and
+    // Signature are null for a legacy key.
+    let addresses: Vec<Value> = state
+        .user
+        .addresses
+        .iter()
+        .map(|address| {
+            json!({
+                "ID": address.id,
+                "Email": address.email,
+                "Send": 1,
+                "Receive": 1,
+                "Status": address.status,
+                "Type": 1,
+                "Order": address.order,
+                "DisplayName": state.user.name,
+                "Keys": address.keys.iter().map(|key| json!({
+                    "ID": key.id,
+                    "Version": 3,
+                    "PrivateKey": key.private_key,
+                    "Token": key.token,
+                    "Signature": key.signature,
+                    "Primary": i64::from(key.primary),
+                    "Active": i64::from(key.active),
+                    "Flags": 3,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Reply::ok(json!({ "Code": 1000, "Addresses": addresses }))
 }
 
 /// [V] rotation: each refresh returns a new pair and consumes the refresh token. [R] presenting
