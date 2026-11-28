@@ -322,6 +322,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
         cursor: Some(EventCursor("event-1==".to_owned())),
         mode: RemoteMode::Steady,
         generation: Generation(7),
+        renewed_at: UnixSeconds(1_800_000_000),
     };
     transaction.save_volume_state(&volume).unwrap();
     let recorded: Vec<_> = intents()
@@ -572,6 +573,7 @@ fn a_transaction_that_is_not_committed_writes_nothing() {
                 cursor: None,
                 mode: RemoteMode::Bootstrap,
                 generation: Generation(0),
+                renewed_at: UnixSeconds(0),
             })
             .unwrap();
         for intent in intents() {

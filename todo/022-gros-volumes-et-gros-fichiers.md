@@ -86,3 +86,20 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
 - Un amorçage s'arrête au bout de `MAX_ROUNDS` (1 000) tours : sans dommage (le mode reste
   `Bootstrap`, aucune suppression locale ; la suite au prochain cycle), mais à vérifier sur une
   arborescence profonde.
+
+## Hérité du ticket 017
+
+- Le démon fait **une exécution complète par déclencheur** : chaque changement local (après 2 s de
+  calme), chaque page d'événements non vide, chaque échéance relance `sync_once`, scan local
+  complet compris. Mesurer sur 50 000 fichiers le coût d'une exécution sans changement (scan +
+  réconciliation) et sa fréquence sous une édition continue (au plus une toutes les 2 à 10 s) ;
+  si c'est trop, le rescan partiel des dossiers sales, avec la règle héritée du ticket 012 (source
+  et destination d'un déplacement dans le même passage, réexamen final), est à faire ici.
+- Les **travailleurs** (4 transferts en parallèle) et un **fil d'événements** séparé ne sont pas
+  faits (ARCHITECTURE § 10) : les transferts passent un à un par le fil de contrôle. Avec des
+  travailleurs, le contrôle reste seul écrivain : un travailleur rend un résultat, le contrôle
+  écrit sa transaction (§ 9) ; l'arrêt (`SIGTERM`) abandonne les transferts en cours après la
+  grâce, leurs intentions journalisées.
+- Chaque écriture locale de pdrive (un téléchargement publié) produit un événement inotify qui
+  déclenche une exécution de plus, sans effet : à compter dans la mesure (deux requêtes de plus
+  contre Proton par rafale de téléchargements).

@@ -55,3 +55,27 @@ Une CLI calquée sur `dropbox` qui interroge le démon par un socket Unix.
   (« N deletions need confirmation »). `pdrive resume --allow-deletions` correspond à
   `SyncOptions { deletions: DeletionAllowance::Confirmed }` (option `--allow-deletions` de
   `sync --once` aujourd'hui).
+
+## Hérité du ticket 017
+
+- L'état du démon existe (`daemon/mod.rs`, `enum Status` : `Starting`, `UpToDate`, `Syncing`,
+  `Incomplete(n)`, `WaitingForConfirmation(n)`, `Offline(raison)`, `NeedsAttention(raison)`,
+  `Error(raison)`), posé par `Control::set_status` et aujourd'hui seulement journalisé
+  (`Status: …`). Le fil IPC le lira dans un instantané publié par le fil de contrôle
+  (`Arc<Mutex<…>>`), avec les problèmes de la dernière exécution (`Control::reported`, déjà
+  dédoublonnés) et la table `retry`.
+- `Paused` n'existe pas encore : `pause`/`resume` sont un message de plus sur le canal du
+  contrôle (`enum Message`), qui ne fait plus ni exécution ni sondage tant qu'il est en pause.
+  `resume --allow-deletions` : une exécution avec `DeletionAllowance::Confirmed` (le démon passe
+  toujours `AskFirst` aujourd'hui ; le journal renvoie à `sync --once --allow-deletions`, démon
+  arrêté).
+- Une requête IPC arrivant pendant une exécution longue (transfert) ne doit pas attendre : le
+  fil IPC répond depuis l'instantané ; ce qui demande une action (pause, reprise) passe par le
+  canal et est vu à la prochaine frontière (le `StopRequested` du démon montre comment une
+  exécution s'arrête proprement à `BeforeIntent`).
+- `Offline` couvre aujourd'hui toute panne qui arrête une exécution (`SyncError::Remote`) : la
+  distinction « sans réponse » / « refus durable » (`Error: …`) demande une variante de plus dans
+  les erreurs du port distant (`EventsError`, `ObserveRootError`, `ReadNodesError`…), le
+  `SendError::Transport`/5xx contre le reste.
+- `Status::Syncing` ne dit pas encore combien (`Syncing N files`) : le compte est celui des
+  actions sautées ou à venir (fichiers en cours d'écriture, échecs en attente, marques distantes).

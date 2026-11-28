@@ -89,8 +89,9 @@ fn latest<R: RemoteDrive>(remote: &mut R) -> Result<EventCursor, Halt> {
 
 /// The state after a `Refresh`: the cursor at `latest`, a new generation, and a mirror no longer
 /// trusted with deletions until it is verified again (still `Bootstrap` if it never was).
-fn resynced(volume: &VolumeState, latest: EventCursor) -> VolumeState {
+fn resynced(volume: &VolumeState, latest: EventCursor, now: UnixSeconds) -> VolumeState {
     VolumeState {
+        renewed_at: now,
         cursor: Some(latest),
         mode: match volume.mode {
             RemoteMode::Bootstrap => RemoteMode::Bootstrap,
@@ -133,6 +134,7 @@ pub(super) fn refresh<R: RemoteDrive>(
                 generation: Generation(
                     previous.map_or(0, |volume| volume.generation.0.saturating_add(1)),
                 ),
+                renewed_at: now,
             };
             write(db, interrupt, |transaction| {
                 transaction.save_volume_state(&volume).map_err(state)?;
@@ -158,7 +160,7 @@ pub(super) fn refresh<R: RemoteDrive>(
         };
         match page {
             EventPage::Refresh { latest } => {
-                let next = resynced(&volume, latest);
+                let next = resynced(&volume, latest, now);
                 write(db, interrupt, |transaction| {
                     transaction.save_volume_state(&next).map_err(state)?;
                     transaction.save_scan(root, ScanDepth::Deep).map_err(state)
@@ -181,7 +183,7 @@ pub(super) fn refresh<R: RemoteDrive>(
                     .collect();
                 let lost = ingestion.attribution == Attribution::Lost;
                 let next_volume = if lost {
-                    resynced(&volume, next.clone())
+                    resynced(&volume, next.clone(), now)
                 } else {
                     VolumeState {
                         cursor: Some(next.clone()),
@@ -215,9 +217,10 @@ pub(super) fn refresh<R: RemoteDrive>(
     let generation = volume.generation;
     // While the mirror is renewed, no event will ever correct a read that lagged behind a
     // change made before the cursor moved: nothing is read until the read delay, counted from
-    // now (when the cursor is in place), is over — what the examinations mark, and what an
-    // earlier run left marked alike.
-    let renewal_floor = now.plus(delay.0);
+    // when the cursor was put in place, is over — what the examinations mark, and what an
+    // earlier run left marked alike. Anchored there, not at this run: the daemon, which does
+    // not wait, runs again later and must find the floor behind it (ticket 017).
+    let renewal_floor = volume.renewed_at.plus(delay.0);
     let read_after = |now: UnixSeconds, mode: RemoteMode| match mode {
         RemoteMode::Steady => now,
         RemoteMode::Bootstrap | RemoteMode::Resync => now.max(renewal_floor),

@@ -8,6 +8,8 @@ fn main() -> ExitCode {
         state_home: std::env::var_os("XDG_STATE_HOME"),
         data_home: std::env::var_os("XDG_DATA_HOME"),
         home: std::env::var_os("HOME"),
+        notify_socket: std::env::var_os("NOTIFY_SOCKET"),
+        daemon_timings: std::env::var_os("PDRIVE_DAEMON_TIMINGS"),
     };
     match pdrive::run(
         &args,

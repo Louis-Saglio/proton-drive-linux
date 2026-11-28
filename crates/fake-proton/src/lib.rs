@@ -224,9 +224,23 @@ impl Shared {
 /// A running fake server on `127.0.0.1`, on a free port. Stopped when dropped.
 pub struct FakeProton {
     base_url: String,
+    port: u16,
     shared: Arc<Shared>,
-    server: Arc<tiny_http::Server>,
+    /// `None` while stopped ([`FakeProton::stop`]).
+    server: Option<Arc<tiny_http::Server>>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Answers the requests of `server` until it is unblocked.
+fn serve(server: &Arc<tiny_http::Server>, shared: &Arc<Shared>) -> JoinHandle<()> {
+    let server = Arc::clone(server);
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        // `recv` fails once `unblock` is called from `stop` or `Drop`.
+        while let Ok(request) = server.recv() {
+            handle(&shared, request);
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -275,22 +289,53 @@ impl FakeProton {
             }),
             hook: Mutex::new(None),
         });
-        let worker = {
-            let server = Arc::clone(&server);
-            let shared = Arc::clone(&shared);
-            std::thread::spawn(move || {
-                // `recv` fails once `unblock` is called from `Drop`.
-                while let Ok(request) = server.recv() {
-                    handle(&shared, request);
-                }
-            })
-        };
+        let worker = serve(&server, &shared);
         Ok(Self {
             base_url,
+            port,
             shared,
-            server,
+            server: Some(server),
             worker: Some(worker),
         })
+    }
+
+    /// Stops listening, everything kept: to a client, the server is down or the network gone
+    /// (new connections refused) until [`FakeProton::restart`]. A connection the client keeps
+    /// open (keep-alive) is not closed — `tiny_http` keeps reading it — and its next request is
+    /// never answered: to the client, a server that vanished without a word, until its own
+    /// timeout.
+    pub fn stop(&mut self) {
+        let server = self.server.take();
+        if let Some(server) = &server {
+            server.unblock();
+        }
+        if let Some(worker) = self.worker.take() {
+            // A panic in the worker has already been reported on stderr; nothing to add.
+            let _ = worker.join();
+        }
+        // A request already read but not answered yet is answered 503, as a server going down.
+        if let Some(server) = server {
+            while let Ok(Some(request)) = server.try_recv() {
+                respond(
+                    request,
+                    Reply::error(503, 503, "The server is stopped (fake-proton)"),
+                );
+            }
+        }
+    }
+
+    /// Listens again on the same port, with the same accounts, sessions, Drive and events.
+    pub fn restart(&mut self) -> Result<(), StartError> {
+        if self.server.is_some() {
+            return Ok(());
+        }
+        let server = Arc::new(
+            tiny_http::Server::http(("127.0.0.1", self.port))
+                .map_err(|error| StartError(error.to_string()))?,
+        );
+        self.worker = Some(serve(&server, &self.shared));
+        self.server = Some(server);
+        Ok(())
     }
 
     /// `http://127.0.0.1:<port>/`
@@ -543,11 +588,7 @@ impl FakeProton {
 
 impl Drop for FakeProton {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(worker) = self.worker.take() {
-            // A panic in the worker has already been reported on stderr; nothing to add.
-            let _ = worker.join();
-        }
+        self.stop();
     }
 }
 

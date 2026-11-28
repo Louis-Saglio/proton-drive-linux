@@ -6,7 +6,7 @@
 #![cfg(test)]
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -22,7 +22,7 @@ use pdrive::remote::{
 };
 use pdrive::state::{EventCursor, Settings, StateDb, UnixSeconds};
 use pdrive::sync::{
-    Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Report, SyncError,
+    Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Report, Retries, SyncError,
     SyncOptions, Uninterrupted, recover, sync_once,
 };
 use pdrive_engine::guards::{
@@ -56,6 +56,17 @@ impl Clock for TestClock {
     fn wait_until(&mut self, at: UnixSeconds) {
         self.0.set(self.0.get().max(at.0));
     }
+}
+
+/// The daemon's clock: it never waits.
+struct NoWait(TestClock);
+
+impl Clock for NoWait {
+    fn now(&mut self) -> Now {
+        self.0.now()
+    }
+
+    fn wait_until(&mut self, _at: UnixSeconds) {}
 }
 
 /// Crashes at the `nth` boundary of the given kind (from 1).
@@ -266,19 +277,39 @@ impl World {
     }
 
     fn run_with(&mut self, interrupt: &mut dyn Interrupt, deletions: DeletionAllowance) -> Run {
+        self.run_options(interrupt, SyncOptions::once(deletions))
+    }
+
+    fn run_options(&mut self, interrupt: &mut dyn Interrupt, options: SyncOptions) -> Run {
+        let mut clock = self.clock.clone();
+        self.run_clock(interrupt, options, &mut clock)
+    }
+
+    /// A run of the daemon, whose clock never waits: what it would wait for is left for a later
+    /// run.
+    fn run_without_waiting(&mut self) -> Run {
+        let mut clock = NoWait(self.clock.clone());
+        self.run_clock(&mut Uninterrupted, daemon_options(&[]), &mut clock)
+    }
+
+    fn run_clock(
+        &mut self,
+        interrupt: &mut dyn Interrupt,
+        options: SyncOptions,
+        clock: &mut dyn Clock,
+    ) -> Run {
         let mut db = StateDb::open(self.state.path()).unwrap();
         let mut reports = Vec::new();
         let mut sink = |report: Report| reports.push(report);
-        let mut clock = self.clock.clone();
         let recovery = recover(&mut db, &mut self.local, clock.now(), &mut sink).unwrap();
         let outcome = sync_once(
             &mut db,
             &self.settings,
             &mut self.local,
             &mut self.remote,
-            SyncOptions { deletions },
+            options,
             &recovery,
-            &mut clock,
+            clock,
             interrupt,
             &mut sink,
         );
@@ -977,4 +1008,104 @@ fn duplicated_and_reversed_pages_change_nothing_more() {
     assert_eq!(world.local_tree(), world.remote_tree());
     assert_eq!(world.presence(&b), Some(MirrorPresence::Active));
     let _ = RemoteGone::Trashed;
+}
+
+// The daemon's options (ticket 017).
+
+fn daemon_options(settling: &[&str]) -> SyncOptions {
+    SyncOptions {
+        deletions: DeletionAllowance::AskFirst,
+        retries: Retries::WhenDue,
+        settling: settling.iter().map(|at| path(at)).collect::<HashSet<_>>(),
+    }
+}
+
+#[test]
+fn the_daemon_tries_a_failed_action_again_only_once_its_delay_is_over() {
+    let mut world = base();
+    world.local_write("new.txt", "new");
+    world.drive().fail_next_write();
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(
+        run.problems()
+            .iter()
+            .any(|problem| matches!(problem, Problem::Failed { path, .. } if path == "new.txt")),
+        "{:?}",
+        run.reports
+    );
+    // Not due yet (a minute after the first failure): skipped, nothing reported again.
+    world.wait(30);
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(matches!(run.outcome, Ok(Outcome::Incomplete)));
+    assert!(run.effects().is_empty(), "{:?}", run.reports);
+    assert!(!world.remote_tree().contains_key("new.txt"));
+    // `sync --once` does not wait: the user asked now.
+    let mut once = base();
+    once.local_write("new.txt", "new");
+    once.drive().fail_next_write();
+    let _ = once.run();
+    assert!(once.run().up_to_date());
+    // Due: tried again, and done.
+    world.wait(31);
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(
+        matches!(run.outcome, Ok(Outcome::UpToDate)),
+        "{:?}",
+        run.reports
+    );
+    assert_eq!(run.effects(), [&Effect::Uploaded(path("new.txt"))]);
+}
+
+#[test]
+fn a_file_still_being_written_is_not_uploaded_and_the_rest_is() {
+    let mut world = base();
+    world.local_write("growing.log", "first lines");
+    world.local_write("quiet.txt", "done");
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&["growing.log"]));
+    assert!(matches!(run.outcome, Ok(Outcome::Incomplete)));
+    assert_eq!(run.effects(), [&Effect::Uploaded(path("quiet.txt"))]);
+    assert!(run.problems().is_empty(), "{:?}", run.reports);
+    assert!(!world.remote_tree().contains_key("growing.log"));
+    // An edit of a synced file waits the same way.
+    world.local_write("quiet.txt", "edited");
+    let run = world.run_options(
+        &mut Uninterrupted,
+        daemon_options(&["growing.log", "quiet.txt"]),
+    );
+    assert!(run.effects().is_empty(), "{:?}", run.reports);
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(
+        matches!(run.outcome, Ok(Outcome::UpToDate)),
+        "{:?}",
+        run.reports
+    );
+    assert_eq!(world.local_tree(), world.remote_tree());
+}
+
+#[test]
+fn a_daemon_that_never_waits_still_ends_a_renewal_once_the_read_delay_is_over() {
+    let mut world = base();
+    world.drive().set_read_lag(0, DelaySeconds(3));
+    world.drive().without_events(|drive| {
+        let root = drive.root().clone();
+        drive.write_file_in(&root, "new.txt", b"new").unwrap();
+    });
+    world.drive().forget_cursors();
+    // Nothing is read before the read delay after the cursor was put in place: the run leaves
+    // the renewal for later instead of waiting.
+    let first = world.run_without_waiting();
+    assert!(!first.up_to_date(), "{:?}", first.reports);
+    assert_eq!(world.mode(), RemoteMode::Resync);
+    // A second at a time, as the daemon's timer would: the floor stays where the cursor was
+    // put (counted from each run instead, it would never be passed).
+    let mut runs = 0;
+    while world.mode() != RemoteMode::Steady {
+        runs += 1;
+        assert!(runs <= 5, "the renewal never ends");
+        world.wait(1);
+        let _ = world.run_without_waiting();
+    }
+    assert!(world.run_without_waiting().up_to_date());
+    assert_eq!(world.local_tree(), world.remote_tree());
+    assert_eq!(world.content("new.txt"), Some(b"new".to_vec()));
 }

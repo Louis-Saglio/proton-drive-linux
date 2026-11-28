@@ -1046,3 +1046,41 @@ fn a_failed_effect_changes_nothing() {
     assert_eq!(world.names(""), vec!["a.txt"]);
     assert!(world.temporaries().is_empty());
 }
+
+#[test]
+fn a_file_written_while_it_is_read_for_an_upload_fails_the_read_at_its_end() {
+    use std::io::{Read as _, Write as _};
+    let mut world = Disk::new();
+    world.write("report.txt", b"version one, the whole of it");
+    let scanned = file_state(&mut world, "report.txt");
+    let mut source = world
+        .fs()
+        .open_source(&path("report.txt"), &scanned)
+        .unwrap();
+    let mut start = [0_u8; 8];
+    source.read_exact(&mut start).unwrap();
+    // Written in place, same size, while the upload reads it: what was read mixes versions.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(world.at("report.txt"))
+        .unwrap();
+    file.write_all(b"VERSION TWO").unwrap();
+    drop(file);
+    let mut rest = Vec::new();
+    let error = source.read_to_end(&mut rest).unwrap_err();
+    assert!(
+        error.to_string().contains("changed while it was read"),
+        "{error}"
+    );
+
+    // Untouched, the same read goes to its end.
+    world.write("quiet.txt", b"nobody writes here");
+    let scanned = file_state(&mut world, "quiet.txt");
+    let mut source = world
+        .fs()
+        .open_source(&path("quiet.txt"), &scanned)
+        .unwrap();
+    let mut read = Vec::new();
+    source.read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"nobody writes here");
+}

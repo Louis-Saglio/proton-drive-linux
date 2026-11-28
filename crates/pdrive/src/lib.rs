@@ -27,6 +27,7 @@ use pdrive_proton::drive::{
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
+pub mod daemon;
 pub mod local;
 pub mod local_time;
 pub mod remote;
@@ -63,6 +64,11 @@ pub struct Environment {
     pub data_home: Option<OsString>,
     /// `HOME`: the fallback of both.
     pub home: Option<OsString>,
+    /// `NOTIFY_SOCKET`: where systemd listens for `READY=1` (`Type=notify`).
+    pub notify_socket: Option<OsString>,
+    /// `PDRIVE_DAEMON_TIMINGS`: the daemon's delays, shortened by the tests (accepted only with
+    /// `PDRIVE_API_URL`, against the fake server).
+    pub daemon_timings: Option<OsString>,
 }
 
 const THIRD_PARTY_NOTICE: &str =
@@ -156,7 +162,7 @@ enum Command {
         /// whenever the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
-        /// Sync until both sides agree, then exit (the only mode until the daemon exists).
+        /// Sync until both sides agree, then exit (the continuous sync is `pdrive daemon`).
         #[arg(long)]
         once: bool,
         /// Carry out the deletions held back because there were too many at once.
@@ -166,6 +172,15 @@ enum Command {
         /// spent waiting.
         #[arg(long)]
         stats: bool,
+    },
+    /// Sync continuously, both ways, until stopped (SIGTERM): what systemd runs (`pdrive.service`).
+    /// Local changes are seen as they happen, remote ones within about 30 seconds.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Daemon {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
     },
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
@@ -305,6 +320,7 @@ pub fn run(
             local,
             remote,
         } => init(session_file, &local, &remote, environment, stdout, stderr),
+        Command::Daemon { session_file } => Ok(daemon::run(session_file, environment)),
         Command::Sync {
             session_file,
             once,
@@ -314,7 +330,8 @@ pub fn run(
             if !once {
                 writeln!(
                     stderr,
-                    "Error: only `pdrive sync --once` exists for now: it syncs, then exits"
+                    "Error: `pdrive sync` needs --once (it syncs, then exits); the continuous \
+                     sync is `pdrive daemon`"
                 )
                 .map_err(RunError::Output)?;
                 return Ok(Exit::Usage);
@@ -342,6 +359,15 @@ const LOOPBACK_PACE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating
 fn connect(
     session_file: Option<PathBuf>,
     environment: &Environment,
+) -> Result<AuthenticatedClient, String> {
+    connect_with(session_file, environment, &|policy| policy)
+}
+
+/// [`connect`], the network policy adjusted by `tune` (the daemon's tests).
+fn connect_with(
+    session_file: Option<PathBuf>,
+    environment: &Environment,
+    tune: &dyn Fn(NetworkPolicy) -> NetworkPolicy,
 ) -> Result<AuthenticatedClient, String> {
     let Some(path) = session_file.or_else(|| environment.session_file.clone().map(PathBuf::from))
     else {
@@ -371,7 +397,7 @@ fn connect(
         },
     };
     let store = FileSessionStore::open(path).map_err(|error| format!("Error: {error}"))?;
-    AuthenticatedClient::new(ApiClient::new(base, policy), Box::new(store))
+    AuthenticatedClient::new(ApiClient::new(base, tune(policy)), Box::new(store))
         .map_err(|error| format!("Error: {error}"))
 }
 
@@ -1463,7 +1489,7 @@ fn sync(
                 &settings,
                 &mut local,
                 &mut drive,
-                SyncOptions { deletions },
+                SyncOptions::once(deletions),
                 &recovery,
                 &mut clock,
                 &mut Uninterrupted,

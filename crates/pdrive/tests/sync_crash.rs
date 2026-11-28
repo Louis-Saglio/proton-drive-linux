@@ -130,7 +130,7 @@ impl World {
             &self.settings,
             &mut self.local,
             &mut self.remote,
-            SyncOptions { deletions },
+            SyncOptions::once(deletions),
             &recovery,
             &mut FixedClock,
             interrupt,

@@ -43,3 +43,22 @@ rafraîchissement / réponse inattendue, cadence d'événements ≥ 30 s.
   diagnostic), pas par une sonde ouverte en parallèle.
 - Le dossier distant de chaque essai est un `run-<heure UTC>` sous `proton-drive-linux-tests/`,
   remis à la corbeille à la fin ; `a-verifier-par-louis/` n'est jamais touché.
+
+## Hérité du ticket 017
+
+- Lancement : `pdrive daemon --session-file <fichier>` (ou `PDRIVE_SESSION_FILE`), après `pdrive
+  init` ; le journal est sur stderr (`Status: …`, une ligne par effet). `PDRIVE_DAEMON_TIMINGS` est
+  refusé contre Proton : l'essai réel tourne avec les délais de production (sondage 30 s ±20 %,
+  2 s de calme avant envoi, grâce de 10 s à l'arrêt).
+- Coût au repos attendu : **une** requête par sondage (`events/{id}` sans rien écrire), soit ≈ 2
+  par minute ; une exécution (changement local ou page non vide) coûte en plus la relecture de la
+  racine, la page d'événements relue et les relectures par ID. Une écriture de pdrive revient en
+  écho au sondage suivant (une exécution de plus). À mesurer, avec `ApiClient::traffic()` à
+  publier dans le journal si besoin.
+- Contre Proton (délai de relecture 3 s), le démon n'attend pas dans le rafraîchissement : les
+  marques sont relues par une exécution programmée à leur échéance (au moins 2 s plus tard) ;
+  `volume_state.renewed_at` ancre le plancher d'un renouvellement (corrigé au ticket 017 : il
+  reculait à chaque exécution). À observer : la latence distante → locale (sondage + échéance).
+- Le test `it_runs_as_a_notify_unit_under_systemd_run` (`crates/pdrive/tests/daemon.rs`,
+  `#[ignore]`) lance le démon en unité transitoire `Type=notify` contre le faux serveur : voir les
+  notes du ticket 017 pour son résultat sur cette machine.

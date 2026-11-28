@@ -56,11 +56,30 @@ impl Write for DiskTemp {
 #[derive(Debug)]
 pub struct DiskSource {
     file: File,
+    /// The file as it was opened: at the end of the content, it must still be so.
+    opened: scan::Facts,
 }
 
 impl Read for DiskSource {
+    /// At the end of the content (a read of 0 bytes), the file is checked again through the same
+    /// descriptor: written to while it was read (size, mtime or ctime moved), what was read may
+    /// mix two versions — a "torn" read (ARCHITECTURE § 7.1, B40). The read then fails, the
+    /// upload aborts before its commit, and the next cycle sends the file once it is stable.
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.file.read(buffer)
+        let read = self.file.read(buffer)?;
+        if read == 0 && !buffer.is_empty() {
+            let now = scan::statx_of(&self.file).map_err(std::io::Error::from)?;
+            let unchanged = scan::facts(&now).is_some_and(|facts| {
+                facts.identity == self.opened.identity
+                    && facts.size == self.opened.size
+                    && facts.modified == self.opened.modified
+                    && facts.changed == self.opened.changed
+            });
+            if !unchanged {
+                return Err(std::io::Error::other("the file changed while it was read"));
+            }
+        }
+        Ok(read)
     }
 }
 
@@ -463,13 +482,14 @@ impl LocalFs for DiskFs {
         };
         // Checked on the descriptor that will be read: what is sent is the file that was checked.
         let opened = scan::statx_of(&descriptor).map_err(|error| io(error.into()))?;
-        if !scan::facts(&opened)
-            .is_some_and(|facts| matches_expectation(&facts, &LocalExpectation::File(*expected)))
-        {
+        let Some(opened) = scan::facts(&opened)
+            .filter(|facts| matches_expectation(facts, &LocalExpectation::File(*expected)))
+        else {
             return Err(OpenSourceError::SourceChanged(path.clone()));
-        }
+        };
         Ok(DiskSource {
             file: File::from(descriptor),
+            opened,
         })
     }
 

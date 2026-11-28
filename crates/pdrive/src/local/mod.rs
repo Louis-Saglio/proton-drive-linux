@@ -20,6 +20,7 @@ pub mod fs;
 pub mod memory;
 pub mod scan;
 pub mod trash;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

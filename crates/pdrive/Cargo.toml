@@ -27,10 +27,18 @@ clap = { version = "4", features = ["derive"] }
 # name only if nothing has taken that name meanwhile, atomically (the standard library's
 # `rename` replaces); `RENAME_EXCHANGE` for a replacement, `openat`/`statx`/`unlinkat` relative to
 # a folder's descriptor. `process`: `getuid`, for the XDG trash of another file system
-# (`$topdir/.Trash-$uid`). Already in the tree through `tempfile`, same version.
-rustix = { version = "1", features = ["fs", "process"] }
+# (`$topdir/.Trash-$uid`). Already in the tree through `tempfile`, same version. Also inotify
+# (`fs::inotify`, ticket 017: the watcher of the synced folder, instead of the `inotify` crate)
+# and `event`: `poll(2)` on the inotify descriptor, with a timeout.
+rustix = { version = "1", features = ["fs", "process", "event"] }
 # A type of error per fallible function without writing `Display` by hand.
 thiserror = "2"
+# `SIGTERM` for the daemon's clean stop (STOPPING=1, the action in progress finished or its
+# intent kept): a signal handler cannot be installed without `unsafe` on our side, which the
+# workspace forbids; this crate does it once, soundly, and hands the signals to a thread
+# (`iterator`). Its dependencies (`libc`, `signal-hook-registry`) are small and libc is already
+# in the tree.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]
 # Faux serveur Proton pour les tests de bout en bout du binaire.

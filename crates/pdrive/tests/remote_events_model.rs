@@ -174,9 +174,7 @@ impl World {
             &self.settings,
             &mut self.local,
             &mut self.remote,
-            SyncOptions {
-                deletions: DeletionAllowance::Confirmed,
-            },
+            SyncOptions::once(DeletionAllowance::Confirmed),
             &recovery,
             &mut clock,
             interrupt,

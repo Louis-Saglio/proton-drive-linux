@@ -1,0 +1,35 @@
+# pdrive, the Proton Drive sync daemon, as a systemd user service (ARCHITECTURE.md § 10).
+# pdrive is a third-party application, not supported by Proton.
+#
+# Install (once `pdrive init` has set up the sync):
+#   cargo install --path crates/pdrive
+#   cp packaging/pdrive.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pdrive.service
+#   journalctl --user -u pdrive -f          # its log
+#
+# Until the real sign-in exists (ticket 020), the daemon signs in with an imported session
+# file; tell it where with `systemctl --user edit pdrive.service`:
+#   [Service]
+#   Environment=PDRIVE_SESSION_FILE=%h/.config/pdrive/session.json
+
+[Unit]
+Description=pdrive: Proton Drive sync (third-party, not supported by Proton)
+
+[Service]
+# READY=1 once the state database is open: a session or a folder missing then is a status the
+# daemon waits out (`Needs attention`), not a failed start.
+Type=notify
+ExecStart=%h/.cargo/bin/pdrive daemon
+Restart=on-failure
+RestartSec=10
+# Exit code 2: not set up, not signed in, or a wrong command line; restarting changes nothing.
+RestartPreventExitStatus=2
+# After SIGTERM the action in progress has 10 s to finish before the daemon ends anyway (its
+# intent stays journaled and the next start resumes from it); systemd waits a little longer.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+
+[Install]
+# Not graphical-session.target, which a Hyprland session does not necessarily reach.
+WantedBy=default.target

@@ -104,10 +104,36 @@ impl Interrupt for Uninterrupted {
     }
 }
 
+/// When an action that failed (recorded in `retry`) is tried again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retries {
+    /// At every run: `sync --once` runs because the user asked, now.
+    EveryRun,
+    /// Once its delay is over (`retry.next_attempt_at`): the daemon runs again by itself, often;
+    /// an action not due yet is skipped, with everything that depends on it.
+    WhenDue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOptions {
     /// `--allow-deletions`: the user confirmed a mass deletion.
     pub deletions: DeletionAllowance,
+    pub retries: Retries,
+    /// Files written to a moment ago (inotify, ARCHITECTURE § 7.1): not uploaded in this run,
+    /// they may still be being written. Empty for `sync --once`.
+    pub settling: HashSet<LocalPath>,
+}
+
+impl SyncOptions {
+    /// What `sync --once` runs with.
+    #[must_use]
+    pub fn once(deletions: DeletionAllowance) -> Self {
+        Self {
+            deletions,
+            retries: Retries::EveryRun,
+            settling: HashSet::new(),
+        }
+    }
 }
 
 /// What a run did, as it does it.
@@ -492,6 +518,10 @@ struct Runner<'r, L: LocalFs, R: RemoteDrive> {
     mirror: HashMap<LinkId, MirrorNode>,
     replans: HashMap<RetrySubject, u32>,
     exhausted: HashSet<RetrySubject>,
+    /// Failed in an earlier run, and not to be tried again before this run ([`Retries::WhenDue`]).
+    not_due: HashSet<RetrySubject>,
+    /// Being written: not uploaded in this run.
+    settling: HashSet<LocalPath>,
     reported: HashSet<String>,
 }
 
@@ -1739,13 +1769,20 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         let mut blocked = 0;
         for planned in actions {
             let subject = retry_subject(&planned.action);
-            if planned
-                .depends_on
-                .iter()
-                .any(|dependency| skipped.contains(dependency))
-                || subject
-                    .as_ref()
-                    .is_some_and(|subject| self.exhausted.contains(subject))
+            let settling = match &planned.action {
+                Action::Upload { source, .. } | Action::UploadRevision { source, .. } => {
+                    self.settling.contains(source)
+                }
+                _ => false,
+            };
+            if settling
+                || planned
+                    .depends_on
+                    .iter()
+                    .any(|dependency| skipped.contains(dependency))
+                || subject.as_ref().is_some_and(|subject| {
+                    self.exhausted.contains(subject) || self.not_due.contains(subject)
+                })
             {
                 skipped.insert(planned.id);
                 blocked += 1;
@@ -1787,7 +1824,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
 
     fn run(
         &mut self,
-        options: SyncOptions,
+        deletions: DeletionAllowance,
         recovery: &Recovery,
         clock: &mut dyn Clock,
     ) -> Result<Outcome, Halt> {
@@ -1854,7 +1891,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 });
             }
             requests.clone_from(&plan.hash_requests);
-            let guarded = hold_deletions(plan, &synced, refreshed.mode, options.deletions);
+            let guarded = hold_deletions(plan, &synced, refreshed.mode, deletions);
             let mut cycle = Cycle {
                 observation: &observed.observation,
                 paths,
@@ -1901,6 +1938,11 @@ pub fn sync_once<L: LocalFs, R: RemoteDrive>(
     interrupt: &mut dyn Interrupt,
     report: &mut dyn FnMut(Report),
 ) -> Result<Outcome, SyncError> {
+    let SyncOptions {
+        deletions,
+        retries,
+        settling,
+    } = options;
     let mut runner = Runner {
         db,
         settings,
@@ -1912,10 +1954,23 @@ pub fn sync_once<L: LocalFs, R: RemoteDrive>(
         mirror: HashMap::new(),
         replans: HashMap::new(),
         exhausted: HashSet::new(),
+        not_due: HashSet::new(),
+        settling,
         reported: HashSet::new(),
     };
+    if retries == Retries::WhenDue {
+        let now = clock.now().unix;
+        runner.not_due = runner
+            .db
+            .load_failures()
+            .map_err(|error| SyncError::State(error.to_string()))?
+            .into_iter()
+            .filter(|failure| failure.next_attempt > now)
+            .map(|failure| failure.subject)
+            .collect();
+    }
     runner
-        .run(options, recovery, clock)
+        .run(deletions, recovery, clock)
         .map_err(SyncError::from)
 }
 

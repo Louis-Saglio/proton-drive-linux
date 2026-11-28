@@ -39,7 +39,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -122,7 +122,10 @@ CREATE TABLE volume_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     event_cursor TEXT,
     mode TEXT NOT NULL CHECK (mode IN ('bootstrap', 'steady', 'resync')),
-    generation INTEGER NOT NULL CHECK (generation >= 0)
+    generation INTEGER NOT NULL CHECK (generation >= 0),
+    -- When the cursor was put in place by the last bootstrap or renewal (Unix seconds): until
+    -- the read delay after it, nothing is read (ticket 017: anchored, not counted from each run).
+    renewed_at INTEGER NOT NULL
 ) STRICT;
 
 -- Remote nodes to read again by ID (ticket 015, note 10 § 10.2): marked by an event, a folder's
@@ -1429,6 +1432,10 @@ pub struct VolumeState {
     pub cursor: Option<EventCursor>,
     pub mode: RemoteMode,
     pub generation: Generation,
+    /// When the last bootstrap or renewal put the cursor in place: while the mirror is renewed,
+    /// nothing is read before the read delay after it (a read could lag behind a change made
+    /// before the cursor moved, and no event would ever correct it).
+    pub renewed_at: UnixSeconds,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1450,12 +1457,14 @@ impl StateTransaction<'_> {
         };
         self.transaction
             .execute(
-                "INSERT OR REPLACE INTO volume_state (id, event_cursor, mode, generation)
-                 VALUES (1, ?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO volume_state
+                     (id, event_cursor, mode, generation, renewed_at)
+                 VALUES (1, ?1, ?2, ?3, ?4)",
                 params![
                     state.cursor.as_ref().map(|cursor| cursor.0.as_str()),
                     mode,
-                    generation
+                    generation,
+                    state.renewed_at.0
                 ],
             )
             .map(|_| ())
@@ -1479,19 +1488,20 @@ impl StateDb {
         let stored = self
             .connection
             .query_row(
-                "SELECT event_cursor, mode, generation FROM volume_state WHERE id = 1",
+                "SELECT event_cursor, mode, generation, renewed_at FROM volume_state WHERE id = 1",
                 [],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()
             .map_err(LoadVolumeStateError::Read)?;
-        let Some((cursor, mode, generation)) = stored else {
+        let Some((cursor, mode, generation, renewed_at)) = stored else {
             return Ok(None);
         };
         Ok(Some(VolumeState {
@@ -1506,6 +1516,7 @@ impl StateDb {
                 u64::try_from(generation)
                     .map_err(|_| LoadVolumeStateError::Generation(generation))?,
             ),
+            renewed_at: UnixSeconds(renewed_at),
         }))
     }
 }
