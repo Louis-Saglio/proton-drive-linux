@@ -72,3 +72,20 @@ Envoi et téléchargement de contenu (006–008).
 - Les clés de session du nom et de la phrase secrète ne sont pas encore conservées (renommage et
   déplacement doivent réutiliser celle du nom, note 02 § 4.3) : `crypto::decrypt_and_verify` et
   `unlock_with_encrypted_passphrase` sont à compléter pour les rendre.
+
+## Hérité du ticket 004
+
+- Essai réel de lecture passé (28/11) : `proton-drive-linux-tests/` **n'existe pas** à la racine,
+  aucun nœud de ce nom parmi les enfants listés (quel que soit son type ou son état). La racine ne
+  contient que 5 fichiers, aucun dossier : la forme d'un **dossier enfant** réel (son `XAttr`,
+  son `NodeHashKey`, `Folder.IsImported`…) n'a jamais été vue. Le test réel de ce ticket devrait
+  relire le dossier créé et comparer sa forme à celle du faux serveur, avec les outils de
+  `crates/proton/tests/live_read.rs` (`record_shape`, `compare_shapes` : noms de champs et types
+  JSON, jamais les valeurs ; à déplacer dans `tests/common/` s'ils servent à plusieurs essais).
+- Identifiants du faux serveur : `fake_proton::realistic_id` (88 caractères, `==` final, comme les
+  vrais) ; le faux serveur refuse un `=` non encodé dans `AnchorID`. Faire de même pour tout
+  nouvel identifiant fabriqué par le faux serveur.
+- Le serveur réel répond `Code` 1000 au lot `links` ; `AnchorID` est présent même sur la dernière
+  page. Racine de « Mes fichiers » : pas de `XAttr`, `Sharing` nul.
+- `tests/live_read.rs::stop_on_request_error` est la règle d'arrêt (9001, 401 après
+  rafraîchissement, réponse inattendue) ; la reprendre telle quelle.

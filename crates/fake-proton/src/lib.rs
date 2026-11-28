@@ -5,8 +5,10 @@
 //! and events in memory and never decrypts anything, exactly like the real service.
 //!
 //! Each rule cites where it comes from and how sure we are: `[V]` verified in official code,
-//! `[R]` reported by third parties against the real server, `[S]` our assumption, in which
-//! case the fake is deliberately stricter than the real server is known to be.
+//! `[R]` reported by third parties against the real server, `[O]` observed by pdrive's own
+//! real-account tests (`crates/proton/tests/live_*.rs`, the ticket says when), `[S]` our
+//! assumption, in which case the fake is deliberately stricter than the real server is known
+//! to be.
 //!
 //! This crate is never linked into the `pdrive` binary.
 //!
@@ -22,7 +24,7 @@ use serde_json::{Value, json};
 mod drive;
 pub use drive::{
     Damage, DriveBuilder, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare,
-    FileSpec,
+    FileSpec, realistic_id,
 };
 mod keys;
 pub use keys::{
@@ -576,13 +578,18 @@ fn my_files(drive: &FakeDrive) -> Reply {
             "Passphrase": drive.share.passphrase,
             "PassphraseSignature": drive.share.passphrase_signature,
             "AddressID": drive.share.address_id,
+            // [O] present and null on the real "My files" share (ticket 004).
+            "InviteeSharePassphraseSessionKeySignature": null,
+            "InviterSharePassphraseKeyPacketSignature": null,
         },
         "Link": link_details(drive, root),
     }))
 }
 
 /// [V] `ListChildrenResponseDto` (`driveTypes.ts:4432-4444`): IDs only, `AnchorID` = last ID
-/// of the page, `More`. [S] trashed children are not listed (note 02 § 6.1).
+/// of the page, `More`. [O] `AnchorID` is set on the last page too (`More` false), and an
+/// `AnchorID` sent back, `=` encoded `%3D`, means "after this ID" (ticket 004). [S] trashed
+/// children are not listed (note 02 § 6.1).
 fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> Reply {
     let is_folder = drive
         .links
@@ -594,7 +601,10 @@ fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> R
     let mut anchor = None;
     for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
         match parameter.split_once('=') {
-            Some(("AnchorID", value)) => anchor = Some(value.replace("%3D", "=")),
+            // [S] stricter: a raw `=` (the padding of every real ID) must arrive encoded.
+            Some(("AnchorID", value)) if !value.contains('=') => {
+                anchor = Some(value.replace("%3D", "="));
+            }
             // [S] stricter: pdrive sends nothing else.
             _ => return Reply::error(400, 2001, "Unknown query parameter (fake-proton)"),
         }
@@ -617,7 +627,7 @@ fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> R
     Reply::ok(json!({
         "Code": 1000,
         "LinkIDs": page,
-        "AnchorID": if more { page.last().copied() } else { None },
+        "AnchorID": page.last().copied(),
         "More": more,
     }))
 }
@@ -683,17 +693,16 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
                 "XAttr": revision.xattr,
                 "Thumbnails": [],
                 "SignatureEmail": revision.signature_email,
+                // [O] present on real files (ticket 004).
+                "Photo": null,
                 "IsImported": false,
                 "ThirdParty": false,
                 "Sdk": false,
             })),
         })),
         "Album": null,
-        "Sharing": if link.parent_link_id.is_none() {
-            json!({ "ShareID": drive.share.share_id, "ShareURLID": null })
-        } else {
-            Value::Null
-        },
+        // [O] null even for the root of "My files", whose share is its own (ticket 004).
+        "Sharing": null,
         "Membership": null,
     })
 }
@@ -826,6 +835,20 @@ fn refresh(state: &mut State, request: &RecordedRequest) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realistic_ids_look_like_the_real_ones() {
+        let id = realistic_id("fake-link-12");
+        assert_eq!(id.len(), 88);
+        assert!(
+            id.starts_with("fake-link-12-") && id.ends_with("AA=="),
+            "{id}"
+        );
+        assert!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+        );
+    }
 
     #[test]
     fn app_version_rules() {

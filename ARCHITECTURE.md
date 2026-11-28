@@ -310,6 +310,16 @@ Calqué sur le SDK (notes 02, 03, 10) :
   écrit par un collaborateur dans un dossier partagé a une signature « inconnue » (`NoKey`),
   signalée, non bloquante (récupérer ses clés publiques par `core/v4/keys/all` le jour où ce cas
   compte).
+- **Constaté sur le vrai compte** (ticket 004, lecture seule) : identifiants de 88 caractères en
+  base64 URL terminés par `=` ; `AnchorID` renvoyé encodé `%3D` accepté, au sens « après cet
+  ID » ; `AnchorID` présent **aussi sur la dernière page** (`More` faux) — seul `More` termine le
+  listing ; `Code` 1000 sur les trois routes (y compris le lot `links`) ; racine sans `XAttr`,
+  `Sharing` nul, `ParentLinkID` nul ; `SignatureEmail` = une adresse du compte (toutes les
+  signatures valides) ; **un fichier actif sans `XAttr`** (taille, SHA-1 et date inconnus,
+  probablement envoyé par un ancien client) : rendu avec des attributs inconnus, sans erreur.
+  Pas encore observés (racine de 5 fichiers, sans dossier, sans brouillon, sans corbeille) :
+  taille réelle des pages, présence des nœuds à la corbeille et des brouillons dans `children`,
+  forme d'un dossier enfant.
 - Écritures de métadonnées : création de dossier, renommage (`OriginalHash`), déplacement
   (rechiffrement de la phrase secrète vers le nouveau parent, nouveau `Hash`, `NameSignatureEmail`),
   mise à la corbeille, restauration. Pas de suppression définitive, pas de vidage de corbeille.
@@ -387,7 +397,9 @@ enum Delta { Unchanged, Created, Deleted(Proof), Changed { content: bool, moved:
 - Contenu changé (fichier) : local = `(size, mtime_ns)` différent de `synced` **et** SHA-1 différent
   (le hachage n'est calculé que si la signature rapide diffère) ; distant = `revision_id` différent
   **et** SHA-1 différent (une révision différente au même contenu met seulement `synced` à jour).
-  Jamais le mtime distant.
+  Jamais le mtime distant. SHA-1 distant inconnu (révision sans `XAttr`, cas réel, § 4.5) : une
+  révision différente compte comme un changement de contenu (on ne déduit jamais « même
+  contenu » d'une absence).
 - `Deleted` exige une preuve : local = absent d'un dossier `Complete` ; distant = verdict de
   relecture par ID (corbeille explicite, sortie de périmètre, ou absence constatée deux fois).
 
@@ -709,6 +721,11 @@ Ticket 002 (28/11) : la chaîne de clés de Louis se déverrouille entièrement 
 de clés importé (clés utilisateur actives, toutes les clés d'adresse, clé de signature présente),
 sans rafraîchissement ni code d'erreur.
 
+Ticket 004 (28/11) : lecture complète de bout en bout sur le vrai compte (identité, clés,
+amorçage, listing de la racine de « Mes fichiers », 5 nœuds), sans erreur de déchiffrement, toutes
+les signatures valides, sans rafraîchissement, en 0,6 s et 9 requêtes. Écarts de forme avec le faux
+serveur corrigés (§ 4.5, § 15). Le dossier `proton-drive-linux-tests/` n'existe pas encore.
+
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
 téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
@@ -742,7 +759,12 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    `Refresh`, doublons, désordre), et sait injecter des pannes (429 + `Retry-After`, 5xx, délai,
    coupure après réception d'une écriture, jeton de rafraîchissement déjà consommé, 9001, nœud
    indéchiffrable, retard de lecture après écriture). Chaque règle cite sa source et son niveau de
-   certitude. La fabrique de comptes de test génère clés et arbres chiffrés **directement avec
+   certitude (`[V]` code officiel, `[R]` rapporté par des tiers, `[O]` observé par nos essais
+   réels, `[S]` supposé, et alors plus strict). Les identifiants du faux serveur ont la forme des
+   vrais (88 caractères terminés par `==`, `realistic_id`), pour que chaque test passe par
+   l'encodage `%3D`. Chaque essai réel de lecture compare la **forme** des réponses réelles
+   (noms de champs et types JSON, jamais les valeurs) à celle du faux serveur
+   (`tests/live_read.rs`) ; chaque écart devient une règle `[O]` et un test hors ligne. La fabrique de comptes de test génère clés et arbres chiffrés **directement avec
    `proton-rpgp`**, indépendamment de notre module `crypto` (une implémentation croisée vaut un
    oracle partiel). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.

@@ -102,6 +102,19 @@ pub struct FileSpec {
     pub modification_time: String,
 }
 
+/// An identifier shaped like the real ones: 88 characters of URL-safe base64 ending in `==`
+/// ([O] the IDs of the real root listing, ticket 004), so that every test path and query goes
+/// through the `=` → `%3D` encoding. `label` (well under 86 characters) keeps it readable.
+#[must_use]
+pub fn realistic_id(label: &str) -> String {
+    let mut id = format!("{label}-");
+    while id.len() < 86 {
+        id.push('A');
+    }
+    id.push_str("==");
+    id
+}
+
 /// A creation time for nodes made by the tests: 2026-11-01, after every legacy cut-off.
 const CREATE_TIME: i64 = 1_793_491_200;
 
@@ -204,7 +217,7 @@ impl DriveBuilder {
             &address_key,
         )?;
         let share = FakeShare {
-            share_id: "fake-share-1".to_owned(),
+            share_id: realistic_id("fake-share-1"),
             address_id: address_id.to_owned(),
             creator_email: email.to_owned(),
             key: lock(&share_key, share_passphrase.as_bytes())?,
@@ -218,7 +231,7 @@ impl DriveBuilder {
             share_key,
             secrets: HashMap::new(),
             drive: FakeDrive {
-                volume_id: "fake-volume-1".to_owned(),
+                volume_id: realistic_id("fake-volume-1"),
                 share,
                 root_link_id: String::new(),
                 links: Vec::new(),
@@ -276,6 +289,33 @@ impl DriveBuilder {
         Ok(id)
     }
 
+    /// A file whose revision has no extended attributes: size, SHA-1 and date unknown. [O] one
+    /// of the files at the root of the real account is like this (ticket 004; probably written
+    /// by an old client).
+    pub fn file_without_attributes(
+        &mut self,
+        parent: &str,
+        name: &str,
+    ) -> Result<String, KeyFactoryError> {
+        let spec = FileSpec {
+            size: 0,
+            sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
+            modification_time: "2026-11-01T10:00:00.000Z".to_owned(),
+        };
+        let id = self.node(Some(parent), name, Some(&spec), Damage::None)?;
+        if let Some(revision) = self
+            .drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == id)
+            .and_then(|link| link.file.as_mut())
+            .and_then(|file| file.active_revision.as_mut())
+        {
+            revision.xattr = None;
+        }
+        Ok(id)
+    }
+
     #[must_use]
     pub fn build(self) -> FakeDrive {
         self.drive
@@ -302,7 +342,7 @@ impl DriveBuilder {
             return Err(KeyFactoryError("the parent is not a folder".to_owned()));
         }
         self.serial += 1;
-        let link_id = format!("fake-link-{}", self.serial);
+        let link_id = realistic_id(&format!("fake-link-{}", self.serial));
         let node_key = generate_drive_key()?;
         let node_passphrase = random_token();
         let passphrase_recipient = if damage == Damage::UndecryptableNodeKey {
@@ -334,14 +374,20 @@ impl DriveBuilder {
             None => {
                 // The JS SDK's format: 32 random bytes as base64; any opaque bytes do.
                 let hash_key = random_token().into_bytes();
-                let folder = FakeFolder {
-                    node_hash_key: encrypt_signed(&hash_key, &node_key, &node_key, false)?,
-                    xattr: Some(encrypt_signed(
+                // [O] the real root of "My files" has no extended attributes (ticket 004).
+                let xattr = if parent.is_none() {
+                    None
+                } else {
+                    Some(encrypt_signed(
                         br#"{"Common":{"ModificationTime":"2026-11-01T10:00:00.000Z"}}"#,
                         &node_key,
                         &self.address_key,
                         true,
-                    )?),
+                    )?)
+                };
+                let folder = FakeFolder {
+                    node_hash_key: encrypt_signed(&hash_key, &node_key, &node_key, false)?,
+                    xattr,
                 };
                 (Some(folder), None, Some(hash_key))
             }
@@ -357,7 +403,7 @@ impl DriveBuilder {
                 self.serial += 1;
                 let file = FakeFile {
                     active_revision: Some(FakeRevision {
-                        revision_id: format!("fake-revision-{}", self.serial),
+                        revision_id: realistic_id(&format!("fake-revision-{}", self.serial)),
                         xattr: Some(encrypt_signed(
                             attributes.to_string().as_bytes(),
                             &node_key,

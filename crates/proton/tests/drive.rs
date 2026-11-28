@@ -13,9 +13,9 @@ use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_acc
 use pdrive_proton::api::SendError;
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    AttributesError, DisplayPath, ListFolderError, ListedNode, MyFiles, NameError, NodeKind,
-    NodeState, OpenMyFilesError, RemoteNode, ResolvePathError, Resolved, SignedPart, list_folder,
-    open_my_files, resolve_path,
+    Attributes, AttributesError, DisplayPath, ListFolderError, ListedNode, MyFiles, NameError,
+    NodeKind, NodeState, OpenMyFilesError, RemoteNode, ResolvePathError, Resolved, SignedPart,
+    list_folder, open_my_files, resolve_path,
 };
 use pdrive_proton::session::{AuthenticatedClient, RequestError};
 
@@ -223,9 +223,75 @@ fn every_page_of_children_is_read() {
         .filter(|request| request.path.contains("/children"))
         .map(|request| request.path)
         .collect();
+    // The real server sets `AnchorID` on the last page too (ticket 004): `More` alone ends the
+    // listing, so a sixth request would be a bug.
     assert_eq!(pages.len(), 5, "{pages:?}");
     assert!(!pages[0].contains("AnchorID"));
-    assert!(pages[1..].iter().all(|page| page.contains("?AnchorID=")));
+    // Real IDs end in `==`: the anchor must travel encoded (the fake refuses a raw `=`).
+    for page in &pages[1..] {
+        let (_, anchor) = page.split_once("?AnchorID=").unwrap();
+        assert!(
+            anchor.ends_with("%3D%3D") && !anchor.contains('='),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn a_single_page_with_an_anchor_but_no_more_is_the_whole_listing() {
+    let opened = open(alice_with_drive(|drive| {
+        let root = drive.root();
+        drive.folder(&root, "a").unwrap();
+        drive.folder(&root, "b").unwrap();
+    }));
+
+    assert_eq!(opened.list_root().unwrap().len(), 2);
+
+    let pages = opened
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("/children"))
+        .count();
+    assert_eq!(pages, 1);
+}
+
+#[test]
+fn a_file_without_extended_attributes_is_listed_with_its_metadata_unknown() {
+    let opened = open(alice_with_drive(|drive| {
+        let root = drive.root();
+        drive
+            .file_without_attributes(&root, "old upload.bin")
+            .unwrap();
+    }));
+
+    let children = opened.list_root().unwrap();
+
+    let [child] = children.as_slice() else {
+        panic!("{children:?}")
+    };
+    let node = child.node();
+    assert_eq!(name(node), "old upload.bin");
+    assert_eq!((node.kind, node.state), (NodeKind::File, NodeState::Active));
+    assert!(node.revision.is_some());
+    // Unknown, never guessed (and never an error: the real account has such a file).
+    assert_eq!(node.attributes, Ok(Attributes::default()));
+    assert!(node.is_readable());
+    assert_eq!(node.signatures.attributes, None);
+    assert_eq!(node.signatures.first_problem(), None);
+}
+
+#[test]
+fn the_root_of_my_files_has_no_extended_attributes_like_the_real_one() {
+    let opened = open(alice_with_drive(|_| {}));
+
+    let root = opened.my_files.root_node();
+
+    assert_eq!(root.attributes, Ok(Attributes::default()));
+    assert_eq!(root.signatures.attributes, None);
+    assert_eq!(root.signatures.first_problem(), None);
+    assert!(opened.my_files.root().hash_key().is_ok());
+    assert!(opened.list_root().unwrap().is_empty());
 }
 
 #[test]

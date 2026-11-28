@@ -57,3 +57,18 @@ vérifications, vers un fichier temporaire qui n'est publié que si tout a véri
   `[clé du nœud, clés de SignatureEmail]` (note 02 § 6.3, point 6).
 - Le faux serveur n'émet pas encore de `ContentKeyPacket` (`FakeFile`) : à ajouter avec les blocs.
 - `Attributes` donne déjà taille, SHA-1 et date déclarés (champs `Option` : inconnus si absents).
+
+## Hérité du ticket 004
+
+- Observé sur le vrai compte : `File.ContentKeyPacket`, `File.ContentKeyPacketSignature` et
+  `ActiveRevision.ManifestSignature` (chaînes) sont dans la réponse de `volumes/{id}/links` ;
+  le faux serveur ne les émet pas encore (`only real` dans le rapport de `live_read`). Les y
+  ajouter avec de vraies valeurs (paquet de clé de session chiffré vers la clé du nœud, signé)
+  et lancer la comparaison de forme pour vérifier qu'il ne reste plus d'écart sur les fichiers.
+- **Fichier sans `XAttr`** : un des fichiers réels de la racine n'en a pas (taille, SHA-1 et date
+  inconnus ; `DriveBuilder::file_without_attributes` le reproduit). Pour lui, les contrôles de
+  longueur totale et de SHA-1 du clair contre les xattr sont impossibles ; restent le SHA-256 de
+  chaque bloc contre le manifeste et la signature du manifeste. Décision à prendre et à écrire
+  dans ARCHITECTURE § 4.5 ; proposition : téléchargement autorisé avec ces seuls contrôles
+  (signature du manifeste valide exigée), le SHA-1 calculé pendant le téléchargement devient celui
+  de l'état synchronisé. Jamais un « même contenu » déduit d'un SHA-1 absent (§ 6.2).
