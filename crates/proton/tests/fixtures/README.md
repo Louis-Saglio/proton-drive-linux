@@ -14,3 +14,20 @@ officiel `https://github.com/ProtonMail/proton-crypto-rs`, commit
 | `mailbox_password_hash.json` | `proton-srp/tests/pmhash.rs:38-57` (`test_mailbox_password_hash`) | Mot de passe, sel (16 octets en base64), hachage bcrypt `$2y$10$` complet ; le mot de passe de clés en est les 31 derniers caractères (`proton-srp/src/pmhash.rs:24-59`). |
 
 Utilisés par les tests unitaires de `src/crypto.rs` et `src/account.rs` (`include_str!`).
+
+## `dotnet-crypto/` : couche crypto du SDK C# officiel
+
+Copiés tels quels depuis `https://github.com/ProtonDriveApps/dotnet-crypto`, commit
+`fc2c10881e6fb44fc8a181c8db99cba73d06dfdb` (cloné dans `refs/dotnet-crypto`), répertoire
+`tests/data/pgp/`. Licence MIT, Copyright (c) 2025 Proton AG : texte complet dans
+`LICENSE-dotnet-crypto`. Relations entre fichiers établies par `tests/dotnet/Pgp/PgpSamples.cs`
+et vérifiées par nos tests (`src/crypto.rs`, module `dotnet_vectors`) :
+
+| Fichiers | Contenu |
+| --- | --- |
+| `locked_private_key_v4.asc`, `locked_private_key_v6.asc`, `passphrase.txt`, `public_key_v4.asc` | Clés v4 et v6 verrouillées par la phrase `passphrase` ; partie publique de la v4. |
+| `key_packet_v4.b64` | PKESK v3 vers la clé v4 : une clé de session AES-256 (le SDK ne vérifie que son déchiffrement). |
+| `key_packet_v6.b64` | PKESK v6 vers la clé v6 : la clé de session `session_key_token.b64`. |
+| `session_key_token.b64` | Clé de session AES-256 sous laquelle sont `data_packet.b64` et `long_data_packet.b64` (`SEIPDv1`). |
+| `data_packet.b64`, `plain_text.txt` ; `long_data_packet.b64`, `long_plain_text.txt` | Paquets de données seuls (un bloc de fichier a cette forme) et leur clair. |
+| `encrypted_aead_message_unsigned.asc` | Message `SEIPDv2` (AEAD) vers la clé v6, clair `plain_text.txt` : sa moitié « paquet de données » sert de bloc `SEIPDv2`. |

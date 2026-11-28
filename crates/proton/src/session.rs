@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::api::{ApiClient, ApiCode, Auth, Route, SendError};
+use crate::api::{ApiClient, ApiCode, Auth, BlockUrl, Route, SendError, StorageToken};
 
 /// Session identifier (`UID`). Not a credential on its own, but it names the session in the
 /// account's session list: kept out of logs like the tokens.
@@ -554,13 +554,30 @@ impl AuthenticatedClient {
     /// Sends an authenticated request; on 401, refreshes the session once (saving the new
     /// tokens first) and replays the request once.
     pub fn request(&self, route: &Route, body: Option<&[u8]>) -> Result<Vec<u8>, RequestError> {
+        self.authenticated(|auth| self.api.send(route, body, auth))
+    }
+
+    /// Downloads one encrypted block from the storage, with the session's headers (as the Go
+    /// clients do against the real server) and the same handling of 401.
+    pub(crate) fn fetch_block(
+        &self,
+        url: &BlockUrl,
+        token: &StorageToken,
+    ) -> Result<Vec<u8>, RequestError> {
+        self.authenticated(|auth| self.api.fetch_block(url, token, auth))
+    }
+
+    fn authenticated(
+        &self,
+        send: impl Fn(Auth<'_>) -> Result<Vec<u8>, SendError>,
+    ) -> Result<Vec<u8>, RequestError> {
         let used = self.credentials()?;
-        let failure = match self.api.send(route, body, used.auth()) {
+        let failure = match send(used.auth()) {
             Err(SendError::Api { failure, .. }) if failure.status == 401 => failure,
             other => return other.map_err(RequestError::Send),
         };
         let fresh = self.recover(&used, failure)?;
-        match self.api.send(route, body, fresh.auth()) {
+        match send(fresh.auth()) {
             Err(SendError::Api { failure, .. }) if failure.status == 401 => {
                 self.lock().state = State::Expired;
                 Err(RequestError::SessionExpired)

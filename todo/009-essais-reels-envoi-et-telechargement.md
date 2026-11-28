@@ -46,3 +46,21 @@ qui garde quelques fichiers pour le contrôle dans l'application web.
   remis à la corbeille à la fin.
 - Constaté : les enfants à la corbeille ne sont **pas** listés par `children` ; aucune latence de
   listing après écriture sur 9 vérifications.
+
+## Hérité du ticket 006
+
+Le téléchargement n'a jamais parlé au vrai serveur. Points à observer, et à corriger dans le faux
+serveur s'ils diffèrent (règles `[S]` aujourd'hui) :
+- forme de `GET drive/v2/volumes/{v}/files/{l}/revisions/{r}?PageSize=10&FromBlockIndex=n`
+  (`Revision.ID`, `ManifestSignature`, `SignatureEmail`, `Thumbnails[].Type/Hash`,
+  `Blocks[].Index/Hash/BareURL/Token`) : ajouter une sonde de forme comme dans `live_read` ;
+  `PageSize=10` respecté (une page courte est prise pour la dernière) ;
+- hôte des `BareURL` : la garde `api::BlockUrl` n'accepte que `https://<hôte>.proton.me/…`
+  (minuscules, sans port) ; si le vrai hôte est autre, le téléchargement s'arrête avant d'envoyer
+  quoi que ce soit (`BlockUrl`) : décider en connaissance de cause ;
+- le stockage accepte-t-il nos en-têtes de session en plus de `pm-storage-token` (comme pour les
+  clients Go) ; réponse à un jeton expiré (404 attendu) ;
+- `File.ContentKeyPacket` de nos fichiers en PKESK v6 et blocs en `SEIPDv2`.
+Ne télécharger que des fichiers créés par le test, sous le dossier de test : `pdrive get` et
+`DriveClient::download` passent par la garde bac à sable (refus avant toute requête de révision ou
+de bloc, testé contre le faux serveur).

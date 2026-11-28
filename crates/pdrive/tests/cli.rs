@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use fake_proton::{Damage, DriveBuilder, FakeProton, FakeUser, FileSpec, IssuedTokens};
+use fake_proton::{
+    ContentOptions, Damage, Declared, DriveBuilder, FakeDrive, FakeProton, FakeUser, FileSpec,
+    IssuedTokens, RevisionSigner,
+};
 
 fn pdrive() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
@@ -506,6 +509,246 @@ fn write_commands_refuse_everything_outside_the_test_folder() {
         text(&output.stdout),
         "Documents/\nPhotos/\nnotes.txt\nproton-drive-linux-tests/\n<name cannot be decrypted>/\n"
     );
+}
+
+/// Bytes from a seed, different in every block.
+fn content(size: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..size)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// The encrypted blocks of the file `link_id`.
+fn blocks_of<'a>(drive: &'a mut FakeDrive, link_id: &str) -> &'a mut Vec<fake_proton::FakeBlock> {
+    &mut drive
+        .links
+        .iter_mut()
+        .find(|link| link.link_id == link_id)
+        .and_then(|link| link.file.as_mut())
+        .and_then(|file| file.active_revision.as_mut())
+        .unwrap()
+        .blocks
+}
+
+/// Files with content: in the test folder (blocks of 1 000 bytes, so that a file has several),
+/// one per way a download can go wrong, and one at the root, outside the sandbox.
+fn fake_with_files() -> FakeProton {
+    let (user, address_key) =
+        FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE).unwrap();
+    let mut drive = DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+    let root = drive.root();
+    let tests = drive.folder(&root, "proton-drive-linux-tests").unwrap();
+    let mut ids = Vec::new();
+    for (name, declared, signer) in [
+        ("good.bin", Declared::Truthful, RevisionSigner::Owner),
+        ("altered.bin", Declared::Truthful, RevisionSigner::Owner),
+        ("truncated.bin", Declared::Truthful, RevisionSigner::Owner),
+        ("forged.bin", Declared::Truthful, RevisionSigner::Stranger),
+        ("wrong-size.bin", Declared::WrongSize, RevisionSigner::Owner),
+        ("wrong-sha1.bin", Declared::WrongSha1, RevisionSigner::Owner),
+        ("expiring.bin", Declared::Truthful, RevisionSigner::Owner),
+    ] {
+        let options = ContentOptions {
+            declared,
+            signer,
+            block_size: 1_000,
+            ..ContentOptions::current()
+        };
+        ids.push(
+            drive
+                .file_with_content(&tests, name, &content(3_500, 1), &options)
+                .unwrap(),
+        );
+    }
+    drive
+        .file_with_content(
+            &root,
+            "id_ed25519",
+            &content(400, 2),
+            &ContentOptions::current(),
+        )
+        .unwrap();
+    drive.folder(&tests, "folder").unwrap();
+    let mut drive = drive.build();
+    // The listed hashes stay those of the upload, as on the real server.
+    let altered = &mut blocks_of(&mut drive, &ids[1])[1].data;
+    let middle = altered.len() / 2;
+    altered[middle] ^= 0x01;
+    let truncated = &mut blocks_of(&mut drive, &ids[2])[3].data;
+    let half = truncated.len() / 2;
+    truncated.truncate(half);
+    FakeProton::start(FakeUser {
+        drive: Some(drive),
+        ..user
+    })
+    .unwrap()
+}
+
+fn block_fetches(fake: &FakeProton) -> usize {
+    fake.requests()
+        .iter()
+        .filter(|request| request.path == "storage/blocks")
+        .count()
+}
+
+#[test]
+fn get_downloads_a_verified_file_under_its_name_and_only_then() {
+    let fake = fake_with_files();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let downloads = tempfile::tempdir().unwrap();
+    let target = downloads.path().join("copy.bin");
+
+    let output = command(
+        &fake,
+        &session,
+        &[
+            "get",
+            "/proton-drive-linux-tests/good.bin",
+            target.to_str().unwrap(),
+        ],
+    );
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "Downloaded /proton-drive-linux-tests/good.bin to {} (3.4 KiB)\n",
+            target.display()
+        )
+    );
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert_eq!(std::fs::read(&target).unwrap(), content(3_500, 1));
+    assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 1);
+    assert_no_secret(&output, &tokens);
+    // Reads only: nothing was written to the account.
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+
+    // Into a folder, under the file's own name; an expired URL on the way is renewed.
+    fake.expire_block_urls_at_fetch(2);
+    let output = command(
+        &fake,
+        &session,
+        &[
+            "get",
+            "/proton-drive-linux-tests/expiring.bin",
+            downloads.path().to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        std::fs::read(downloads.path().join("expiring.bin")).unwrap(),
+        content(3_500, 1)
+    );
+    assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn get_publishes_nothing_when_anything_fails_to_verify() {
+    let fake = fake_with_files();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let downloads = tempfile::tempdir().unwrap();
+    let get = |name: &str| {
+        command(
+            &fake,
+            &session,
+            &[
+                "get",
+                &format!("/proton-drive-linux-tests/{name}"),
+                downloads.path().to_str().unwrap(),
+            ],
+        )
+    };
+
+    for (name, expected) in [
+        ("altered.bin", "block 2 is not the one listed"),
+        ("truncated.bin", "block 4 is not the one listed"),
+        (
+            "forged.bin",
+            "manifest signature of the revision is by an unknown key",
+        ),
+        ("wrong-size.bin", "but its author declared 3501 bytes"),
+        ("wrong-sha1.bin", "but its author declared"),
+    ] {
+        let output = get(name);
+
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert!(stderr.contains("nothing was written"), "{name}: {stderr}");
+        assert_no_secret(&output, &tokens);
+        // Neither the file nor its part file.
+        assert_eq!(
+            std::fs::read_dir(downloads.path()).unwrap().count(),
+            0,
+            "{name}"
+        );
+    }
+
+    // The storage keeps saying the URL expired, even once renewed.
+    fake.fail_matching(|request| request.path == "storage/blocks", 404);
+    let output = get("good.bin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("expired again"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn get_never_overwrites_and_never_reads_outside_the_test_folder() {
+    let fake = fake_with_files();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let downloads = tempfile::tempdir().unwrap();
+    let existing = downloads.path().join("good.bin");
+    std::fs::write(&existing, b"mine").unwrap();
+    let refused = |args: &[&str], expected: &str| {
+        let output = command(&fake, &session, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert_no_secret(&output, &tokens);
+    };
+    let into = downloads.path().to_str().unwrap();
+
+    refused(
+        &["get", "/proton-drive-linux-tests/good.bin", into],
+        "already exists",
+    );
+    refused(&["get", "/id_ed25519", into], "not inside the test folder");
+    refused(
+        &["get", "/proton-drive-linux-tests/folder", into],
+        "is a folder",
+    );
+    refused(
+        &["get", "/proton-drive-linux-tests/missing", into],
+        "no such file",
+    );
+
+    assert_eq!(block_fetches(&fake), 0);
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.contains("/revisions/"))
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 1);
 }
 
 #[test]

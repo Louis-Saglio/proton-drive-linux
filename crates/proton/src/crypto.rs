@@ -549,6 +549,69 @@ pub(crate) fn encrypt_with_detached_signature(
     Ok((ArmoredMessage(message), DetachedSignature(signature)))
 }
 
+// ----- File content: the primitives of the download (note 03 §§ 2, 10) -----
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a readable OpenPGP public key: {0}")]
+pub struct ImportPublicKeyError(String);
+
+impl PublicKey {
+    /// A public key as `core/v4/keys/all` sends it (`PublicKey`, armored).
+    pub(crate) fn from_armored(armored: &str) -> Result<Self, ImportPublicKeyError> {
+        proton_rpgp::PublicKey::import(armored.as_bytes(), DataEncoding::Armored)
+            .map(Self)
+            .map_err(|error| ImportPublicKeyError(error.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the content key packet cannot be decrypted with the file's key: {0}")]
+pub struct DecryptContentKeyError(String);
+
+/// The session key of a file's content, from its `ContentKeyPacket` (binary key packets, a PKESK
+/// v3 for the older `SEIPDv1` files, v6 for the current `SEIPDv2` ones) and the file's own key. The
+/// session key says which of the two formats the blocks are in.
+pub(crate) fn decrypt_content_key(
+    key_packets: &[u8],
+    file_key: &UnlockedPrivateKey,
+) -> Result<SessionKey, DecryptContentKeyError> {
+    Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_key(&file_key.secret)
+        .decrypt_session_key(key_packets)
+        .map(SessionKey)
+        .map_err(|error| DecryptContentKeyError(error.to_string()))
+}
+
+/// `ContentKeyPacketSignature`: a detached signature of the raw bytes of the content's session
+/// key, by the file's key (older clients: the address key; `nodes/cryptoService.ts:657-664`).
+pub(crate) fn verify_content_key(
+    session_key: &SessionKey,
+    signature: &DetachedSignature,
+    keys: &[&PublicKey],
+    now: ServerTime,
+) -> VerificationResult {
+    verify_detached(session_key.0.export_bytes().as_ref(), signature, keys, now)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the block cannot be decrypted with the file's content key: {0}")]
+pub struct DecryptBlockError(String);
+
+/// Decrypts one block: a lone `OpenPGP` data packet, `SEIPDv1` or `SEIPDv2` as the session key says,
+/// whose integrity (modification detection code, or AEAD tags) the decryption itself checks:
+/// a block that was altered or cut short is an error, never shorter plaintext.
+pub(crate) fn decrypt_block(
+    data_packet: &[u8],
+    session_key: &SessionKey,
+) -> Result<Vec<u8>, DecryptBlockError> {
+    Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_session_key(&session_key.0)
+        .decrypt(data_packet, DataEncoding::Unarmored)
+        .map(proton_rpgp::DataVerificationResult::into_unverified_data)
+        // rPGP's messages name packets and algorithms, never plaintext.
+        .map_err(|error| DecryptBlockError(error.to_string()))
+}
+
 /// The 16-byte bcrypt salt of a user key (`core/v4/keys/salts`, `KeySalt`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeySalt([u8; 16]);
@@ -917,6 +980,194 @@ mod tests {
             verify_detached(b"passphrase", &signature, &[signer.public_key()], now()),
             VerificationResult::Valid
         );
+    }
+
+    /// The vectors of the C# SDK's crypto layer (`dotnet-crypto/tests/data/pgp/`, copied with
+    /// their license in `tests/fixtures/dotnet-crypto/`).
+    mod dotnet_vectors {
+        use super::*;
+
+        fn base64(text: &str) -> Vec<u8> {
+            STANDARD.decode(text.trim()).unwrap()
+        }
+
+        fn key_v4() -> UnlockedPrivateKey {
+            LockedPrivateKey::from_armored(
+                include_str!("../tests/fixtures/dotnet-crypto/locked_private_key_v4.asc")
+                    .to_owned(),
+            )
+            .unlock(include_bytes!(
+                "../tests/fixtures/dotnet-crypto/passphrase.txt"
+            ))
+            .unwrap()
+        }
+
+        fn key_v6() -> UnlockedPrivateKey {
+            LockedPrivateKey::from_armored(
+                include_str!("../tests/fixtures/dotnet-crypto/locked_private_key_v6.asc")
+                    .to_owned(),
+            )
+            .unlock(include_bytes!(
+                "../tests/fixtures/dotnet-crypto/passphrase.txt"
+            ))
+            .unwrap()
+        }
+
+        fn token() -> Vec<u8> {
+            base64(include_str!(
+                "../tests/fixtures/dotnet-crypto/session_key_token.b64"
+            ))
+        }
+
+        /// The `SEIPDv1` session key of the vectors: `session_key_token`, AES-256
+        /// (`PgpSamples.cs:46`).
+        fn token_key() -> SessionKey {
+            SessionKey(proton_rpgp::SessionKey::new_for_seipdv1(
+                &token(),
+                proton_rpgp::pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+            ))
+        }
+
+        #[test]
+        fn a_v3_key_packet_gives_an_aes256_seipdv1_content_key() {
+            let key_packet = base64(include_str!(
+                "../tests/fixtures/dotnet-crypto/key_packet_v4.b64"
+            ));
+
+            let session_key = decrypt_content_key(&key_packet, &key_v4()).unwrap();
+
+            // The C# SDK's own test only checks that it decrypts (`PgpDecrypterTest.cs:7-19`).
+            assert_eq!(
+                session_key.0.algorithm(),
+                Some(proton_rpgp::pgp::crypto::sym::SymmetricKeyAlgorithm::AES256)
+            );
+            assert_eq!(session_key.0.export_bytes().as_ref().len(), 32);
+            assert!(decrypt_content_key(&key_packet, &key_v6()).is_err());
+            assert!(decrypt_content_key(b"not a key packet", &key_v4()).is_err());
+        }
+
+        /// `data_packet` and `long_data_packet` are both under the token key, `SEIPDv1`
+        /// (`PgpDecrypterTest.cs:69-76`; checked here for the short one).
+        #[test]
+        fn seipdv1_data_packets_decrypt_with_their_session_key() {
+            for (data_packet, plaintext) in [
+                (
+                    include_str!("../tests/fixtures/dotnet-crypto/data_packet.b64"),
+                    &include_bytes!("../tests/fixtures/dotnet-crypto/plain_text.txt")[..],
+                ),
+                (
+                    include_str!("../tests/fixtures/dotnet-crypto/long_data_packet.b64"),
+                    &include_bytes!("../tests/fixtures/dotnet-crypto/long_plain_text.txt")[..],
+                ),
+            ] {
+                let data_packet = base64(data_packet);
+                // A SEIPD packet of version 1 (RFC 9580 § 5.13.1).
+                assert_eq!(data_packet.first().map(|tag| tag & 0x3f), Some(18));
+
+                assert_eq!(
+                    decrypt_block(&data_packet, &token_key()).unwrap(),
+                    plaintext
+                );
+            }
+        }
+
+        #[test]
+        fn a_v6_key_packet_gives_the_same_key_for_seipdv2() {
+            let key_packet = base64(include_str!(
+                "../tests/fixtures/dotnet-crypto/key_packet_v6.b64"
+            ));
+
+            let session_key = decrypt_content_key(&key_packet, &key_v6()).unwrap();
+
+            assert_eq!(session_key.0.export_bytes().as_ref(), token().as_slice());
+            assert!(decrypt_content_key(&key_packet, &key_v4()).is_err());
+        }
+
+        #[test]
+        fn a_seipdv2_data_packet_decrypts_with_its_session_key() {
+            let message = EncryptedMessage::from_armor(include_bytes!(
+                "../tests/fixtures/dotnet-crypto/encrypted_aead_message_unsigned.asc"
+            ))
+            .unwrap();
+            let key_packets = message.as_key_packets().unwrap();
+            let data_packet = message.as_data_packet().unwrap();
+            // A SEIPD packet of version 2 (RFC 9580 § 5.13.2), new packet format, tag 18.
+            assert_eq!(data_packet.first().map(|tag| tag & 0x3f), Some(18));
+
+            let session_key = decrypt_content_key(key_packets, &key_v6()).unwrap();
+
+            assert_eq!(
+                decrypt_block(data_packet, &session_key).unwrap(),
+                include_bytes!("../tests/fixtures/dotnet-crypto/plain_text.txt")
+            );
+            // The AEAD tags catch what the MDC catches in SEIPDv1.
+            let mut altered = data_packet.to_vec();
+            let last = altered.len() - 1;
+            altered[last] ^= 0x01;
+            assert!(decrypt_block(&altered, &session_key).is_err());
+            assert!(decrypt_block(&data_packet[..data_packet.len() - 17], &session_key).is_err());
+        }
+
+        #[test]
+        fn an_altered_or_truncated_block_is_an_error_never_shorter_plaintext() {
+            let session_key = token_key();
+            let long = base64(include_str!(
+                "../tests/fixtures/dotnet-crypto/long_data_packet.b64"
+            ));
+            let mut altered = long.clone();
+            let middle = altered.len() / 2;
+            altered[middle] ^= 0x01;
+
+            assert!(decrypt_block(&altered, &session_key).is_err());
+            assert!(decrypt_block(&long[..long.len() - 10], &session_key).is_err());
+            assert!(decrypt_block(&long[..long.len() / 2], &session_key).is_err());
+            assert!(decrypt_block(&[], &session_key).is_err());
+        }
+
+        #[test]
+        fn the_content_key_signature_covers_the_raw_session_key() {
+            let key_packet = base64(include_str!(
+                "../tests/fixtures/dotnet-crypto/key_packet_v4.b64"
+            ));
+            let key = key_v4();
+            let session_key = decrypt_content_key(&key_packet, &key).unwrap();
+            let signature = Signer::new(DEFAULT_PROFILE.clone())
+                .with_signing_key(&key.secret)
+                .at_date(CheckUnixTime::new(1_764_288_000))
+                .sign_detached(session_key.0.export_bytes().as_ref(), DataEncoding::Armored)
+                .unwrap();
+            let signature = DetachedSignature(String::from_utf8(signature).unwrap());
+
+            assert_eq!(
+                verify_content_key(&session_key, &signature, &[key.public_key()], now()),
+                VerificationResult::Valid
+            );
+            assert_eq!(
+                verify_content_key(&session_key, &signature, &[key_v6().public_key()], now()),
+                VerificationResult::NoKey
+            );
+        }
+
+        #[test]
+        fn an_imported_public_key_verifies_what_its_private_key_signed() {
+            let public = PublicKey::from_armored(include_str!(
+                "../tests/fixtures/dotnet-crypto/public_key_v4.asc"
+            ))
+            .unwrap();
+            let key = key_v4();
+            let signature = Signer::new(DEFAULT_PROFILE.clone())
+                .with_signing_key(&key.secret)
+                .at_date(CheckUnixTime::new(1_764_288_000))
+                .sign_detached(b"manifest", DataEncoding::Armored)
+                .unwrap();
+            let signature = DetachedSignature(String::from_utf8(signature).unwrap());
+
+            assert_eq!(
+                verify_detached(b"manifest", &signature, &[&public], now()),
+                VerificationResult::Valid
+            );
+            assert!(PublicKey::from_armored("not a key").is_err());
+        }
     }
 
     #[test]

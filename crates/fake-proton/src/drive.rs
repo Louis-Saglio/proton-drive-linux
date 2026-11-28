@@ -7,11 +7,15 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::Mac as _;
+use proton_rpgp::pgp::crypto::sym::SymmetricKeyAlgorithm;
 use proton_rpgp::{
     AsPublicKeyRef as _, DEFAULT_PROFILE, DataEncoding, Decryptor, EncryptedMessage, Encryptor,
-    KeyLock, LockedPrivateKey, PrivateKey, Signer, Verifier,
+    KeyLock, LockedPrivateKey, PrivateKey, SessionKey, Signer, Verifier,
 };
+use sha2::Digest as _;
 
 use crate::keys::{KeyFactoryError, KeyMaterial, generate_drive_key, lock, random_token};
 
@@ -35,11 +39,48 @@ pub struct FakeFolder {
     pub xattr: Option<String>,
 }
 
+/// One encrypted block of a revision, as the storage keeps it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FakeBlock {
+    /// From 1.
+    pub index: u64,
+    /// The data packet, exactly as uploaded. A test may alter it to see the client catch it.
+    pub data: Vec<u8>,
+    /// Base64 of the SHA-256 of `data` as uploaded: [V] computed by the server at upload
+    /// (`driveTypes.ts:5250-5253`), so it does not follow a later alteration of `data`.
+    pub hash: String,
+}
+
+impl std::fmt::Debug for FakeBlock {
+    // Megabytes of ciphertext help no one reading a failed assertion.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "FakeBlock({}, {} bytes)",
+            self.index,
+            self.data.len()
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeThumbnail {
+    pub thumbnail_id: String,
+    /// 1 small, 2 large (`ThumbnailType`).
+    pub kind: i64,
+    /// Base64 SHA-256 of the encrypted thumbnail; the fake never serves the thumbnail itself.
+    pub hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeRevision {
     pub revision_id: String,
     pub xattr: Option<String>,
     pub signature_email: Option<String>,
+    /// Armored detached signature of the manifest (note 03 § 6.1) by the revision's signer.
+    pub manifest_signature: Option<String>,
+    pub thumbnails: Vec<FakeThumbnail>,
+    pub blocks: Vec<FakeBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +90,80 @@ pub struct FakeFile {
     pub media_type: String,
     /// What the server bills: never the plaintext size.
     pub total_encrypted_size: u64,
+    /// Base64 of the key packets of the content's session key, encrypted to the file's key.
+    pub content_key_packet: String,
+    /// Armored detached signature of the raw session key by the file's key.
+    pub content_key_packet_signature: String,
+}
+
+/// How a test file's blocks are encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentFormat {
+    /// Older files: PKESK v3, `SEIPDv1`.
+    SeipdV1,
+    /// What the official clients write now ("crypto 1.5"): PKESK v6, `SEIPDv2` AES-256-GCM.
+    SeipdV2,
+}
+
+/// What the author declares in the extended attributes of a file with content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Declared {
+    /// Size, block sizes and SHA-1 of the content, as an honest client writes them.
+    Truthful,
+    /// No extended attributes at all ([O] one real file is like this, ticket 004).
+    Nothing,
+    /// One byte more than the content.
+    WrongSize,
+    /// The SHA-1 of other bytes.
+    WrongSha1,
+}
+
+/// Who signs the manifest of a file with content (and its extended attributes).
+#[derive(Clone)]
+pub enum RevisionSigner {
+    /// The address of the share, like any file the account wrote.
+    Owner,
+    /// Another Proton user ([`crate::other_user`]), named in `SignatureEmail`.
+    OtherUser {
+        // Boxed: an unlocked key is large, the other variants are empty.
+        key: Box<KeyMaterial>,
+        email: String,
+    },
+    /// A key that is not the one `SignatureEmail` names: the manifest does not verify.
+    Stranger,
+    /// No manifest signature at all.
+    Nobody,
+}
+
+/// How [`DriveBuilder::file_with_content`] makes a file.
+#[derive(Clone)]
+pub struct ContentOptions {
+    pub format: ContentFormat,
+    /// Plaintext bytes per block: 4 MiB for the official clients, [V] not always for old ones
+    /// (note 12 § 4.3, B85).
+    pub block_size: usize,
+    pub declared: Declared,
+    pub signer: RevisionSigner,
+    /// Types of thumbnails listed with the revision, in the order the listing gives them; their
+    /// hashes come first in the manifest, sorted by type, as both SDKs sign it.
+    pub thumbnails: Vec<i64>,
+}
+
+/// The block size of the official clients: 4 MiB of plaintext.
+pub const BLOCK_SIZE: usize = 4 * 1024 * 1024;
+
+impl ContentOptions {
+    /// A file as an official client writes it today.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            format: ContentFormat::SeipdV2,
+            block_size: BLOCK_SIZE,
+            declared: Declared::Truthful,
+            signer: RevisionSigner::Owner,
+            thumbnails: Vec::new(),
+        }
+    }
 }
 
 /// One link (`LinkDto` and its `FolderDto` or `FileDto`).
@@ -118,6 +233,23 @@ pub fn realistic_id(label: &str) -> String {
 
 /// A creation time for nodes made by the tests: 2026-11-01, after every legacy cut-off.
 const CREATE_TIME: i64 = 1_793_491_200;
+
+/// What a test file is made of.
+enum FileBody<'a> {
+    /// Declared attributes and no blocks: a file for listings.
+    Declared(&'a FileSpec),
+    Content(&'a [u8], &'a ContentOptions),
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 struct NodeSecrets {
     key: PrivateKey,
@@ -395,13 +527,37 @@ impl DriveBuilder {
         self.node(Some(parent), name, None, Damage::None)
     }
 
+    /// A file that declares `spec` but has no content blocks: for listings, not for downloads
+    /// (see [`DriveBuilder::file_with_content`]).
     pub fn file(
         &mut self,
         parent: &str,
         name: &str,
         spec: &FileSpec,
     ) -> Result<String, KeyFactoryError> {
-        self.node(Some(parent), name, Some(spec), Damage::None)
+        self.node(
+            Some(parent),
+            name,
+            Some(FileBody::Declared(spec)),
+            Damage::None,
+        )
+    }
+
+    /// A file whose active revision holds `content`, encrypted, in blocks, with its manifest,
+    /// as `options` say.
+    pub fn file_with_content(
+        &mut self,
+        parent: &str,
+        name: &str,
+        content: &[u8],
+        options: &ContentOptions,
+    ) -> Result<String, KeyFactoryError> {
+        self.node(
+            Some(parent),
+            name,
+            Some(FileBody::Content(content, options)),
+            Damage::None,
+        )
     }
 
     /// A folder (`spec` = `None`) or a file, with `damage`.
@@ -412,7 +568,7 @@ impl DriveBuilder {
         spec: Option<&FileSpec>,
         damage: Damage,
     ) -> Result<String, KeyFactoryError> {
-        self.node(Some(parent), name, spec, damage)
+        self.node(Some(parent), name, spec.map(FileBody::Declared), damage)
     }
 
     /// A file whose upload never committed: no active revision.
@@ -422,7 +578,12 @@ impl DriveBuilder {
             sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
             modification_time: "2026-11-01T10:00:00.000Z".to_owned(),
         };
-        let id = self.node(Some(parent), name, Some(&spec), Damage::None)?;
+        let id = self.node(
+            Some(parent),
+            name,
+            Some(FileBody::Declared(&spec)),
+            Damage::None,
+        )?;
         if let Some(link) = self.drive.links.iter_mut().find(|link| link.link_id == id) {
             link.state = 0;
             if let Some(file) = &mut link.file {
@@ -445,7 +606,12 @@ impl DriveBuilder {
             sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
             modification_time: "2026-11-01T10:00:00.000Z".to_owned(),
         };
-        let id = self.node(Some(parent), name, Some(&spec), Damage::None)?;
+        let id = self.node(
+            Some(parent),
+            name,
+            Some(FileBody::Declared(&spec)),
+            Damage::None,
+        )?;
         if let Some(revision) = self
             .drive
             .links
@@ -464,11 +630,166 @@ impl DriveBuilder {
         self.drive
     }
 
+    /// A file: its key packets, its revision's blocks, manifest and attributes, the way the
+    /// official clients make them (note 03 §§ 2, 4, 6).
+    fn file_node(
+        &mut self,
+        node_key: &PrivateKey,
+        body: &FileBody<'_>,
+    ) -> Result<FakeFile, KeyFactoryError> {
+        let (content, options) = match body {
+            FileBody::Declared(_) => (&[][..], ContentOptions::current()),
+            FileBody::Content(content, options) => (*content, (*options).clone()),
+        };
+        let session_key = match options.format {
+            ContentFormat::SeipdV1 => {
+                SessionKey::generate_for_seipdv1(SymmetricKeyAlgorithm::AES256, &DEFAULT_PROFILE)
+            }
+            ContentFormat::SeipdV2 => {
+                SessionKey::generate_for_seipdv2(SymmetricKeyAlgorithm::AES256, &DEFAULT_PROFILE)
+            }
+        };
+        let key_packets = Encryptor::new(DEFAULT_PROFILE.clone())
+            .with_encryption_key(node_key.as_public_key())
+            .encrypt_session_key(&session_key)
+            .map_err(failed)?;
+        // [V] the raw session key, signed by the file's own key (`driveCrypto.ts:126-134`).
+        let key_packet_signature = text(
+            Signer::new(DEFAULT_PROFILE.clone())
+                .with_signing_key(node_key)
+                .sign_detached(session_key.export_bytes().as_ref(), DataEncoding::Armored)
+                .map_err(failed)?,
+        )?;
+        let blocks: Vec<FakeBlock> = content
+            .chunks(options.block_size.max(1))
+            .zip(1_u64..)
+            .map(|(chunk, index)| {
+                // [V] a lone data packet under the content's session key, no key packet, not
+                // compressed (`driveCrypto.ts:768-794`).
+                let data = Encryptor::new(DEFAULT_PROFILE.clone())
+                    .with_session_key(&session_key)
+                    .encrypt_raw(chunk, DataEncoding::Unarmored)
+                    .map_err(failed)?;
+                Ok(FakeBlock {
+                    index,
+                    hash: BASE64.encode(sha2::Sha256::digest(&data)),
+                    data,
+                })
+            })
+            .collect::<Result<_, KeyFactoryError>>()?;
+        let thumbnails: Vec<FakeThumbnail> = options
+            .thumbnails
+            .iter()
+            .map(|kind| {
+                self.serial += 1;
+                FakeThumbnail {
+                    thumbnail_id: realistic_id(&format!("fake-thumbnail-{}", self.serial)),
+                    kind: *kind,
+                    hash: BASE64.encode(sha2::Sha256::digest(format!("thumbnail {kind}"))),
+                }
+            })
+            .collect();
+        // [V] SHA-256 of the thumbnails by type, then of the blocks by index, concatenated
+        // (`streamUploader.ts:706-714`, `RevisionWriter.cs:168,184-200`).
+        let mut sorted_thumbnails = thumbnails.clone();
+        sorted_thumbnails.sort_by_key(|thumbnail| thumbnail.kind);
+        let mut manifest = Vec::new();
+        for hash in sorted_thumbnails
+            .iter()
+            .map(|thumbnail| &thumbnail.hash)
+            .chain(blocks.iter().map(|block| &block.hash))
+        {
+            manifest.extend(BASE64.decode(hash).map_err(failed)?);
+        }
+        let (signer, signature_email) = match &options.signer {
+            RevisionSigner::Owner => (Some(self.address_key.clone()), self.email.clone()),
+            RevisionSigner::OtherUser { key, email } => (Some(key.0.clone()), email.clone()),
+            RevisionSigner::Stranger => (Some(self.stranger.clone()), self.email.clone()),
+            RevisionSigner::Nobody => (None, self.email.clone()),
+        };
+        let manifest_signature = signer
+            .as_ref()
+            .map(|signer| {
+                text(
+                    Signer::new(DEFAULT_PROFILE.clone())
+                        .with_signing_key(signer)
+                        .sign_detached(&manifest, DataEncoding::Armored)
+                        .map_err(failed)?,
+                )
+            })
+            .transpose()?;
+        let block_sizes: Vec<usize> = content
+            .chunks(options.block_size.max(1))
+            .map(<[u8]>::len)
+            .collect();
+        let attributes = match body {
+            FileBody::Declared(spec) => Some(serde_json::json!({
+                "Common": {
+                    "ModificationTime": spec.modification_time,
+                    "Size": spec.size,
+                    "BlockSizes": if spec.size == 0 { vec![] } else { vec![spec.size] },
+                    "Digests": { "SHA1": spec.sha1 },
+                }
+            })),
+            FileBody::Content(..) => {
+                let (size, sha1_of) = match options.declared {
+                    Declared::Nothing => (None, &[][..]),
+                    Declared::Truthful => (Some(content.len()), content),
+                    Declared::WrongSize => (Some(content.len() + 1), content),
+                    Declared::WrongSha1 => (Some(content.len()), &b"other bytes"[..]),
+                };
+                size.map(|size| {
+                    serde_json::json!({
+                        "Common": {
+                            "ModificationTime": "2026-11-01T10:00:00.000Z",
+                            "Size": size,
+                            "BlockSizes": block_sizes,
+                            "Digests": { "SHA1": hex(&sha1::Sha1::digest(sha1_of)) },
+                        }
+                    })
+                })
+            }
+        };
+        let xattr = attributes
+            .map(|attributes| {
+                encrypt_signed(
+                    attributes.to_string().as_bytes(),
+                    node_key,
+                    signer.as_ref().unwrap_or(&self.address_key),
+                    true,
+                )
+            })
+            .transpose()?;
+        let total_encrypted_size = match body {
+            // Roughly what OpenPGP adds; deliberately not the plaintext size.
+            FileBody::Declared(spec) => spec.size + 600,
+            FileBody::Content(..) => blocks
+                .iter()
+                .map(|block| u64::try_from(block.data.len()).unwrap_or(u64::MAX))
+                .sum(),
+        };
+        self.serial += 1;
+        Ok(FakeFile {
+            active_revision: Some(FakeRevision {
+                revision_id: realistic_id(&format!("fake-revision-{}", self.serial)),
+                xattr,
+                signature_email: Some(signature_email),
+                manifest_signature,
+                thumbnails,
+                blocks,
+            }),
+            media_type: "application/octet-stream".to_owned(),
+            total_encrypted_size,
+            content_key_packet: BASE64.encode(key_packets),
+            content_key_packet_signature: key_packet_signature,
+        })
+    }
+
     fn node(
         &mut self,
         parent: Option<&str>,
         name: &str,
-        file: Option<&FileSpec>,
+        file: Option<FileBody<'_>>,
         damage: Damage,
     ) -> Result<String, KeyFactoryError> {
         let (parent_key, parent_hash_key) = match parent {
@@ -534,33 +855,7 @@ impl DriveBuilder {
                 };
                 (Some(folder), None, Some(hash_key))
             }
-            Some(spec) => {
-                let attributes = serde_json::json!({
-                    "Common": {
-                        "ModificationTime": spec.modification_time,
-                        "Size": spec.size,
-                        "BlockSizes": if spec.size == 0 { vec![] } else { vec![spec.size] },
-                        "Digests": { "SHA1": spec.sha1 },
-                    }
-                });
-                self.serial += 1;
-                let file = FakeFile {
-                    active_revision: Some(FakeRevision {
-                        revision_id: realistic_id(&format!("fake-revision-{}", self.serial)),
-                        xattr: Some(encrypt_signed(
-                            attributes.to_string().as_bytes(),
-                            &node_key,
-                            &self.address_key,
-                            true,
-                        )?),
-                        signature_email: Some(self.email.clone()),
-                    }),
-                    media_type: "application/octet-stream".to_owned(),
-                    // Roughly what OpenPGP adds; deliberately not the plaintext size.
-                    total_encrypted_size: spec.size + 600,
-                };
-                (None, Some(file), None)
-            }
+            Some(body) => (None, Some(self.file_node(&node_key, &body)?), None),
         };
         self.drive.links.push(FakeLink {
             link_id: link_id.clone(),

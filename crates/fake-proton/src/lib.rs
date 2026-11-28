@@ -14,23 +14,25 @@
 //!
 //! See `ARCHITECTURE.md` at the repository root.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod download;
 mod drive;
 pub use drive::{
-    Damage, DriveBuilder, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare,
-    FileSpec, InspectedNode, SignatureCheck, inspect_node, realistic_id,
+    BLOCK_SIZE, ContentFormat, ContentOptions, Damage, Declared, DriveBuilder, FakeBlock,
+    FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail, FileSpec,
+    InspectedNode, RevisionSigner, SignatureCheck, inspect_node, realistic_id,
 };
 mod keys;
 mod writes;
 pub use keys::{
-    FakeAddress, FakeAddressKey, FakeUserKey, KeyFactoryError, KeyMaterial, address_key,
-    legacy_address_key, user_key,
+    FakeAddress, FakeAddressKey, FakeOtherUser, FakeUserKey, KeyFactoryError, KeyMaterial,
+    address_key, legacy_address_key, other_user, user_key,
 };
 
 /// The account served by the fake.
@@ -47,6 +49,8 @@ pub struct FakeUser {
     pub addresses: Vec<FakeAddress>,
     /// `None`: the account never opened Drive (`my-files` answers 2501).
     pub drive: Option<FakeDrive>,
+    /// Other Proton users whose public keys `core/v4/keys/all` gives.
+    pub other_users: Vec<FakeOtherUser>,
 }
 
 impl FakeUser {
@@ -84,6 +88,7 @@ impl FakeUser {
                 keys: vec![address_key],
             }],
             drive: None,
+            other_users: Vec::new(),
         };
         Ok((user, address_material))
     }
@@ -162,7 +167,19 @@ struct State {
     missing_from_batches: Vec<String>,
     log: Vec<RecordedRequest>,
     next_serial: u64,
+    /// `http://127.0.0.1:<port>/`, the host of the block URLs the fake hands out.
+    base_url: String,
+    /// Storage tokens handed out with block URLs.
+    storage_tokens: HashMap<String, download::IssuedToken>,
+    /// Block fetches received so far.
+    block_fetches: u64,
+    /// At this fetch (counted from 1), every token handed out so far expires first.
+    expire_at_fetch: Option<u64>,
+    /// At this fetch, the Drive changes first.
+    change_at_fetch: Option<(u64, DriveChange)>,
 }
+
+type DriveChange = Box<dyn FnOnce(&mut FakeDrive) + Send>;
 
 impl State {
     fn serial(&mut self) -> u64 {
@@ -213,6 +230,7 @@ impl FakeProton {
             .map(|address| address.port())
             .ok_or_else(|| StartError("not listening on an IP address".to_owned()))?;
         let server = Arc::new(server);
+        let base_url = format!("http://127.0.0.1:{port}/");
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 user,
@@ -224,6 +242,11 @@ impl FakeProton {
                 missing_from_batches: Vec::new(),
                 log: Vec::new(),
                 next_serial: 0,
+                base_url: base_url.clone(),
+                storage_tokens: HashMap::new(),
+                block_fetches: 0,
+                expire_at_fetch: None,
+                change_at_fetch: None,
             }),
             hook: Mutex::new(None),
         });
@@ -238,7 +261,7 @@ impl FakeProton {
             })
         };
         Ok(Self {
-            base_url: format!("http://127.0.0.1:{port}/"),
+            base_url,
             shared,
             server,
             worker: Some(worker),
@@ -323,6 +346,41 @@ impl FakeProton {
             .push(link_id.to_owned());
     }
 
+    /// Expires every storage token handed out so far, as 30 minutes would: the storage answers
+    /// 404 for them, and a new listing of the revision gives new ones.
+    pub fn expire_block_urls(&self) {
+        for token in self.shared.state().storage_tokens.values_mut() {
+            token.expired = true;
+        }
+    }
+
+    /// Expires every token handed out so far just before the `fetch`-th block fetch from now
+    /// (1: the next one) is answered: a download that runs past the tokens' 30 minutes.
+    pub fn expire_block_urls_at_fetch(&self, fetch: u64) {
+        let mut state = self.shared.state();
+        state.expire_at_fetch = Some(state.block_fetches + fetch);
+    }
+
+    /// Runs `change` on the Drive just before the `fetch`-th block fetch from now is answered
+    /// (and before tokens expire, if they do then): the server's state moving under a download.
+    pub fn change_drive_at_fetch(
+        &self,
+        fetch: u64,
+        change: impl FnOnce(&mut FakeDrive) + Send + 'static,
+    ) {
+        let mut state = self.shared.state();
+        let at = state.block_fetches + fetch;
+        state.change_at_fetch = Some((at, Box::new(change)));
+    }
+
+    /// Runs `change` on the Drive the fake serves, between two requests: a test alters a block,
+    /// a signature, a revision, as the server (or someone else) might.
+    pub fn change_drive(&self, change: impl FnOnce(&mut FakeDrive)) {
+        if let Some(drive) = self.shared.state().user.drive.as_mut() {
+            change(drive);
+        }
+    }
+
     /// The Drive as the fake holds it now (after the client's writes), to inspect with
     /// [`inspect_node`].
     #[must_use]
@@ -360,6 +418,8 @@ impl Drop for FakeProton {
 struct Reply {
     status: u16,
     body: Value,
+    /// Sent instead of `body`, as `application/octet-stream`: a block from the storage.
+    raw: Option<Vec<u8>>,
     headers: Vec<(&'static str, String)>,
 }
 
@@ -368,6 +428,16 @@ impl Reply {
         Self {
             status: 200,
             body,
+            raw: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn bytes(data: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            body: Value::Null,
+            raw: Some(data),
             headers: Vec::new(),
         }
     }
@@ -376,6 +446,7 @@ impl Reply {
         Self {
             status,
             body: json!({ "Code": code, "Error": message, "Details": {} }),
+            raw: None,
             headers: Vec::new(),
         }
     }
@@ -452,10 +523,14 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
 }
 
 fn respond(request: tiny_http::Request, reply: Reply) {
-    let mut response = tiny_http::Response::from_data(reply.body.to_string().into_bytes())
-        .with_status_code(tiny_http::StatusCode(reply.status));
+    let (data, content_type) = match reply.raw {
+        Some(data) => (data, "application/octet-stream"),
+        None => (reply.body.to_string().into_bytes(), "application/json"),
+    };
+    let mut response =
+        tiny_http::Response::from_data(data).with_status_code(tiny_http::StatusCode(reply.status));
     for (field, value) in
-        std::iter::once(("Content-Type", "application/json".to_owned())).chain(reply.headers)
+        std::iter::once(("Content-Type", content_type.to_owned())).chain(reply.headers)
     {
         if let Ok(header) = tiny_http::Header::from_bytes(field.as_bytes(), value.as_bytes()) {
             response.add_header(header);
@@ -518,6 +593,39 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             Ok(()) => addresses(state),
             Err(reply) => reply,
         },
+        ("GET", path) if path.split('?').next() == Some("core/v4/keys/all") => {
+            match authenticate(state, request) {
+                Ok(()) => download::public_keys(
+                    &state.user.other_users,
+                    path.split_once('?').map_or("", |(_, query)| query),
+                ),
+                Err(reply) => reply,
+            }
+        }
+        // [S] The storage is reached with the session's headers, as the Go clients do; the
+        // token, not the session, is what opens the block.
+        ("GET", download::STORAGE_PATH) => {
+            state.block_fetches += 1;
+            if state
+                .change_at_fetch
+                .as_ref()
+                .is_some_and(|(at, _)| *at == state.block_fetches)
+                && let Some((_, change)) = state.change_at_fetch.take()
+                && let Some(drive) = state.user.drive.as_mut()
+            {
+                change(drive);
+            }
+            if state.expire_at_fetch == Some(state.block_fetches) {
+                for token in state.storage_tokens.values_mut() {
+                    token.expired = true;
+                }
+            }
+            download::storage(
+                state.user.drive.as_ref(),
+                &state.storage_tokens,
+                request.header("pm-storage-token"),
+            )
+        }
         (method, path) if path.starts_with("drive/") => match authenticate(state, request) {
             Ok(()) => drive_route(state, method, path, &request.body),
             Err(reply) => reply,
@@ -533,6 +641,42 @@ fn not_exists() -> Reply {
 
 fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Reply {
     let serial = state.serial();
+    {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let segments: Vec<&str> = path.split('/').collect();
+        if let (
+            "GET",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "files",
+                link,
+                "revisions",
+                revision,
+            ],
+        ) = (method, segments.as_slice())
+        {
+            let State {
+                user,
+                storage_tokens,
+                base_url,
+                ..
+            } = state;
+            return match &user.drive {
+                Some(drive) if drive.volume_id == *volume => download::revision(
+                    drive,
+                    storage_tokens,
+                    base_url,
+                    serial,
+                    (link, revision),
+                    query,
+                ),
+                _ => not_exists(),
+            };
+        }
+    }
     let emails: Vec<String> = state
         .user
         .addresses
@@ -747,6 +891,9 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
         "File": link.file.as_ref().map(|file| json!({
             "MediaType": file.media_type,
             "TotalEncryptedSize": file.total_encrypted_size,
+            // [O] both strings on the real files (ticket 004).
+            "ContentKeyPacket": file.content_key_packet,
+            "ContentKeyPacketSignature": file.content_key_packet_signature,
             "ActiveRevision": file.active_revision.as_ref().map(|revision| json!({
                 "RevisionID": revision.revision_id,
                 "CreateTime": link.create_time,
@@ -755,6 +902,8 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
                 "XAttr": revision.xattr,
                 "Thumbnails": [],
                 "SignatureEmail": revision.signature_email,
+                // [O] a string on the real files (ticket 004).
+                "ManifestSignature": revision.manifest_signature,
                 // [O] present on real files (ticket 004).
                 "Photo": null,
                 "IsImported": false,

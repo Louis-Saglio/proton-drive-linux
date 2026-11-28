@@ -850,9 +850,11 @@ dependencies = [
 name = "fake-proton"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hmac",
  "proton-rpgp",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tiny_http",
 ]
@@ -1415,7 +1417,9 @@ dependencies = [
  "clap",
  "fake-proton",
  "pdrive-proton",
+ "rustix",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1434,6 +1438,7 @@ dependencies = [
  "proton-srp",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",

@@ -14,6 +14,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Mutex;
+
+mod download;
+pub use download::{DeclaredCheck, DownloadError, DownloadReport, FetchPublicKeysError};
 
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +133,12 @@ impl Sha1Digest {
     #[must_use]
     pub fn bytes(&self) -> &[u8; 20] {
         &self.0
+    }
+
+    /// The SHA-1 of bytes pdrive hashed itself (a download, a local file).
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 20]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -553,6 +563,12 @@ struct RawFolder {
 struct RawFile {
     #[serde(default)]
     active_revision: Option<RawRevision>,
+    /// Base64 of the key packets that carry the content's session key, encrypted to the file's
+    /// own key; the same for every revision (note 03 § 2).
+    #[serde(default)]
+    content_key_packet: Option<String>,
+    #[serde(default)]
+    content_key_packet_signature: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -610,6 +626,17 @@ fn decode_node(
     account: &AccountKeys,
     now: ServerTime,
 ) -> Result<ListedNode, UnexpectedLink> {
+    decode_node_keeping_file_key(raw, parent_key, account, now).map(|(listed, _)| listed)
+}
+
+/// [`decode_node`], and for a file whose key unlocked, that key: what opens its content. Kept
+/// only by the download, which decodes the file afresh just before reading it.
+fn decode_node_keeping_file_key(
+    raw: RawLinkDetails,
+    parent_key: &UnlockedPrivateKey,
+    account: &AccountKeys,
+    now: ServerTime,
+) -> Result<(ListedNode, Option<UnlockedPrivateKey>), UnexpectedLink> {
     let RawLinkDetails { link, folder, file } = raw;
     let (kind, folder, revision) = match (link.kind, folder, file) {
         (1, Some(folder), _) => (NodeKind::Folder, Some(folder), None),
@@ -761,7 +788,7 @@ fn decode_node(
         }),
     };
 
-    let (node_key_status, folder) = match (node_key, hash_key) {
+    let (node_key_status, folder, file_key) = match (node_key, hash_key) {
         (Ok(key), Some(hash_key)) => (
             Ok(()),
             Some(UnlockedFolder {
@@ -769,25 +796,30 @@ fn decode_node(
                 key,
                 hash_key,
             }),
+            None,
         ),
-        (Ok(_), None) => (Ok(()), None),
-        (Err(error), _) => (Err(error), None),
+        // Only a folder has a hash key: this is a file.
+        (Ok(key), None) => (Ok(()), None, Some(key)),
+        (Err(error), _) => (Err(error), None, None),
     };
-    Ok(ListedNode {
-        node: RemoteNode {
-            link_id: link.link_id,
-            parent: link.parent_link_id,
-            kind,
-            state,
-            name,
-            name_hash: present(link.name_hash).map(NameHash::from_server),
-            revision: revision.map(|revision| revision.revision_id),
-            attributes,
-            node_key: node_key_status,
-            signatures,
+    Ok((
+        ListedNode {
+            node: RemoteNode {
+                link_id: link.link_id,
+                parent: link.parent_link_id,
+                kind,
+                state,
+                name,
+                name_hash: present(link.name_hash).map(NameHash::from_server),
+                revision: revision.map(|revision| revision.revision_id),
+                attributes,
+                node_key: node_key_status,
+                signatures,
+            },
+            folder,
         },
-        folder,
-    })
+        file_key,
+    ))
 }
 
 // ----- Bootstrap (note 02 § 5.1) -----
@@ -1884,6 +1916,9 @@ pub struct DriveClient<'a> {
     account: &'a AccountKeys,
     my_files: &'a MyFiles,
     sandbox: Sandbox,
+    /// Public keys of other Proton users (`core/v4/keys/all`), by e-mail as written in the
+    /// signature fields: the signers of files in shared folders, fetched once.
+    other_users_keys: Mutex<HashMap<String, Vec<PublicKey>>>,
 }
 
 impl<'a> DriveClient<'a> {
@@ -1899,6 +1934,7 @@ impl<'a> DriveClient<'a> {
             account,
             my_files,
             sandbox,
+            other_users_keys: Mutex::new(HashMap::new()),
         }
     }
 

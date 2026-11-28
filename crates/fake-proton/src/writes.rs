@@ -22,6 +22,7 @@ fn already_exists(conflict: &str) -> Reply {
             "Error": "A file or folder with that name already exists",
             "Details": { "ConflictLinkID": conflict },
         }),
+        raw: None,
         headers: Vec::new(),
     }
 }

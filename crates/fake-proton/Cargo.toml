@@ -20,6 +20,10 @@ proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3
 # of pdrive-proton. Same versions as already in the tree via rPGP.
 hmac = "0.12"
 sha2 = "0.10"
+# Content of the test files: base64 of key packets and block hashes, the SHA-1 their extended
+# attributes declare. Same versions as already in the tree.
+base64 = "0.22"
+sha1 = "0.10"
 
 [lints]
 workspace = true

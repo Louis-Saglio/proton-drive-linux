@@ -34,3 +34,17 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
 ## Fichiers concernés
 
 `crates/pdrive/tests/scale.rs`, `crates/fake-proton/src/`, modules concernés par les corrections.
+
+## Hérité du ticket 006
+
+- Le test rapide de la borne de mémoire d'un téléchargement de 64 Mio existe déjà
+  (`crates/proton/tests/download_memory.rs`, seul dans son binaire, pic de RSS remis à zéro par
+  `/proc/self/clear_refs`) : ≈ 25 Mio mesurés pour 16, 64 et 160 Mio, faux serveur compris, borne
+  à 32 Mio.
+- Le téléchargement est séquentiel (un bloc à la fois, URLs listées d'avance par pages de 10) :
+  le parallélisme (deux blocs en vol par transfert, ARCHITECTURE § 4.5) reste à faire ici, en
+  gardant l'ordre d'écriture et la vérification de chaque bloc contre le manifeste avant écriture.
+- Pour un fichier de plusieurs Gio, le listing complet est tenu en mémoire (≈ 1 Kio par bloc avec
+  URL et jeton, soit ≈ 1,3 Mio pour 5 Gio) et les URLs listées au début expirent au bout de
+  30 min : elles sont renouvelées bloc par bloc (relisting de la page), ce qui suffit mais coûte
+  une requête par page à chaque expiration.

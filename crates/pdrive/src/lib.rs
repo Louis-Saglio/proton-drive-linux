@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use pdrive_proton::account::{
@@ -18,13 +18,16 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, CreateFolderError, DisplayPath, DriveClient, ListFolderError, ListedNode,
-    MAX_NODES_PER_BATCH, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
-    ResolvePathError, Resolved, SignedPart, create_test_folder, list_folder, open_my_files,
-    resolve_path,
+    BatchOutcome, CreateFolderError, DeclaredCheck, DisplayPath, DownloadError, DriveClient,
+    ListFolderError, ListedNode, MAX_NODES_PER_BATCH, MyFiles, NewName, NodeKind, NodeState,
+    OpenMyFilesError, RemoteNode, ResolvePathError, Resolved, SignedPart, create_test_folder,
+    list_folder, open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
+
+mod local;
+use local::PartFile;
 
 /// What the process should report to its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +116,20 @@ enum Command {
         source: String,
         destination: String,
     },
+    /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
+    /// its name; never over an existing file. With an imported session, only from inside
+    /// /proton-drive-linux-tests.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Get {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        /// The file, from the root of "My files": `/Documents/report.pdf`.
+        source: String,
+        /// Where to write it: a new file, or a folder to put it in under its own name.
+        destination: PathBuf,
+    },
     /// Move files or folders of "My files" to Proton Drive's trash, from which the web app
     /// restores them; nothing is ever deleted for good. With an imported session, only inside
     /// /proton-drive-linux-tests.
@@ -172,6 +189,18 @@ pub fn run(
             source,
             destination,
         } => mv(
+            session_file,
+            &source,
+            &destination,
+            environment,
+            stdout,
+            stderr,
+        ),
+        Command::Get {
+            session_file,
+            source,
+            destination,
+        } => get(
             session_file,
             &source,
             &destination,
@@ -555,6 +584,112 @@ fn mv(
         }
         Err(message) => fail(stderr, &format!("Error: {source}: {message}")),
     }
+}
+
+const NO_TEST_FOLDER_TO_READ: &str = "Error: /proton-drive-linux-tests does not exist. With an \
+                                      imported session, pdrive only downloads files from that \
+                                      folder.";
+
+fn get(
+    session_file: Option<PathBuf>,
+    source: &str,
+    destination: &Path,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let Some(source) = parse_path(source, stderr)? else {
+        return Ok(Exit::Usage);
+    };
+    let Some((parent_path, name)) = source.split_last() else {
+        writeln!(stderr, "Error: / is a folder").map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    };
+    // Like cp(1): into a folder that exists, under the file's own name.
+    let target = if destination.is_dir() {
+        destination.join(name)
+    } else {
+        destination.to_path_buf()
+    };
+    // Checked again, atomically, when the download takes its name; this only spares a useless
+    // download.
+    if target.symlink_metadata().is_ok() {
+        return fail(
+            stderr,
+            &format!("Error: {} already exists", target.display()),
+        );
+    }
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(Some(test_folder)) => test_folder,
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER_TO_READ),
+        Err(message) => return fail(stderr, &message),
+    };
+    let parent = match folder_at(&remote, &parent_path) {
+        Ok(parent) => parent,
+        Err(message) => return fail(stderr, &message),
+    };
+    let file = match resolve_path(&remote.client, &remote.account, &remote.my_files, &source) {
+        Ok(resolved) if resolved.node().kind == NodeKind::Folder => {
+            return fail(stderr, &format!("Error: {source} is a folder"));
+        }
+        Ok(resolved) => resolved.node().clone(),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let Some(folder) = parent.folder() else {
+        return fail(stderr, &format!("Error: {parent_path}: not a folder"));
+    };
+    let mut part = match PartFile::create(&target) {
+        Ok(part) => part,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let report = match sandboxed(&remote, &test_folder).download(&file, folder, part.writer()) {
+        Ok(report) => report,
+        Err(error) => {
+            part.discard();
+            let message = match error {
+                DownloadError::Request(RequestError::SessionExpired) => SIGNED_OUT.to_owned(),
+                error => format!("Error: {source}: {error}; nothing was written"),
+            };
+            return fail(stderr, &message);
+        }
+    };
+    if let Err(error) = part.publish() {
+        return fail(stderr, &format!("Error: {error}"));
+    }
+    writeln!(
+        stdout,
+        "Downloaded {source} to {} ({})",
+        target.display(),
+        format_bytes(report.size.get())
+    )
+    .map_err(RunError::Output)?;
+    if report.declared_size != DeclaredCheck::Matched
+        || report.declared_sha1 != DeclaredCheck::Matched
+    {
+        writeln!(
+            stderr,
+            "Warning: Proton has no size or SHA-1 for this file; it was checked against its \
+             signed block list only"
+        )
+        .map_err(RunError::Output)?;
+    }
+    if report.content_key_signature != VerificationResult::Valid {
+        let state = match report.content_key_signature {
+            VerificationResult::Valid | VerificationResult::Invalid => "invalid",
+            VerificationResult::NotSigned => "missing",
+            VerificationResult::NoKey => "by an unknown key",
+        };
+        writeln!(
+            stderr,
+            "Warning: the signature of the file's content key is {state}"
+        )
+        .map_err(RunError::Output)?;
+    }
+    Ok(Exit::Success)
 }
 
 fn rm(

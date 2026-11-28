@@ -11,6 +11,12 @@ pdrive-proton = { path = "../proton" }
 # Une quinzaine de sous-commandes à terme : aide, erreurs d'usage et options cohérentes sans
 # analyseur maison.
 clap = { version = "4", features = ["derive"] }
+# `renameat2(RENAME_NOREPLACE)` without `unsafe` on our side: a download is published under its
+# name only if nothing has taken that name meanwhile, atomically (the standard library's
+# `rename` replaces). Already in the tree through `tempfile`, same version.
+rustix = { version = "1", features = ["fs"] }
+# A type of error per fallible function without writing `Display` by hand.
+thiserror = "2"
 
 [dev-dependencies]
 # Faux serveur Proton pour les tests de bout en bout du binaire.

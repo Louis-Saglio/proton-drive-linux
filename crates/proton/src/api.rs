@@ -92,6 +92,100 @@ impl ApiBase {
     }
 }
 
+/// The storage URL of one block (`BareURL` of a revision listing), checked before anything is
+/// sent there: the request carries the session's tokens, so it may only go to Proton's storage
+/// over HTTPS (`*.proton.me`), or to the fake server on the loopback interface in tests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BlockUrl(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockUrlRefused {
+    #[error("a block URL must be https://<host>.proton.me/…; refused before sending")]
+    NotProtonStorage,
+    #[error("a block URL must be on the fake server of the tests; refused before sending")]
+    NotLoopback,
+    #[error("the block URL contains characters pdrive does not send; refused before sending")]
+    Characters,
+}
+
+/// Characters of a path and query string that no URL parser reads otherwise than we do: printable
+/// ASCII, without `\` (some parsers take it for `/`), `#` (a fragment) or space.
+fn is_plain_url_text(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
+}
+
+impl BlockUrl {
+    pub(crate) fn parse(text: &str, base: &ApiBase) -> Result<Self, BlockUrlRefused> {
+        if !is_plain_url_text(text) {
+            return Err(BlockUrlRefused::Characters);
+        }
+        match base.target {
+            Target::Production => {
+                let rest = text
+                    .strip_prefix("https://")
+                    .ok_or(BlockUrlRefused::NotProtonStorage)?;
+                let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+                let (host, _) = rest.split_at(authority_end);
+                // Only lowercase labels: no user information, no port, no IP address.
+                let plain_host = !host.is_empty()
+                    && host.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'.' | b'-')
+                    })
+                    && !host.contains("..");
+                if plain_host && host.ends_with(".proton.me") {
+                    Ok(Self(text.to_owned()))
+                } else {
+                    Err(BlockUrlRefused::NotProtonStorage)
+                }
+            }
+            Target::Loopback => match text.strip_prefix(base.url.as_str()) {
+                Some(path) if !path.is_empty() => Ok(Self(text.to_owned())),
+                _ => Err(BlockUrlRefused::NotLoopback),
+            },
+        }
+    }
+}
+
+impl fmt::Debug for BlockUrl {
+    // The URL names a block of the user's file; harmless but noisy, and kept out of logs.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BlockUrl(..)")
+    }
+}
+
+/// The `Token` that comes with a block URL (`pm-storage-token`): it grants access to that block
+/// for 30 minutes (note 03 § 13), so it is a credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StorageToken(zeroize::Zeroizing<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a storage token must be printable ASCII; refused before sending")]
+pub struct StorageTokenRefused;
+
+impl StorageToken {
+    pub(crate) fn new(token: String) -> Result<Self, StorageTokenRefused> {
+        if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            Ok(Self(zeroize::Zeroizing::new(token)))
+        } else {
+            Err(StorageTokenRefused)
+        }
+    }
+}
+
+impl fmt::Debug for StorageToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("StorageToken(<redacted>)")
+    }
+}
+
+/// Largest block body accepted from the storage. The API declares 5 300 000 bytes as the largest
+/// encrypted block (`BlockMaxSizeInBytes`, note 03 § 13); the margin keeps a slightly larger
+/// block of an old client readable, while a broken server still cannot exhaust memory.
+pub const MAX_BLOCK_BYTES: u64 = 6 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -121,19 +215,74 @@ pub enum Effect {
     Writes,
 }
 
-/// A query parameter pdrive may send. Values are always opaque identifiers.
+/// A query parameter pdrive may send. Each one has its own rule for values (see
+/// [`QueryName::accepts`]), and every value is percent-encoded but for the unreserved characters
+/// of RFC 3986, so that no value can ever add a parameter or end the query string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryName {
     /// Pagination of `folders/{id}/children`: the last `LinkID` of the previous page.
     AnchorId,
+    /// Pagination of a revision's blocks: how many per page (note 03 § 10.1).
+    PageSize,
+    /// Pagination of a revision's blocks: index of the first block of the page, from 1.
+    FromBlockIndex,
+    /// `core/v4/keys/all`: whose public keys.
+    Email,
+    /// `core/v4/keys/all`: only Proton addresses, never keys published by others (always `1`,
+    /// like the SDK, `accountApi.ts:248-267`).
+    InternalOnly,
 }
+
+/// Longest e-mail address accepted as a query value (RFC 5321 § 4.5.3.1.3).
+const MAX_EMAIL_LENGTH: usize = 254;
 
 impl QueryName {
     fn as_str(self) -> &'static str {
         match self {
             Self::AnchorId => "AnchorID",
+            Self::PageSize => "PageSize",
+            Self::FromBlockIndex => "FromBlockIndex",
+            Self::Email => "Email",
+            Self::InternalOnly => "InternalOnly",
         }
     }
+
+    fn accepts(self, value: &str) -> bool {
+        let is_count = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 9
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && !value.starts_with('0')
+        };
+        match self {
+            Self::AnchorId => crate::ids::is_opaque_id(value),
+            Self::PageSize | Self::FromBlockIndex => is_count(value),
+            Self::Email => {
+                !value.is_empty()
+                    && value.len() <= MAX_EMAIL_LENGTH
+                    && value.contains('@')
+                    && !value
+                        .chars()
+                        .any(|character| character.is_control() || character.is_whitespace())
+            }
+            Self::InternalOnly => value == "1",
+        }
+    }
+}
+
+/// Percent-encoding of everything but the unreserved characters (RFC 3986 § 2.3).
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            // Writing to a String cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// The segment of a route template that stands for one opaque identifier.
@@ -176,7 +325,14 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
     allowed(Method::Get, "core/v4/users", Effect::ReadOnly, &[]),
     allowed(Method::Get, "core/v4/addresses", Effect::ReadOnly, &[]),
     allowed(Method::Get, "core/v4/keys/salts", Effect::ReadOnly, &[]),
-    allowed(Method::Get, "core/v4/keys/all", Effect::ReadOnly, &[]),
+    // Public keys of another Proton user, to check what they signed (a collaborator's file in a
+    // shared folder).
+    allowed(
+        Method::Get,
+        "core/v4/keys/all",
+        Effect::ReadOnly,
+        &[QueryName::Email, QueryName::InternalOnly],
+    ),
     // Bootstrap: volume, root share and root folder of "My files" (note 02 § 5.1).
     allowed(
         Method::Get,
@@ -198,6 +354,13 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         "drive/v2/volumes/{id}/links",
         Effect::ReadOnly,
         &[],
+    ),
+    // A revision and a page of its blocks, with their storage URLs (note 03 § 10.1).
+    allowed(
+        Method::Get,
+        "drive/v2/volumes/{id}/files/{id}/revisions/{id}",
+        Effect::ReadOnly,
+        &[QueryName::PageSize, QueryName::FromBlockIndex],
     ),
     // Metadata writes (note 02 § 9), each sent once and never replayed. There is deliberately no
     // route for permanent deletion (`trash/delete_multiple`, `delete_multiple`, `remove-mine`)
@@ -265,7 +428,7 @@ pub enum QueryRefused {
         path: String,
         name: QueryName,
     },
-    #[error("the value of `{}` is not an opaque identifier; refused before sending", .name.as_str())]
+    #[error("the value of `{}` is not acceptable for it; refused before sending", .name.as_str())]
     InvalidValue { name: QueryName },
 }
 
@@ -295,8 +458,7 @@ impl Route {
         }
     }
 
-    /// Adds a query parameter, if the route takes it; `value` must be an opaque identifier, so
-    /// that nothing but that one parameter can ever reach the query string.
+    /// Adds a query parameter, if the route takes it and `value` follows the parameter's rule.
     pub fn with_query(mut self, name: QueryName, value: &str) -> Result<Self, QueryRefused> {
         if !self.allowed_query.contains(&name) {
             return Err(QueryRefused::NotAllowed {
@@ -312,7 +474,7 @@ impl Route {
                 name,
             });
         }
-        if !crate::ids::is_opaque_id(value) {
+        if !name.accepts(value) {
             return Err(QueryRefused::InvalidValue { name });
         }
         self.query.push((name, value.to_owned()));
@@ -353,9 +515,9 @@ impl Route {
             target.push(if index == 0 { '?' } else { '&' });
             target.push_str(name.as_str());
             target.push('=');
-            // `=` (base64 padding) is the only character of an opaque identifier that is not
-            // unreserved in a URL; encoded as browsers do, so no parser can mistake it.
-            target.push_str(&value.replace('=', "%3D"));
+            // In an opaque identifier, only `=` (base64 padding) gets encoded, as `%3D`, the
+            // form the real server was seen to accept (ticket 004).
+            target.push_str(&percent_encode(value));
         }
         target
     }
@@ -685,10 +847,29 @@ impl ApiClient {
         body: Option<&[u8]>,
         auth: Auth<'_>,
     ) -> Result<Vec<u8>, SendError> {
-        let retryable = route.effect == Effect::ReadOnly;
+        self.send_request(Request::Api { route, body }, auth)
+    }
+
+    /// Downloads one encrypted block from the storage (`GET {BareURL}` with `pm-storage-token`,
+    /// note 03 § 10.2) and returns its raw bytes. Retried like a read; an expired token is a
+    /// 404, which is not retried: the caller asks for a new URL.
+    pub(crate) fn fetch_block(
+        &self,
+        url: &BlockUrl,
+        token: &StorageToken,
+        auth: Auth<'_>,
+    ) -> Result<Vec<u8>, SendError> {
+        self.send_request(Request::Block { url, token }, auth)
+    }
+
+    fn send_request(&self, request: Request<'_>, auth: Auth<'_>) -> Result<Vec<u8>, SendError> {
+        let retryable = match request {
+            Request::Api { route, .. } => route.effect == Effect::ReadOnly,
+            Request::Block { .. } => true,
+        };
         let mut attempt: u32 = 1;
         loop {
-            let outcome = self.attempt(route, body, auth);
+            let outcome = self.attempt(request, auth);
             let wait = if retryable && attempt < self.policy.max_attempts.get() {
                 retry_delay(
                     &self.policy,
@@ -724,7 +905,7 @@ impl ApiClient {
         }
     }
 
-    fn attempt(&self, route: &Route, body: Option<&[u8]>, auth: Auth<'_>) -> Outcome {
+    fn attempt(&self, request: Request<'_>, auth: Auth<'_>) -> Outcome {
         // The limiter only holds plain numbers, so a panic elsewhere cannot have left it
         // half-updated: recovering from poisoning is sound.
         let wait = self
@@ -735,12 +916,19 @@ impl ApiClient {
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
-        let url = format!("{}{}", self.base.url, route.target());
-        let sent = match route.method {
-            Method::Get => with_headers(self.agent.get(&url), auth).call(),
-            Method::Delete => with_headers(self.agent.delete(&url), auth).call(),
-            Method::Post => send_with_body(with_headers(self.agent.post(&url), auth), body),
-            Method::Put => send_with_body(with_headers(self.agent.put(&url), auth), body),
+        let sent = match request {
+            Request::Api { route, body } => {
+                let url = format!("{}{}", self.base.url, route.target());
+                match route.method {
+                    Method::Get => with_headers(self.agent.get(&url), auth).call(),
+                    Method::Delete => with_headers(self.agent.delete(&url), auth).call(),
+                    Method::Post => send_with_body(with_headers(self.agent.post(&url), auth), body),
+                    Method::Put => send_with_body(with_headers(self.agent.put(&url), auth), body),
+                }
+            }
+            Request::Block { url, token } => with_headers(self.agent.get(&url.0), auth)
+                .header("pm-storage-token", token.0.as_str())
+                .call(),
         };
         let mut response = match sent {
             Ok(response) => response,
@@ -754,20 +942,46 @@ impl ApiClient {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
         };
-        if let Some(seconds) = header("date").as_deref().and_then(parse_http_date) {
+        // The storage is another service, on other hosts: only the API's clock is the reference.
+        if let Request::Api { .. } = request
+            && let Some(seconds) = header("date").as_deref().and_then(parse_http_date)
+        {
             self.latest_server_time
                 .fetch_max(seconds, Ordering::Relaxed);
         }
         let retry_after = header("retry-after").as_deref().and_then(parse_retry_after);
-        let bytes = match response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BYTES)
-            .read_to_vec()
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return Outcome::Transport(error),
+        let limit = match request {
+            Request::Api { .. } => MAX_RESPONSE_BYTES,
+            Request::Block { .. } => MAX_BLOCK_BYTES,
         };
+        // Reserved from the announced length, so that a 4 MiB block is not copied into 8 MiB
+        // of doubling buffers while it arrives; never beyond the limit, whatever is announced.
+        let capacity = response
+            .body()
+            .content_length()
+            .filter(|length| *length <= limit)
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(capacity);
+        if let Err(error) = std::io::Read::read_to_end(
+            &mut response.body_mut().with_config().limit(limit).reader(),
+            &mut bytes,
+        ) {
+            return Outcome::Transport(ureq::Error::from(error));
+        }
+        if let Request::Block { .. } = request {
+            // A block is raw bytes; only a failure may carry a Proton envelope.
+            if (200..300).contains(&status) {
+                return Outcome::Success(bytes);
+            }
+            return match decode_envelope(status, &bytes) {
+                Envelope::Failure(failure) => Outcome::Failure {
+                    failure,
+                    retry_after,
+                },
+                Envelope::Success | Envelope::Unreadable => Outcome::Unreadable { status },
+            };
+        }
         match decode_envelope(status, &bytes) {
             Envelope::Success => Outcome::Success(bytes),
             Envelope::Failure(failure) => Outcome::Failure {
@@ -777,6 +991,19 @@ impl ApiClient {
             Envelope::Unreadable => Outcome::Unreadable { status },
         }
     }
+}
+
+/// What one request is: a call to the API, or the download of a block from the storage.
+#[derive(Clone, Copy)]
+enum Request<'a> {
+    Api {
+        route: &'a Route,
+        body: Option<&'a [u8]>,
+    },
+    Block {
+        url: &'a BlockUrl,
+        token: &'a StorageToken,
+    },
 }
 
 fn with_headers<B>(builder: ureq::RequestBuilder<B>, auth: Auth<'_>) -> ureq::RequestBuilder<B> {
@@ -1122,6 +1349,119 @@ mod tests {
             Route::USERS.with_query(QueryName::AnchorId, "x"),
             Err(QueryRefused::NotAllowed { .. })
         ));
+    }
+
+    #[test]
+    fn block_pages_and_key_lookups_take_only_their_own_parameters() {
+        let revision =
+            Route::new(Method::Get, "drive/v2/volumes/v==/files/l==/revisions/r==").unwrap();
+        assert_eq!(revision.effect(), Effect::ReadOnly);
+        let paged = revision
+            .clone()
+            .with_query(QueryName::PageSize, "10")
+            .unwrap()
+            .with_query(QueryName::FromBlockIndex, "11")
+            .unwrap();
+        assert_eq!(
+            paged.target(),
+            "drive/v2/volumes/v==/files/l==/revisions/r==?PageSize=10&FromBlockIndex=11"
+        );
+        for value in ["", "0", "01", "-1", "1.5", "1&x=2", "1234567890"] {
+            assert!(
+                revision
+                    .clone()
+                    .with_query(QueryName::FromBlockIndex, value)
+                    .is_err(),
+                "{value:?}"
+            );
+        }
+        assert!(
+            revision
+                .clone()
+                .with_query(QueryName::AnchorId, "x")
+                .is_err()
+        );
+        assert!(revision.with_query(QueryName::Email, "a@b.c").is_err());
+
+        let keys = Route::new(Method::Get, "core/v4/keys/all")
+            .unwrap()
+            .with_query(QueryName::Email, "jo+drive@proton.me")
+            .unwrap()
+            .with_query(QueryName::InternalOnly, "1")
+            .unwrap();
+        // Every reserved character is encoded: `+` would otherwise read as a space.
+        assert_eq!(
+            keys.target(),
+            "core/v4/keys/all?Email=jo%2Bdrive%40proton.me&InternalOnly=1"
+        );
+        let keys = Route::new(Method::Get, "core/v4/keys/all").unwrap();
+        for (name, value) in [
+            (QueryName::Email, "no-at-sign"),
+            (QueryName::Email, "a b@c"),
+            (QueryName::Email, "a@c\r\nX-Header: 1"),
+            (QueryName::Email, ""),
+            (QueryName::InternalOnly, "0"),
+        ] {
+            assert!(
+                matches!(
+                    keys.clone().with_query(name, value),
+                    Err(QueryRefused::InvalidValue { .. })
+                ),
+                "{value:?}"
+            );
+        }
+        let encoded = Route::new(Method::Get, "core/v4/keys/all")
+            .unwrap()
+            .with_query(QueryName::Email, "a&InternalOnly=0@x")
+            .unwrap();
+        assert_eq!(
+            encoded.target(),
+            "core/v4/keys/all?Email=a%26InternalOnly%3D0%40x"
+        );
+    }
+
+    #[test]
+    fn block_urls_go_only_to_proton_storage_over_https() {
+        let production = ApiBase::production();
+        for good in [
+            "https://fra-storage.proton.me/storage/blocks",
+            "https://storage.proton.me/storage/blocks?x=1",
+            "https://storage.proton.me",
+        ] {
+            assert!(BlockUrl::parse(good, &production).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://storage.proton.me/storage/blocks",
+            "https://storage.proton.me.evil.example/blocks",
+            "https://evil.example/storage.proton.me/",
+            "https://evilproton.me/blocks",
+            "https://proton.me@evil.example/blocks",
+            "https://evil.example?.proton.me",
+            "https://storage.proton.me:8443/blocks",
+            "https://STORAGE.proton.me/blocks",
+            "https://storage..proton.me/blocks",
+            "https://storage.proton.me\\@evil.example/",
+            "https://storage.proton.me/a b",
+            "https://storage.proton.me/#x",
+            "https://127.0.0.1/",
+            "",
+        ] {
+            assert!(BlockUrl::parse(bad, &production).is_err(), "{bad}");
+        }
+        let loopback = ApiBase::loopback("http://127.0.0.1:8080/").unwrap();
+        assert!(BlockUrl::parse("http://127.0.0.1:8080/storage/blocks/b1", &loopback).is_ok());
+        for bad in [
+            "http://127.0.0.1:8081/storage/blocks/b1",
+            "http://127.0.0.1:8080/",
+            "https://storage.proton.me/storage/blocks",
+        ] {
+            assert!(BlockUrl::parse(bad, &loopback).is_err(), "{bad}");
+        }
+        assert!(StorageToken::new("abc".to_owned()).is_ok());
+        assert!(StorageToken::new("a\r\nb".to_owned()).is_err());
+        assert!(StorageToken::new(String::new()).is_err());
+        let token = StorageToken::new("secret-token".to_owned()).unwrap();
+        assert!(!format!("{token:?}").contains("secret"));
     }
 
     #[test]

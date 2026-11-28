@@ -72,3 +72,28 @@ Nouvelle révision d'un fichier existant (008), miniatures, chemin « petit fich
   refusés, armures, e-mails du compte, unicité des `Hash` y compris brouillons) et
   `fake_proton::inspect_node` relit un nœud avec `proton_rpgp` seul : l'étendre au paquet de clé
   de contenu et aux xattr de révision.
+
+## Hérité du ticket 006
+
+- Le téléchargement vérifié existe (`DriveClient::download`, `crates/proton/src/drive/download.rs`)
+  et sert d'oracle à l'aller-retour `put` puis `get` : il exige un manifeste signé valide
+  (miniatures triées par type puis blocs par indice), des indices consécutifs depuis 1, et compare
+  taille et SHA-1 aux xattr. Ce que l'envoi écrit doit passer par lui sans avertissement
+  (`DownloadReport` : `declared_size`/`declared_sha1` = `Matched`, `content_key_signature` =
+  `Valid`).
+- Côté crypto, seules les opérations de lecture existent (`decrypt_content_key`,
+  `verify_content_key`, `decrypt_block`). Les appels `proton-rpgp` de l'écriture sont déjà
+  exercés par la fabrique du faux serveur (`fake-proton/src/drive.rs`, `file_node`) :
+  `SessionKey::generate_for_seipdv2(AES256, …)`, `Encryptor::encrypt_session_key` (PKESK v6 même
+  vers une clé v4), signature détachée de `export_bytes()` par la clé du fichier,
+  `Encryptor::with_session_key(..).encrypt_raw(bloc, Unarmored)` (paquet de données seul).
+- Le faux serveur sert déjà la lecture (`GET …/revisions/{r}` paginé, `storage/blocks` avec
+  `pm-storage-token`, 404 sur jeton expiré) ; l'envoi y ajoute `POST drive/blocks`, le `POST`
+  multipart vers le stockage et la validation, et doit remplir les mêmes `FakeRevision.blocks`
+  (condensat = SHA-256 calculé par le serveur à la réception) pour que `get` relise ce que `put`
+  a écrit. `FakeProton::change_drive` et `change_drive_at_fetch` permettent les injections.
+- Mémoire : le test `crates/proton/tests/download_memory.rs` (pic de RSS remis à zéro par
+  `/proc/self/clear_refs`, seul dans son binaire) sert de modèle pour la borne de l'envoi ; le
+  téléchargement mesure ≈ 25 Mio, faux serveur compris.
+- Garde du stockage : `api::BlockUrl` (HTTPS `*.proton.me`, ou la base du faux serveur) vaut aussi
+  pour les URLs d'envoi.

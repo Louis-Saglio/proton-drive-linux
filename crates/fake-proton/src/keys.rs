@@ -44,7 +44,34 @@ pub struct FakeAddress {
 }
 
 /// An unlocked key the test keeps to make further keys (encrypt a token to it, sign with it).
+#[derive(Clone)]
 pub struct KeyMaterial(pub(crate) PrivateKey);
+
+/// Another Proton user, as `core/v4/keys/all` describes them: a collaborator who signs what they
+/// write in a shared folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeOtherUser {
+    pub email: String,
+    /// Armored public keys with their `Flags` (bit 1: not compromised, bit 2: not obsolete).
+    pub public_keys: Vec<(String, i64)>,
+}
+
+/// Another user with one key, not compromised, and that key, to sign with.
+pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), KeyFactoryError> {
+    let key = generate(email)?;
+    let armored = key
+        .as_public_key()
+        .export(DataEncoding::Armored)
+        .map_err(|error| KeyFactoryError(error.to_string()))?;
+    let armored = String::from_utf8(armored).map_err(|error| KeyFactoryError(error.to_string()))?;
+    Ok((
+        FakeOtherUser {
+            email: email.to_owned(),
+            public_keys: vec![(armored, 3)],
+        },
+        KeyMaterial(key),
+    ))
+}
 
 #[derive(Debug)]
 pub struct KeyFactoryError(pub String);

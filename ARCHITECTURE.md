@@ -167,18 +167,30 @@ scan local ────────────────┤                  
   `PUT drive/v2/volumes/{id}/links/{id}/rename`, `PUT drive/v2/volumes/{id}/links/{id}/move`,
   `POST drive/v2/volumes/{id}/trash_multiple`, `PUT drive/v2/volumes/{id}/trash/restore_multiple`
   (un test vérifie que `trash/delete_multiple`, `delete_multiple`, `remove-mine` et le vidage de la
-  corbeille restent refusés). L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
+  corbeille restent refusés), et depuis le ticket 006 `GET drive/v2/volumes/{id}/files/{id}/revisions/{id}`
+  (paramètres `PageSize`, `FromBlockIndex`) et les paramètres `Email`, `InternalOnly` de
+  `core/v4/keys/all`. L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
   un `Details` illisible ou vide (`[]`) ne masque jamais le code. Un motif
   `{id}` vaut exactement un segment d'identifiant opaque (`[A-Za-z0-9_=-]{1,256}`, base64 URL) ;
   les identifiants reçus du serveur sont validés de même dès leur lecture (`ids.rs` : `VolumeId`,
   `ShareId`, `LinkId`, `RevisionId`), si bien qu'un `LinkID` piégé (`../../mail`) ne devient
-  jamais un chemin. Les paramètres de requête sont typés (`QueryName::AnchorId`), autorisés route
-  par route, leur valeur est un identifiant opaque (`=` encodé `%3D`). Chaque route porte son
+  jamais un chemin. Les paramètres de requête sont typés (`QueryName`), autorisés route par route,
+  chacun avec sa règle de valeur (identifiant opaque, entier sans zéro de tête, adresse sans
+  espace ni caractère de contrôle, `1`), et toute valeur est encodée en pourcentage hors caractères
+  non réservés (un `=` d'identifiant devient `%3D`, la forme acceptée par le vrai serveur ; `+`
+  et `@` d'une adresse `%2B`, `%40`). Chaque route porte son
   effet (`Effect::ReadOnly` / `Writes`) : c'est lui, et non la méthode, qui décide du rejeu. Les
   routes `drive/…` sont ajoutées **une par une** par le ticket qui en a besoin, jamais
   par famille ; ne le seront jamais : photos, appareils, invitations, membres, liens publics,
   partages (création, suppression), corbeille (vider, supprimer définitivement). Le stockage de
-  blocs (hôtes `*.proton.me` en HTTPS uniquement) aura sa propre garde. Le jeton donne accès au
+  blocs a sa propre garde (ticket 006, `api::BlockUrl`) : une `BareURL` n'est suivie que si elle
+  est `https://<hôte>.proton.me/…` (hôte en minuscules, ni port, ni utilisateur, ni adresse IP,
+  ni `\`, `#`, espace), ou, contre le faux serveur, sous sa base `http://127.0.0.1:<port>/`. La
+  requête de bloc porte `pm-storage-token` (type secret `StorageToken`) **et** les en-têtes de
+  session, comme les clients Go qui fonctionnent contre le vrai stockage ; corps lu dans un tampon
+  réservé d'après `Content-Length`, borné à 6 Mio (`MAX_BLOCK_BYTES`, marge au-dessus des
+  5 300 000 octets déclarés par l'API) ; l'heure serveur n'est prise que des réponses de l'API ;
+  réessais comme une lecture, sauf 404 (jeton expiré, renouvelé par l'appelant). Le jeton donne accès au
   compte entier : cette liste rend impossible par construction un appel Mail, Contacts,
   Calendrier, paramètres. Il n'existe aucune méthode « vider la corbeille ».
 - Les redirections ne sont jamais suivies (un changement de serveur non relu). Proxy : celui de
@@ -374,10 +386,43 @@ Calqué sur le SDK (notes 02, 03, 10) :
   manifeste signé et xattr. Nouvelle révision : `CurrentRevisionID` (409 si le fichier a changé :
   conflit, jamais forcé). Brouillon en conflit (2500 avec `ConflictDraftClientUID`) : supprimer
   uniquement **notre** brouillon (même `ClientUID`, persistant dans la base d'état).
-- Téléchargement : blocs par pages, déchiffrement en flux, contrôle du SHA-256 de chaque bloc chiffré
-  contre le manifeste, de la signature du manifeste, de la longueur totale et du SHA-1 du clair
-  contre les xattr. **Un téléchargement qui ne vérifie pas n'est jamais publié** dans le dossier
-  synchronisé (les SDK, eux, écrivent avant de vérifier).
+- Téléchargement, posé au ticket 006 (`drive/download.rs`, `DriveClient::download(fichier,
+  dossier parent, destination: impl Write) -> DownloadReport`). **Un téléchargement qui ne
+  vérifie pas n'est jamais publié** (les SDK, eux, écrivent avant de vérifier). Dans l'ordre,
+  avant d'écrire un octet :
+  1. garde bac à sable (`precheck_node`, puis ancêtres relus), relecture du fichier par ID : même
+     parent (sa clé se déverrouille avec celle du parent), actif, **même révision active** que
+     celle que l'appelant a vue (sinon `Changed` ; un renommage seul ne gêne pas) ;
+  2. clé du fichier (redécodée depuis le parent par le même code que le listing), clé de session
+     du `ContentKeyPacket` (PKESK v3 → `SEIPDv1`, v6 → `SEIPDv2` ; vecteurs de `dotnet-crypto`).
+     `ContentKeyPacketSignature` (octets bruts de la clé de session, par la clé du fichier ou de
+     l'adresse de `SignatureEmail`) : **rapportée, non bloquante**, comme les SDK — le manifeste
+     signé lie déjà le contenu à son auteur ;
+  3. **tout le listing des blocs d'abord** (`GET …/revisions/{r}?PageSize=10&FromBlockIndex=n`,
+     la page du SDK C#, utilisée par le client Windows officiel ; une page courte est la
+     dernière — un serveur qui couperait les pages ferait échouer le manifeste, jamais un fichier
+     court), indices consécutifs depuis 1 exigés, puis **la signature du manifeste** (SHA-256 des
+     miniatures triées par type, puis des blocs par indice ; l'ordre du listing est essayé aussi
+     si les miniatures y sont dans un autre ordre), par les clés de `Revision.SignatureEmail`
+     (clés d'adresse du compte, ou d'un autre utilisateur par `core/v4/keys/all` avec cache par
+     `DriveClient`, clés compromises écartées, 33102/33103 = aucune clé), ou la clé du fichier sans
+     signataire. Tout autre résultat que `Valid` arrête là (`Manifest(Invalid|NotSigned|NoKey)`),
+     **avant tout bloc** : chaque bloc écrit ensuite a été comparé à un condensat signé par son
+     auteur ;
+  4. bloc par bloc, séquentiellement (un bloc chiffré et son clair en mémoire) : SHA-256 du chiffré
+     contre le condensat listé (refait une fois si différent, puis `BlockHash`), déchiffrement
+     (MDC ou étiquettes AEAD : un bloc altéré ou tronqué est une erreur, jamais un clair plus
+     court — B84), écriture. URL expirée (404 du stockage) : la page est relistée depuis ce bloc,
+     **une fois par bloc**, et doit redonner les mêmes condensats (sinon `BlockRelisted`) ;
+  5. à la fin, taille et SHA-1 du clair contre les xattr, là où ils sont déclarés.
+  Décision pour le **fichier sans `XAttr`** (cas réel, ticket 004) ou aux xattr illisibles :
+  téléchargement autorisé sur les seuls contrôles 1–4 (manifeste signé exigé) ; le rapport dit
+  `DeclaredCheck::NotDeclared` / `Unreadable`, et le SHA-1 calculé pendant le téléchargement
+  (`DownloadReport::sha1`) devient celui de l'état synchronisé. Jamais un « même contenu » déduit
+  d'un SHA-1 absent (§ 6.2). Mémoire mesurée (test `download_memory`, pic de RSS remis à zéro par
+  `/proc/self/clear_refs`) : ≈ 25 Mio de croissance pour 16, 64 ou 160 Mio, faux serveur compris.
+  Débit : un bloc à la fois ; le parallélisme (deux blocs en vol, quatre transferts) viendra avec
+  le ticket 022.
 - Événements : § 7.2.
 
 Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
@@ -597,6 +642,13 @@ suivant replanifie avec l'état réel.
 
 - Téléchargement dans `<racine>/.pdrive/tmp/` (même système de fichiers), `fsync`, vérification
   complète (taille, SHA-256 des blocs, signature du manifeste, SHA-1 du clair).
+- Posé au ticket 006 pour `pdrive get /distant <local>` (`pdrive/src/local.rs`, `PartFile`) : le
+  téléchargement s'écrit dans `<local>.pdrive-part`, créé en `O_EXCL` (un reste d'un essai
+  interrompu est refusé, jamais réutilisé ni écrasé), supprimé à la moindre erreur ; s'il a
+  vérifié : `fsync`, `renameat2(RENAME_NOREPLACE)` vers `<local>` (un fichier apparu entre-temps
+  n'est jamais remplacé : erreur, part supprimé), `fsync` du dossier. Une cible qui existe déjà est
+  refusée avant tout appel. Une cible qui est un dossier reçoit le fichier sous son nom (comme
+  cp). En session importée, `get` passe par la garde bac à sable comme les écritures.
 - Nouveau fichier : `renameat2(RENAME_NOREPLACE)` vers sa place (un fichier apparu entre-temps n'est
   jamais écrasé : conflit).
 - Nouvelle version d'un fichier existant : `renameat2(RENAME_EXCHANGE)` entre le temporaire et la
@@ -779,6 +831,13 @@ puis restauré (avec `b` dedans), `run-…` remis à la corbeille ; chaque étap
 nouveau listing (noms, signatures). 0 rafraîchissement, 0 CAPTCHA, 19 s. Louis peut voir le
 dossier de test (vide) dans l'application web, et `run-…` dans la corbeille.
 
+Ticket 006 (28/11) : pas de téléchargement réel (aucun fichier à nous dans le dossier de test
+avant le ticket 007 ; essai au ticket 009). Seule la comparaison de forme de `live_read`
+(métadonnées) a été relancée, une fois : plus aucun champ « seulement réel » —
+`File.ContentKeyPacket`, `File.ContentKeyPacketSignature`, `ActiveRevision.ManifestSignature`
+sont émis par le faux serveur ; restent deux écarts de type sans conséquence (`XAttr` nul sur le
+fichier sans attributs et sur le dossier de test créé par pdrive). 0 rafraîchissement, 2,4 s.
+
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
 téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
@@ -826,7 +885,15 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    (`fake-proton/src/writes.rs`) : champs inconnus refusés, armures vérifiées, e-mails de signature
    du compte, `Hash` uniques par dossier (brouillons compris, nœuds à la corbeille non), `OriginalHash`
    obligatoire et vérifié (2000), parent actif (2501), pas de déplacement sous soi-même, lots de ≤ 100
-   sans doublon, réponses 1001 par lien. Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   sans doublon, réponses 1001 par lien. Contenu (ticket 006, `fake-proton/src/download.rs`,
+   `DriveBuilder::file_with_content`) : chaque fichier a sa clé de session (`SEIPDv1` ou
+   `SEIPDv2`), son `ContentKeyPacket` signé par la clé du fichier, ses blocs (taille libre),
+   miniatures listées, manifeste signé par le signataire choisi (propriétaire, autre utilisateur
+   servi par `core/v4/keys/all`, étranger, personne), xattr véridiques, absents ou faux ; listing
+   paginé avec jetons de stockage, stockage qui répond 404 aux jetons expirés ; injections :
+   blocs modifiés ou tronqués (le condensat listé reste celui de l'envoi, comme sur le vrai
+   serveur), expiration à la n-ième lecture de bloc, changement de l'arbre à la n-ième lecture,
+   pannes par route (`fail_matching`). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
 5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
    `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,
