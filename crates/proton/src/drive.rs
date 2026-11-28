@@ -18,6 +18,11 @@ use std::sync::Mutex;
 
 mod download;
 pub use download::{DeclaredCheck, DownloadError, DownloadReport, FetchPublicKeysError};
+mod upload;
+pub use upload::{
+    AbortCause, ClientUid, ClientUidUnavailable, CommitConfirmation, CommitReadBack, DraftCleanup,
+    InvalidClientUid, UPLOAD_BLOCK_SIZE, UploadError, UploadedFile,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,9 +32,9 @@ use crate::api::{
     ServerTime,
 };
 use crate::crypto::{
-    ArmoredMessage, DecryptMessageError, DetachedSignature, EncryptSignedError,
-    EncryptWithDetachedSignatureError, GenerateNodeKeyError, LockedPrivateKey, NameHash,
-    NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
+    ArmoredMessage, Compression, DecryptMessageError, DetachedSignature, EncryptSignedError,
+    EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose, LockedPrivateKey,
+    NameHash, NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
     UnlockWithEncryptedPassphraseError, UnlockedPrivateKey, VerificationResult, decrypt_and_verify,
     decrypt_message, encrypt_signed, encrypt_with_detached_signature, generate_node_key, name_hash,
     random_passphrase, session_key_of, unlock_with_encrypted_passphrase,
@@ -183,6 +188,29 @@ impl ModificationTime {
     #[must_use]
     pub fn nanoseconds(self) -> u32 {
         self.nanoseconds
+    }
+
+    /// A local file's modification time; `None` outside the years 1 to 9999, which RFC 3339
+    /// cannot write (the attribute is then left out, as the SDKs do for an unknown time).
+    #[must_use]
+    pub fn from_unix(unix_seconds: i64, nanoseconds: u32) -> Option<Self> {
+        let time = Self {
+            unix_seconds,
+            nanoseconds,
+        };
+        let (year, ..) = time.utc();
+        (nanoseconds < 1_000_000_000 && (1..=9999).contains(&year)).then_some(time)
+    }
+
+    /// RFC 3339 in UTC with milliseconds, the JS SDK's `toISOString()` form
+    /// (`2009-02-13T23:31:30.000Z`), which every official client reads.
+    #[must_use]
+    pub fn to_rfc3339(self) -> String {
+        let (year, month, day, hour, minute, second) = self.utc();
+        format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
+            self.nanoseconds / 1_000_000
+        )
     }
 
     /// `(year, month, day, hour, minute, second)` in UTC.
@@ -1627,7 +1655,8 @@ fn create_folder_in(
         .server_time()
         .ok_or(CreateFolderError::NoServerTime)?;
     let signer = share_signer(account, my_files).ok_or(CreateFolderError::NoSigningKey)?;
-    let node_key = generate_node_key(now).map_err(CreateFolderError::NodeKey)?;
+    let node_key =
+        generate_node_key(KeyPurpose::Folder, now).map_err(CreateFolderError::NodeKey)?;
     let (passphrase, passphrase_signature) = encrypt_with_detached_signature(
         node_key.passphrase.expose(),
         parent.key.public_key(),
@@ -1641,6 +1670,7 @@ fn create_folder_in(
         parent.key.public_key(),
         None,
         signer.key,
+        Compression::None,
         now,
     )
     .map_err(CreateFolderError::Name)?;
@@ -1651,6 +1681,7 @@ fn create_folder_in(
         node_key.unlocked.public_key(),
         None,
         &node_key.unlocked,
+        Compression::None,
         now,
     )
     .map_err(CreateFolderError::HashKey)?;
@@ -2019,6 +2050,7 @@ impl<'a> DriveClient<'a> {
             parent.key.public_key(),
             Some(&session_key),
             signer.key,
+            Compression::None,
             now,
         )
         .map_err(RenameError::Name)?;
@@ -2132,6 +2164,7 @@ impl<'a> DriveClient<'a> {
             new_parent.key.public_key(),
             Some(&name_session_key),
             signer.key,
+            Compression::None,
             now,
         )
         .map_err(MoveNodeError::Name)?;
@@ -2408,6 +2441,23 @@ mod tests {
         ] {
             assert_eq!(time(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn modification_times_are_written_like_the_js_sdk_and_read_back() {
+        let time = ModificationTime::from_unix(1_234_567_890, 123_456_789).unwrap();
+        assert_eq!(time.to_rfc3339(), "2009-02-13T23:31:30.123Z");
+        assert_eq!(
+            ModificationTime::parse_rfc3339(&time.to_rfc3339()),
+            ModificationTime::from_unix(1_234_567_890, 123_000_000)
+        );
+        assert_eq!(
+            ModificationTime::from_unix(-1, 0).unwrap().to_rfc3339(),
+            "1969-12-31T23:59:59.000Z"
+        );
+        assert!(ModificationTime::from_unix(0, 1_000_000_000).is_none());
+        assert!(ModificationTime::from_unix(i64::MAX / 2, 0).is_none());
+        assert!(ModificationTime::from_unix(-62_200_000_000, 0).is_none());
     }
 
     #[test]

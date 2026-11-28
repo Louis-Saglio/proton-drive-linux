@@ -12,16 +12,17 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use pdrive_proton::account::{
-    AccountKeys, FetchUserInfoError, KeyUnlockFailure, UnlockAccountKeysError, UnlockKeyChainError,
-    fetch_user_info, unlock_account_keys,
+    AccountKeys, ByteCount, FetchUserInfoError, KeyUnlockFailure, UnlockAccountKeysError,
+    UnlockKeyChainError, fetch_user_info, unlock_account_keys,
 };
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, CreateFolderError, DeclaredCheck, DisplayPath, DownloadError, DriveClient,
-    ListFolderError, ListedNode, MAX_NODES_PER_BATCH, MyFiles, NewName, NodeKind, NodeState,
-    OpenMyFilesError, RemoteNode, ResolvePathError, Resolved, SignedPart, create_test_folder,
-    list_folder, open_my_files, resolve_path,
+    BatchOutcome, CheckSandboxError, ClientUid, CreateFolderError, DeclaredCheck, DisplayPath,
+    DownloadError, DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime,
+    MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode,
+    ResolvePathError, Resolved, SignedPart, UploadError, create_test_folder, list_folder,
+    open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
@@ -130,6 +131,20 @@ enum Command {
         /// Where to write it: a new file, or a folder to put it in under its own name.
         destination: PathBuf,
     },
+    /// Upload a local file into "My files", encrypted like the official apps do; never over an
+    /// existing file. With an imported session, only into /proton-drive-linux-tests.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Put {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        /// The local file to upload.
+        source: PathBuf,
+        /// Where to put it: a folder of "My files" to put it in under its own name, or a new
+        /// name in a folder: `/Documents/report.pdf`.
+        destination: String,
+    },
     /// Move files or folders of "My files" to Proton Drive's trash, from which the web app
     /// restores them; nothing is ever deleted for good. With an imported session, only inside
     /// /proton-drive-linux-tests.
@@ -201,6 +216,18 @@ pub fn run(
             source,
             destination,
         } => get(
+            session_file,
+            &source,
+            &destination,
+            environment,
+            stdout,
+            stderr,
+        ),
+        Command::Put {
+            session_file,
+            source,
+            destination,
+        } => put(
             session_file,
             &source,
             &destination,
@@ -690,6 +717,159 @@ fn get(
         .map_err(RunError::Output)?;
     }
     Ok(Exit::Success)
+}
+
+const NO_TEST_FOLDER_TO_WRITE: &str = "Error: /proton-drive-linux-tests does not exist. With an \
+                                       imported session, pdrive only uploads into that folder: \
+                                       create it first with `pdrive mkdir \
+                                       /proton-drive-linux-tests`.";
+
+/// What says that a local file changed: if any of it differs after an upload, what was read may
+/// mix two versions (ARCHITECTURE § 7.1).
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+fn put(
+    session_file: Option<PathBuf>,
+    source: &Path,
+    destination: &str,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(destination) = parse_path(destination, stderr)? else {
+        return Ok(Exit::Usage);
+    };
+    let Some(local_name) = source.file_name().and_then(|name| name.to_str()) else {
+        return fail(
+            stderr,
+            &format!(
+                "Error: {}: pdrive only uploads files whose name is UTF-8",
+                source.display()
+            ),
+        );
+    };
+    // Read from the descriptor opened here, whatever happens to the path meanwhile.
+    let mut file = match std::fs::File::open(source) {
+        Ok(file) => file,
+        Err(error) => return fail(stderr, &format!("Error: {}: {error}", source.display())),
+    };
+    let before = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return fail(
+                stderr,
+                &format!("Error: {} is not a regular file", source.display()),
+            );
+        }
+        Err(error) => return fail(stderr, &format!("Error: {}: {error}", source.display())),
+    };
+    let modification_time = u32::try_from(before.mtime_nsec())
+        .ok()
+        .and_then(|nanoseconds| ModificationTime::from_unix(before.mtime(), nanoseconds));
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(Some(test_folder)) => test_folder,
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER_TO_WRITE),
+        Err(message) => return fail(stderr, &message),
+    };
+    // Like cp(1): into a folder that exists, under the file's own name; otherwise to a new name.
+    let (folder, name, target) = match resolve_path(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        &destination,
+    ) {
+        Ok(resolved) if resolved.folder().is_some() => {
+            let shown = if destination.is_root() {
+                format!("/{local_name}")
+            } else {
+                format!("{destination}/{local_name}")
+            };
+            (resolved, local_name.to_owned(), shown)
+        }
+        Ok(_) => return fail(stderr, &format!("Error: {destination} already exists")),
+        Err(ResolvePathError::NotFound { .. }) => {
+            let Some((parent_path, last)) = destination.split_last() else {
+                return fail(stderr, &format!("Error: {destination}: no such folder"));
+            };
+            match folder_at(&remote, &parent_path) {
+                Ok(parent) => (parent, last.to_owned(), destination.to_string()),
+                Err(message) => return fail(stderr, &message),
+            }
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let name = match NewName::new(name) {
+        Ok(name) => name,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let Some(folder) = folder.folder() else {
+        return fail(stderr, "Error: the destination folder cannot be opened");
+    };
+    // No state database yet to keep a persistent one (ticket 012): a draft left by a crash of
+    // this command is then another client's to the next one, which refuses the name.
+    let client_uid = match ClientUid::generate() {
+        Ok(client_uid) => client_uid,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let uploaded = match sandboxed(&remote, &test_folder).upload_new(
+        folder,
+        &name,
+        &mut file,
+        ByteCount::new(before.len()),
+        modification_time,
+        &client_uid,
+    ) {
+        Ok(uploaded) => uploaded,
+        Err(UploadError::AlreadyExists { .. }) => {
+            return fail(stderr, &format!("Error: {target} already exists"));
+        }
+        Err(error) if upload_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
+        Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
+    };
+    writeln!(
+        stdout,
+        "Uploaded {} to {target} ({})",
+        source.display(),
+        format_bytes(uploaded.size.get())
+    )
+    .map_err(RunError::Output)?;
+    let changed = file.metadata().map_or(true, |after| {
+        file_identity(&after) != file_identity(&before)
+    });
+    if changed {
+        writeln!(
+            stderr,
+            "Warning: {} changed while it was uploaded; the copy in Proton Drive may mix its old \
+             and new content",
+            source.display()
+        )
+        .map_err(RunError::Output)?;
+    }
+    Ok(Exit::Success)
+}
+
+fn upload_lost_the_session(error: &UploadError) -> bool {
+    matches!(
+        error,
+        UploadError::DraftRefused(RequestError::SessionExpired)
+            | UploadError::Ancestry(CheckSandboxError::Read(ReadLinksError::Request(
+                RequestError::SessionExpired
+            )))
+    )
 }
 
 fn rm(

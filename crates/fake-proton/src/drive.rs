@@ -49,6 +49,33 @@ pub struct FakeBlock {
     /// Base64 of the SHA-256 of `data` as uploaded: [V] computed by the server at upload
     /// (`driveTypes.ts:5250-5253`), so it does not follow a later alteration of `data`.
     pub hash: String,
+    /// `EncSignature` as the uploader announced it (deprecated, note 03 § 4.3); `None` for the
+    /// files the builder makes.
+    pub enc_signature: Option<String>,
+}
+
+/// A block announced by `POST drive/blocks`, waiting for its upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedBlock {
+    pub index: u64,
+    /// The `Verifier.Token` the block must match when it reaches the storage.
+    pub verifier: Vec<u8>,
+    pub enc_signature: String,
+}
+
+/// The draft revision of a file being uploaded (note 03 § 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeDraft {
+    pub revision_id: String,
+    pub client_uid: Option<String>,
+    /// 32 random bytes per draft: [S] the client must use what `…/verification` gives, never a
+    /// value it derives itself.
+    pub verification_code: Vec<u8>,
+    pub requested: Vec<RequestedBlock>,
+    /// Uploaded so far, by index.
+    pub blocks: Vec<FakeBlock>,
+    /// Encrypted bytes received, kept even when the content itself is discarded.
+    pub encrypted_size: u64,
 }
 
 impl std::fmt::Debug for FakeBlock {
@@ -94,6 +121,8 @@ pub struct FakeFile {
     pub content_key_packet: String,
     /// Armored detached signature of the raw session key by the file's key.
     pub content_key_packet_signature: String,
+    /// The revision being uploaded, until it is committed.
+    pub draft: Option<FakeDraft>,
 }
 
 /// How a test file's blocks are encrypted.
@@ -474,6 +503,177 @@ pub fn inspect_node(
     inspected.ok_or_else(|| KeyFactoryError("empty chain".to_owned()))
 }
 
+/// What [`inspect_file`] found in a file's active revision, reading it the way the official
+/// clients would, with `proton_rpgp` alone. Test data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InspectedFile {
+    pub node: InspectedNode,
+    /// The file's key announces `SEIPDv2` in its self-signature (the SDKs' AEAD file keys).
+    pub file_key_announces_seipdv2: bool,
+    /// Version of the PKESK of `ContentKeyPacket`: 6 for the current format.
+    pub key_packet_version: Option<u8>,
+    /// `ContentKeyPacketSignature` over the raw session key, by the file's key.
+    pub content_key_signature: SignatureCheck,
+    /// Version of each block's SEIPD packet, by index: 2 for the current format.
+    pub block_versions: Vec<Option<u8>>,
+    /// Each block's `EncSignature`, decrypted with the file's key, over the block's plaintext,
+    /// by the address key; `None` where the uploader sent none.
+    pub block_signatures: Vec<Option<SignatureCheck>>,
+    /// The manifest (SHA-256 of the blocks by index) signature, by the address key.
+    pub manifest_signature: SignatureCheck,
+    /// The decrypted extended attributes.
+    pub xattr: serde_json::Value,
+    pub xattr_signature: SignatureCheck,
+    /// The plaintext, block after block.
+    pub content: Vec<u8>,
+}
+
+impl std::fmt::Debug for InspectedFile {
+    // Megabytes of content help no one reading a failed assertion.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InspectedFile")
+            .field("node", &self.node)
+            .field(
+                "file_key_announces_seipdv2",
+                &self.file_key_announces_seipdv2,
+            )
+            .field("key_packet_version", &self.key_packet_version)
+            .field("content_key_signature", &self.content_key_signature)
+            .field("block_versions", &self.block_versions)
+            .field("block_signatures", &self.block_signatures)
+            .field("manifest_signature", &self.manifest_signature)
+            .field("xattr", &self.xattr)
+            .field("xattr_signature", &self.xattr_signature)
+            .field("content", &format_args!("<{} bytes>", self.content.len()))
+            .finish()
+    }
+}
+
+/// Decrypts the active revision of the file `link_id`, from the share down, with nothing but
+/// the address key and `proton_rpgp`: the independent check that a file a client uploaded is
+/// readable by the official clients (key, name, content key, blocks, signatures, attributes).
+pub fn inspect_file(
+    drive: &FakeDrive,
+    address_key: &KeyMaterial,
+    link_id: &str,
+) -> Result<InspectedFile, KeyFactoryError> {
+    let address = &address_key.0;
+    let node = inspect_node(drive, address_key, link_id)?;
+    let link = drive
+        .links
+        .iter()
+        .find(|link| link.link_id == link_id)
+        .ok_or_else(|| KeyFactoryError(format!("no link {link_id}")))?;
+    let file = link
+        .file
+        .as_ref()
+        .ok_or_else(|| KeyFactoryError("not a file".to_owned()))?;
+    let revision = file
+        .active_revision
+        .as_ref()
+        .ok_or_else(|| KeyFactoryError("no active revision".to_owned()))?;
+    let file_key = LockedPrivateKey::import(link.node_key.as_bytes(), DataEncoding::Armored)
+        .and_then(|locked| locked.unlock(&node.passphrase, KeyLock::Expected))
+        .map_err(failed)?;
+    let file_key_announces_seipdv2 = file_key
+        .as_public_key()
+        .as_signed_public_key()
+        .details
+        .users
+        .iter()
+        .flat_map(|user| user.signatures.iter())
+        .any(|signature| {
+            signature
+                .features()
+                .is_some_and(proton_rpgp::pgp::packet::Features::seipd_v2)
+        });
+    let key_packets = BASE64.decode(&file.content_key_packet).map_err(failed)?;
+    let session_key = Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_key(&file_key)
+        .decrypt_session_key(&key_packets)
+        .map_err(failed)?;
+    let content_key_signature = SignatureCheck::of(
+        &Verifier::new(DEFAULT_PROFILE.clone())
+            .with_verification_key(file_key.as_public_key())
+            .verify_detached(
+                session_key.export_bytes().as_ref(),
+                file.content_key_packet_signature.as_bytes(),
+                DataEncoding::Armored,
+            ),
+    );
+    let mut blocks = revision.blocks.clone();
+    blocks.sort_by_key(|block| block.index);
+    let mut content = Vec::new();
+    let mut manifest = Vec::new();
+    let mut block_versions = Vec::new();
+    let mut block_signatures = Vec::new();
+    for block in &blocks {
+        let plaintext = Decryptor::new(DEFAULT_PROFILE.clone())
+            .with_session_key(&session_key)
+            .decrypt(&block.data, DataEncoding::Unarmored)
+            .map(proton_rpgp::DataVerificationResult::into_unverified_data)
+            .map_err(failed)?;
+        block_signatures.push(
+            block
+                .enc_signature
+                .as_ref()
+                .map(|armored| {
+                    let signature = Decryptor::new(DEFAULT_PROFILE.clone())
+                        .with_decryption_key(&file_key)
+                        .decrypt(armored.as_bytes(), DataEncoding::Armored)
+                        .map(proton_rpgp::DataVerificationResult::into_unverified_data)
+                        .map_err(failed)?;
+                    Ok::<_, KeyFactoryError>(SignatureCheck::of(
+                        &Verifier::new(DEFAULT_PROFILE.clone())
+                            .with_verification_key(address.as_public_key())
+                            .verify_detached(&plaintext, &signature, DataEncoding::Unarmored),
+                    ))
+                })
+                .transpose()?,
+        );
+        block_versions.push(crate::upload::packet_version(&block.data));
+        manifest.extend(BASE64.decode(&block.hash).map_err(failed)?);
+        content.extend(plaintext);
+    }
+    let manifest_signature = SignatureCheck::of(
+        &Verifier::new(DEFAULT_PROFILE.clone())
+            .with_verification_key(address.as_public_key())
+            .verify_detached(
+                &manifest,
+                revision
+                    .manifest_signature
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes(),
+                DataEncoding::Armored,
+            ),
+    );
+    let armored_xattr = revision
+        .xattr
+        .as_deref()
+        .ok_or_else(|| KeyFactoryError("no extended attributes".to_owned()))?;
+    let decrypted = Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_key(&file_key)
+        .with_verification_key(address.as_public_key())
+        .decrypt(armored_xattr.as_bytes(), DataEncoding::Armored)
+        .map_err(failed)?;
+    let xattr_signature = SignatureCheck::of(&decrypted.verification_result);
+    let xattr = serde_json::from_slice(&decrypted.into_unverified_data()).map_err(failed)?;
+    Ok(InspectedFile {
+        node,
+        file_key_announces_seipdv2,
+        key_packet_version: crate::upload::packet_version(&key_packets),
+        content_key_signature,
+        block_versions,
+        block_signatures,
+        manifest_signature,
+        xattr,
+        xattr_signature,
+        content,
+    })
+}
+
 impl DriveBuilder {
     /// A volume whose "My files" share belongs to the address `address_id` (`email`), whose
     /// unlocked key is `address_key`: share key, root folder named `root` like the SDKs.
@@ -674,6 +874,7 @@ impl DriveBuilder {
                     index,
                     hash: BASE64.encode(sha2::Sha256::digest(&data)),
                     data,
+                    enc_signature: None,
                 })
             })
             .collect::<Result<_, KeyFactoryError>>()?;
@@ -782,6 +983,7 @@ impl DriveBuilder {
             total_encrypted_size,
             content_key_packet: BASE64.encode(key_packets),
             content_key_packet_signature: key_packet_signature,
+            draft: None,
         })
     }
 

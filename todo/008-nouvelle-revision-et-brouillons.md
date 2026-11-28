@@ -40,3 +40,26 @@ brouillons laissés par un envoi interrompu.
 ## Fichiers concernés
 
 `crates/proton/src/{upload.rs,drive.rs}`, `crates/fake-proton/src/`, `crates/pdrive/src/`.
+
+## Hérité du ticket 007
+
+- L'envoi d'un nouveau fichier existe (`crates/proton/src/drive/upload.rs`,
+  `DriveClient::upload_new`) : clé de fichier AEAD, clé de contenu `SEIPDv2`, blocs contrôlés
+  avant envoi, jeton de vérification, manifeste, xattr, suppression de **notre** brouillon en cas
+  d'échec (`Route::delete_own_drafts`, `delete_multiple`, seulement après relecture du nœud comme
+  brouillon). La nouvelle révision réutilise `fill_and_commit` / `upload_block` (blocs, manifeste,
+  validation) avec la clé de contenu **existante** (rouverte depuis le `ContentKeyPacket`, ce qui
+  garde le format v1 ou v2) ; le brouillon d'une révision se supprime par
+  `DELETE …/files/{l}/revisions/{r}` (E9), route à ajouter, jamais `delete_multiple` (le fichier
+  est actif).
+- `ClientUid` existe (type, `generate`) mais `pdrive put` en tire un au hasard à chaque appel :
+  le rendre persistant (session importée ou configuration) pour reconnaître nos brouillons.
+- `ApiFailure` ne décode de `Details` que `ConflictLinkID` : il faut aussi
+  `ConflictRevisionID`, `ConflictDraftRevisionID`, `ConflictDraftClientUID` (le faux serveur les
+  envoie déjà, `fake-proton/src/upload.rs`, `name_taken`). Aujourd'hui un nom tenu par un brouillon
+  donne `UploadError::AlreadyExists` comme un nom tenu par un fichier.
+- Restent des brouillons après `UploadError::DraftUnknown` (réponse de création perdue),
+  `CommitUnconfirmed { NotCommitted }` (validation peut-être encore en vol) et
+  `Aborted { draft: Kept(..) }` : ce sont les cas « notre brouillon orphelin » à nettoyer.
+- Le faux serveur ne connaît pas encore les brouillons de révision sur un fichier actif
+  (`FakeFile.draft` n'existe aujourd'hui que pour un lien à l'état 0).

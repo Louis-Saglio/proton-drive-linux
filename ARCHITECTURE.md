@@ -65,6 +65,7 @@ un ticket n'ajoute que celles dont il a besoin) :
 | `proptest` (dev) | `engine`, `pdrive` | Tests de propriétés à graine. |
 | `tempfile` (dev) | `pdrive`, `pdrive-proton` | Dossiers temporaires de test. |
 | `tiny_http` | `fake-proton` (tests seulement) | Serveur HTTP synchrone minimal pour le faux serveur Proton. |
+| `peak_alloc` (dev) | `pdrive-proton` | Allocateur global de test qui compte les octets vivants du tas et leur pic (ticket 007) : bornes mémoire des transferts mesurées en octets, déterministes ; l'écrire nous-mêmes demanderait `unsafe`. |
 
 Refusés : `jiff` (prévu en phase 0 pour les dates RFC 3339 des attributs étendus ; le ticket 003
 les lit avec une centaine de lignes d'arithmétique entière, `pdrive-proton/src/time.rs` et
@@ -169,7 +170,13 @@ scan local ────────────────┤                  
   (un test vérifie que `trash/delete_multiple`, `delete_multiple`, `remove-mine` et le vidage de la
   corbeille restent refusés), et depuis le ticket 006 `GET drive/v2/volumes/{id}/files/{id}/revisions/{id}`
   (paramètres `PageSize`, `FromBlockIndex`) et les paramètres `Email`, `InternalOnly` de
-  `core/v4/keys/all`. L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
+  `core/v4/keys/all`, et depuis le ticket 007 l'envoi : `POST drive/v2/volumes/{id}/files`
+  (brouillon), `GET drive/v2/volumes/{id}/links/{id}/revisions/{id}/verification` (lecture),
+  `POST drive/blocks`, `PUT drive/v2/volumes/{id}/files/{id}/revisions/{id}` (validation), tous
+  `Writes` sauf la lecture. `delete_multiple` (suppression **définitive**, réservée aux
+  brouillons par l'API) reste refusé par `Route::new` : seul `Route::delete_own_drafts`,
+  `pub(crate)`, le construit, et seul l'envoi l'appelle, pour **son** brouillon relu comme tel
+  (§ 4.5). L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
   un `Details` illisible ou vide (`[]`) ne masque jamais le code. Un motif
   `{id}` vaut exactement un segment d'identifiant opaque (`[A-Za-z0-9_=-]{1,256}`, base64 URL) ;
   les identifiants reçus du serveur sont validés de même dès leur lecture (`ids.rs` : `VolumeId`,
@@ -190,7 +197,12 @@ scan local ────────────────┤                  
   session, comme les clients Go qui fonctionnent contre le vrai stockage ; corps lu dans un tampon
   réservé d'après `Content-Length`, borné à 6 Mio (`MAX_BLOCK_BYTES`, marge au-dessus des
   5 300 000 octets déclarés par l'API) ; l'heure serveur n'est prise que des réponses de l'API ;
-  réessais comme une lecture, sauf 404 (jeton expiré, renouvelé par l'appelant). Le jeton donne accès au
+  réessais comme une lecture, sauf 404 (jeton expiré, renouvelé par l'appelant). L'envoi d'un
+  bloc (ticket 007, `api::MultipartBlock`) : `POST {BareURL}` en `multipart/form-data` (partie
+  `Block`, fichier `blob`, frontière aléatoire de 128 bits), même garde d'URL, mêmes en-têtes ; le
+  bloc chiffré est écrit directement dans le corps, sans copie ; **réessayé comme une lecture**
+  (comme les deux SDK) : un essai renvoie les mêmes octets pour la même case du même brouillon,
+  que le jeton seul désigne ; succès = statut 2xx, sauf enveloppe Proton d'erreur. Le jeton donne accès au
   compte entier : cette liste rend impossible par construction un appel Mail, Contacts,
   Calendrier, paramètres. Il n'existe aucune méthode « vider la corbeille ».
 - Les redirections ne sont jamais suivies (un changement de serveur non relu). Proxy : celui de
@@ -289,6 +301,18 @@ standard, 44 caractères ; sert aussi de clé de hachage des nouveaux dossiers, 
 `SessionKey` secret). Une clé de session imposée sert au renommage et au déplacement. Les
 signatures sont datées à l'heure **serveur** (pas l'horloge locale).
 
+Posé au ticket 007 (envoi) : `generate_node_key(KeyPurpose::File | Folder, …)` — la clé d'un
+fichier est générée au profil `HAZARD_AEAD_PROFILE` (clé **v4** qui annonce `SEIPDv2` et les
+suites AEAD, comme JS `aeadProtect` et C# `ProtonAead` ; jamais v6, l'erreur de rclone) ;
+`generate_content_key` (clé de session `SEIPDv2` AES-256, donc GCM) ; `content_key_packet` (PKESK
+v6 vers la clé du fichier, même v4, et signature détachée des octets bruts par la clé du fichier) ;
+`encrypt_block` (paquet de données seul sous la clé de contenu, écrit à la suite du tampon de
+l'appelant, signature détachée binaire du clair par la clé d'adresse, à la C#) ;
+`encrypt_block_signature` (`EncSignature` : la signature chiffrée vers la clé du fichier, clé de
+session neuve, non AEAD) ; `sign_detached` (manifeste) ; `encrypt_signed` prend désormais
+`Compression::{None, Zlib}` (les xattr sont compressés). Tout le reste reste au profil par défaut,
+non AEAD (note 03 § 2).
+
 ### 4.4 bis Chaîne de clés du compte (`account/`)
 
 `GET core/v4/users` (clés utilisateur) puis `GET core/v4/addresses`, déverrouillage pur
@@ -381,11 +405,45 @@ Calqué sur le SDK (notes 02, 03, 10) :
     (disparus aussitôt, revenus aussitôt après restauration) ; aucune latence de listing après
     écriture (0 relecture sur 9 vérifications) ; formes des réponses `links` de nos dossiers, actifs
     et à la corbeille, identiques au faux serveur.
-- Envoi : brouillon (`POST drive/v2/volumes/{v}/files`), code de vérification, blocs de 4 Mio
-  chiffrés et signés, jeton de vérification, URL de stockage, `POST` multipart, validation avec
-  manifeste signé et xattr. Nouvelle révision : `CurrentRevisionID` (409 si le fichier a changé :
-  conflit, jamais forcé). Brouillon en conflit (2500 avec `ConflictDraftClientUID`) : supprimer
-  uniquement **notre** brouillon (même `ClientUID`, persistant dans la base d'état).
+- Envoi d'un nouveau fichier, posé au ticket 007 (`drive/upload.rs`,
+  `DriveClient::upload_new(dossier, nom, source: impl Read, taille, mtime, ClientUid) ->
+  UploadedFile { link_id, revision_id, size, sha1, blocks, confirmed }`), au format actuel des
+  clients officiels (« crypto 1.5 ») :
+  1. garde bac à sable sur le dossier (`precheck_destination`, puis ancêtres relus,
+     `Reach::BelowOrSelf`) **avant toute requête** ;
+  2. clé du fichier (AEAD, § 4.4), phrase secrète chiffrée pour la clé du dossier et signée
+     (détachée) par l'adresse du partage, nom chiffré et signé, `Hash`, clé de contenu `SEIPDv2`,
+     `ContentKeyPacket` (PKESK v6) et sa signature ; brouillon `POST volumes/{v}/files` avec
+     `SignatureAddress`, `ClientUID`, `MIMEType: application/octet-stream`,
+     `IntendedUploadSize` arrondi comme le SDK JS (rien sous 200 000 octets, sinon un multiple de
+     100 000 : la taille exacte n'est pas révélée). 2500 → `AlreadyExists { conflict }` (brouillons
+     compris) ; une réponse perdue → `DraftUnknown` (un brouillon peut tenir le nom, ticket 008) ;
+  3. données de vérification ; le `ContentKeyPacket` **du serveur** est rouvert et doit donner
+     la clé de contenu locale (sinon arrêt) ;
+  4. bloc par bloc (4 Mio de clair, séquentiel) : lecture (SHA-1 au fil de l'eau), chiffrement,
+     **contrôle avant envoi** : le bloc doit se déchiffrer, avec la clé rendue par le serveur, en
+     le clair lu (le contrôle du SDK JS ; un échec → rechiffré une fois, puis arrêt), jeton
+     `code XOR 32 premiers octets du chiffré`, `EncSignature`, `POST drive/blocks` (un bloc par
+     requête, comme le SDK C#), envoi au stockage ; URL expirée (404) → nouvelle URL, **une fois**
+     par bloc. Une source qui donne plus ou moins que la taille annoncée (fichier modifié pendant
+     la lecture) arrête l'envoi avant d'envoyer ce qui dépasse ;
+  5. manifeste (SHA-256 des blocs chiffrés par indice ; pas de miniatures) signé par l'adresse,
+     xattr `{"Common":{"ModificationTime","Size","BlockSizes","Digests":{"SHA1"}}}` (date au format
+     `toISOString` du SDK JS) chiffrés pour la clé du fichier, signés, compressés ; validation
+     `PUT …/revisions/{r}` (`ChecksumVerified: false` : le SHA-1 vient de cette même lecture).
+  Échecs : **avant la validation**, ou validation refusée (4xx), le brouillon est supprimé
+  (`DraftCleanup::Deleted`), seulement s'il est relu comme un brouillon de fichier sans révision
+  active, par `delete_multiple` (seul usage de cette route) ; sinon il est laissé et l'erreur le dit
+  (`Kept`). **Réponse de validation perdue** (réseau, réponse illisible, 5xx) : jamais rejouée ;
+  le fichier est relu : actif avec notre révision → `Ok` (`CommitConfirmation::ReadBack`) ;
+  encore brouillon → `CommitUnconfirmed(NotCommitted)`, brouillon **laissé** (une validation en
+  vol pourrait encore aboutir) ; sinon `Unknown`. L'appelant décide.
+  Mémoire mesurée (test `upload_memory`, octets du tas) : 20,4 Mio de pic pour 64 Mio, faux
+  serveur compris. Pas encore : parallélisme (ticket 022), miniatures, chemin « petit fichier »,
+  type MIME selon l'extension.
+- Nouvelle révision (ticket 008) : `CurrentRevisionID` (409 si le fichier a changé : conflit,
+  jamais forcé). Brouillon en conflit (2500 avec `ConflictDraftClientUID`) : supprimer uniquement
+  **notre** brouillon (même `ClientUID`, persistant dans la base d'état).
 - Téléchargement, posé au ticket 006 (`drive/download.rs`, `DriveClient::download(fichier,
   dossier parent, destination: impl Write) -> DownloadReport`). **Un téléchargement qui ne
   vérifie pas n'est jamais publié** (les SDK, eux, écrivent avant de vérifier). Dans l'ordre,
@@ -419,14 +477,17 @@ Calqué sur le SDK (notes 02, 03, 10) :
   téléchargement autorisé sur les seuls contrôles 1–4 (manifeste signé exigé) ; le rapport dit
   `DeclaredCheck::NotDeclared` / `Unreadable`, et le SHA-1 calculé pendant le téléchargement
   (`DownloadReport::sha1`) devient celui de l'état synchronisé. Jamais un « même contenu » déduit
-  d'un SHA-1 absent (§ 6.2). Mémoire mesurée (test `download_memory`, pic de RSS remis à zéro par
-  `/proc/self/clear_refs`) : ≈ 25 Mio de croissance pour 16, 64 ou 160 Mio, faux serveur compris.
+  d'un SHA-1 absent (§ 6.2). Mémoire mesurée (test `download_memory`) : depuis le ticket 007 en
+  **octets du tas** (allocateur de test `peak_alloc`, pic remis à zéro avant le transfert), et non
+  plus en RSS, qui variait avec la charge de la machine (gate rouge une fois à 35 Mio) : 20,3 Mio
+  de pic pour 64 Mio, à l'octet près d'un essai à l'autre, faux serveur compris ; borne 6 blocs.
   Débit : un bloc à la fois ; le parallélisme (deux blocs en vol, quatre transferts) viendra avec
   le ticket 022.
 - Événements : § 7.2.
 
 Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
-une borne d'environ 50 Mio quelle que soit la taille des fichiers.
+une borne d'environ 50 Mio quelle que soit la taille des fichiers. Aujourd'hui (tickets 006–007),
+un bloc à la fois par transfert : ≈ 20 Mio de tas au pic, envoi comme téléchargement.
 
 ---
 
@@ -746,7 +807,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
 | `pdrive waybar` | § 12. |
-| `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. |
+| `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Faute de base d'état (ticket 012), son `ClientUID` est tiré au hasard à chaque appel. |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
 
@@ -893,7 +954,21 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    paginé avec jetons de stockage, stockage qui répond 404 aux jetons expirés ; injections :
    blocs modifiés ou tronqués (le condensat listé reste celui de l'envoi, comme sur le vrai
    serveur), expiration à la n-ième lecture de bloc, changement de l'arbre à la n-ième lecture,
-   pannes par route (`fail_matching`). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   pannes par route (`fail_matching`). Envoi (ticket 007, `fake-proton/src/upload.rs`, règles
+   numérotées comme le tableau 5.1 de la note 08) : brouillon (champs connus seulement, armures,
+   paquet de clé PKESK, `Hash` unique brouillons compris, 2500 avec
+   `ConflictDraftRevisionID`/`ConflictDraftClientUID`), code de vérification **aléatoire** par
+   brouillon, `drive/blocks` (adresse et volume du partage, `Verifier` **exigé**, indices ≥ 1,
+   pas de miniatures), stockage (cadrage multipart exact, jeton = code XOR bloc sinon 422/200501,
+   bloc vide 400/2003, > 5 300 000 octets refusé, bloc `SEIPDv2` exigé pour un PKESK v6 et v1 pour
+   v3, SHA-256 calculé à la réception), validation (tous les blocs annoncés reçus, indices
+   consécutifs depuis 1, `ManifestSignature` **vérifiée** avec les clés publiques de l'adresse sur
+   les SHA-256 reçus, validation unique), `delete_multiple` réservé aux brouillons (2511 sinon).
+   `inspect_file` relit un fichier envoyé avec `proton-rpgp` seul (clé AEAD annoncée, PKESK v6,
+   signature de la clé de contenu, blocs `SEIPDv2` et leur `EncSignature`, manifeste, xattr, clair).
+   Pannes : `Fault::AnswerLate` (traite puis répond après le délai du client : validation perdue),
+   `fault_matching` (n'importe quelle panne sur un motif), `discard_uploaded_content` (garde les
+   condensats, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
 5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
    `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,
@@ -935,7 +1010,8 @@ Crypto v2 (à porter quand Proton la publiera dans le SDK).
 
 ## 18. Risques et questions ouvertes
 
-- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), et pour les écritures de métadonnées (ticket 005) ; à revérifier pour l'envoi de blocs.
+- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), et pour les écritures de métadonnées (ticket 005) ; à revérifier pour l'envoi de blocs (ticket 009).
+- **Envoi jamais essayé en réel** (ticket 007, faux serveur seulement) : sémantique du `VerificationCode` de `/verification`, hôte des `BareURL` d'envoi (garde `BlockUrl`), réponse du stockage, `delete_multiple` sur nos brouillons, lisibilité par l'application web d'une clé v4 AEAD + contenu `SEIPDv2` (note 03 § 14) : à observer au ticket 009.
 - **Rafraîchissement de la session importée** sous notre identifiant : accepté (§ 14, 28/11).
 - **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
 - **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.

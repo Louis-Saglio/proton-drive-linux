@@ -567,6 +567,17 @@ impl AuthenticatedClient {
         self.authenticated(|auth| self.api.fetch_block(url, token, auth))
     }
 
+    /// Uploads one encrypted block to the storage, with the session's headers like the
+    /// downloads, and the same handling of 401.
+    pub(crate) fn upload_block(
+        &self,
+        url: &BlockUrl,
+        token: &StorageToken,
+        block: &crate::api::FramedBlock,
+    ) -> Result<Vec<u8>, RequestError> {
+        self.authenticated(|auth| self.api.upload_block(url, token, block, auth))
+    }
+
     fn authenticated(
         &self,
         send: impl Fn(Auth<'_>) -> Result<Vec<u8>, SendError>,

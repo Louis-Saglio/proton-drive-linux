@@ -25,9 +25,12 @@ mod download;
 mod drive;
 pub use drive::{
     BLOCK_SIZE, ContentFormat, ContentOptions, Damage, Declared, DriveBuilder, FakeBlock,
-    FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail, FileSpec,
-    InspectedNode, RevisionSigner, SignatureCheck, inspect_node, realistic_id,
+    FakeDraft, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail,
+    FileSpec, InspectedFile, InspectedNode, RequestedBlock, RevisionSigner, SignatureCheck,
+    inspect_file, inspect_node, realistic_id,
 };
+mod upload;
+pub use upload::packet_version;
 mod keys;
 mod writes;
 pub use keys::{
@@ -133,6 +136,9 @@ pub enum Fault {
     },
     /// Wait before processing the request normally.
     Delay(Duration),
+    /// Process the request at once, then wait before answering: a write that happened but whose
+    /// answer a client that gives up sooner never gets (a lost commit answer, note 08 § 5.2).
+    AnswerLate(Duration),
 }
 
 type Hook = Box<dyn FnMut(&RecordedRequest) + Send>;
@@ -160,8 +166,8 @@ struct State {
     /// twice" case that loses the session.
     consumed_refresh_tokens: Vec<String>,
     faults: VecDeque<Fault>,
-    /// Failures applied to every matching request, for as long as the fake runs.
-    persistent_faults: Vec<(Matcher, u16)>,
+    /// Faults applied to every matching request, for as long as the fake runs.
+    persistent_faults: Vec<(Matcher, Fault)>,
     children_page_size: usize,
     /// Listed among the children but absent from metadata batches: deleted in between.
     missing_from_batches: Vec<String>,
@@ -177,6 +183,11 @@ struct State {
     expire_at_fetch: Option<u64>,
     /// At this fetch, the Drive changes first.
     change_at_fetch: Option<(u64, DriveChange)>,
+    /// Storage tokens handed out for block uploads.
+    upload_tokens: HashMap<String, upload::UploadToken>,
+    /// Keep only the hash of uploaded blocks, not their bytes: for the memory measure of an
+    /// upload, which must not count the fake's own copy of the file.
+    discard_uploaded_content: bool,
 }
 
 type DriveChange = Box<dyn FnOnce(&mut FakeDrive) + Send>;
@@ -247,6 +258,8 @@ impl FakeProton {
                 block_fetches: 0,
                 expire_at_fetch: None,
                 change_at_fetch: None,
+                upload_tokens: HashMap::new(),
+                discard_uploaded_content: false,
             }),
             hook: Mutex::new(None),
         });
@@ -327,10 +340,25 @@ impl FakeProton {
         matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
         status: u16,
     ) {
+        self.fault_matching(
+            matches,
+            Fault::Status {
+                status,
+                retry_after: None,
+            },
+        );
+    }
+
+    /// Applies `fault` to every request for which `matches` is true, from now on.
+    pub fn fault_matching(
+        &self,
+        matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
+        fault: Fault,
+    ) {
         self.shared
             .state()
             .persistent_faults
-            .push((Box::new(matches), status));
+            .push((Box::new(matches), fault));
     }
 
     pub fn set_children_page_size(&self, size: usize) {
@@ -349,9 +377,20 @@ impl FakeProton {
     /// Expires every storage token handed out so far, as 30 minutes would: the storage answers
     /// 404 for them, and a new listing of the revision gives new ones.
     pub fn expire_block_urls(&self) {
-        for token in self.shared.state().storage_tokens.values_mut() {
+        let mut state = self.shared.state();
+        for token in state.storage_tokens.values_mut() {
             token.expired = true;
         }
+        for token in state.upload_tokens.values_mut() {
+            token.expired = true;
+        }
+    }
+
+    /// From now on, keeps the hash of each uploaded block but not its bytes, neither in the
+    /// Drive nor in the request log: the files uploaded can no longer be downloaded, and the
+    /// fake's memory no longer grows with them.
+    pub fn discard_uploaded_content(&self) {
+        self.shared.state().discard_uploaded_content = true;
     }
 
     /// Expires every token handed out so far just before the `fetch`-th block fetch from now
@@ -469,15 +508,19 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
     };
     let fault = {
         let mut state = shared.state();
-        state.log.push(recorded.clone());
+        if state.discard_uploaded_content && recorded.path == upload::UPLOAD_PATH {
+            state.log.push(RecordedRequest {
+                body: Vec::new(),
+                ..recorded.clone()
+            });
+        } else {
+            state.log.push(recorded.clone());
+        }
         let persistent = state
             .persistent_faults
             .iter()
             .find(|(matches, _)| matches(&recorded))
-            .map(|(_, status)| Fault::Status {
-                status: *status,
-                retry_after: None,
-            });
+            .map(|(_, fault)| fault.clone());
         persistent.or_else(|| state.faults.pop_front())
     };
     if let Some(hook) = shared
@@ -512,6 +555,13 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
                 let reply = route(&mut shared.state(), &recorded);
+                respond(request, reply);
+            });
+        }
+        Some(Fault::AnswerLate(delay)) => {
+            let reply = route(&mut shared.state(), &recorded);
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
                 respond(request, reply);
             });
         }
@@ -626,6 +676,15 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
                 request.header("pm-storage-token"),
             )
         }
+        // [S] As for downloads: the token opens the slot, the session headers come along.
+        ("POST", upload::UPLOAD_PATH) => upload::store_block(
+            state.user.drive.as_mut(),
+            &state.upload_tokens,
+            request.header("pm-storage-token"),
+            request.header("content-type"),
+            &request.body,
+            state.discard_uploaded_content,
+        ),
         (method, path) if path.starts_with("drive/") => match authenticate(state, request) {
             Ok(()) => drive_route(state, method, path, &request.body),
             Err(reply) => reply,
@@ -641,6 +700,21 @@ fn not_exists() -> Reply {
 
 fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Reply {
     let serial = state.serial();
+    if (method, target) == ("POST", "drive/blocks") {
+        let State {
+            user,
+            upload_tokens,
+            base_url,
+            ..
+        } = state;
+        let Some(drive) = user.drive.as_mut() else {
+            return not_exists();
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Reply::error(400, 2001, "Body is not JSON");
+        };
+        return upload::request_blocks(drive, upload_tokens, base_url, serial, &body);
+    }
     {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let segments: Vec<&str> = path.split('/').collect();
@@ -685,6 +759,7 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
         .collect();
     let children_page_size = state.children_page_size;
     let missing_from_batches = state.missing_from_batches.clone();
+    let addresses = state.user.addresses.clone();
     let Some(drive) = &mut state.user.drive else {
         // [V] `my-files` without a volume: Code 2501 (`shares/manager.ts:76-80`).
         return not_exists();
@@ -693,11 +768,28 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
     let segments: Vec<&str> = path.split('/').collect();
     let writes = match (method, segments.as_slice()) {
         ("POST", ["drive", "v2", "volumes", volume, "folders"]) => Some((*volume, "folders", None)),
+        ("POST", ["drive", "v2", "volumes", volume, "files"]) => Some((*volume, "files", None)),
+        (
+            "PUT",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "files",
+                link,
+                "revisions",
+                revision,
+            ],
+        ) => Some((*volume, "commit", Some((*link, *revision)))),
+        ("POST", ["drive", "v2", "volumes", volume, "delete_multiple"]) => {
+            Some((*volume, "delete", None))
+        }
         ("PUT", ["drive", "v2", "volumes", volume, "links", link, "rename"]) => {
-            Some((*volume, "rename", Some(*link)))
+            Some((*volume, "rename", Some((*link, ""))))
         }
         ("PUT", ["drive", "v2", "volumes", volume, "links", link, "move"]) => {
-            Some((*volume, "move", Some(*link)))
+            Some((*volume, "move", Some((*link, ""))))
         }
         ("POST", ["drive", "v2", "volumes", volume, "trash_multiple"]) => {
             Some((*volume, "trash", None))
@@ -727,8 +819,11 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
         };
         return match (operation, link) {
             ("folders", _) => writes::create_folder(drive, &emails, &body, serial),
-            ("rename", Some(link)) => writes::rename(drive, &emails, link, &body),
-            ("move", Some(link)) => writes::move_node(drive, &emails, link, &body),
+            ("files", _) => upload::create_file(drive, &emails, &body, serial),
+            ("commit", Some(ids)) => upload::commit(drive, &addresses, ids, &body),
+            ("delete", _) => upload::delete_drafts(drive, &body),
+            ("rename", Some((link, _))) => writes::rename(drive, &emails, link, &body),
+            ("move", Some((link, _))) => writes::move_node(drive, &emails, link, &body),
             ("trash", _) => writes::trash(drive, &body),
             ("restore", _) => writes::restore(drive, &body),
             _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
@@ -759,6 +854,25 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 return not_exists();
             }
             links(drive, body, &missing_from_batches)
+        }
+        (
+            "GET",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "links",
+                link,
+                "revisions",
+                revision,
+                "verification",
+            ],
+        ) if query.is_empty() => {
+            if *volume != drive.volume_id {
+                return not_exists();
+            }
+            upload::verification(drive, link, revision)
         }
         _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
     }

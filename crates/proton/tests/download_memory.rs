@@ -1,10 +1,12 @@
-//! Bounded memory: a 64 MiB file downloads without ever holding more than a couple of blocks.
+//! Bounded memory: a 64 MiB file downloads without ever holding more than a few blocks.
 //!
-//! Measured on the process itself: the peak resident set (`VmHWM`) is reset just before the
-//! download (`/proc/self/clear_refs`, Linux ≥ 4.0) and read after it. A counting allocator would
-//! need `unsafe`, which the workspace forbids. Alone in its test binary, so that no other test
-//! allocates meanwhile; the fake server, in the same process, already holds the encrypted file
-//! before the measure starts, and serves one block at a time.
+//! Measured in bytes of heap, not in resident memory: a counting global allocator
+//! (`peak_alloc`) gives the live bytes and their peak, which is reset just before the download.
+//! The resident set measured before (ticket 006) also counted what the system allocator keeps for
+//! later and varied with the load of the machine (once 35 MiB for a 32 MiB bound); heap bytes do
+//! not depend on either. Alone in its test binary, so that no other test allocates meanwhile; the
+//! fake server, in the same process, already holds the encrypted file before the measure starts,
+//! and its copy of the block it serves counts in the peak.
 
 #![cfg(test)]
 
@@ -18,22 +20,10 @@ use pdrive_proton::account::{ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::drive::{DriveClient, list_folder, open_my_files};
 use pdrive_proton::sandbox::Sandbox;
 
-const FILE_SIZE: usize = 64 * 1024 * 1024;
+#[global_allocator]
+static HEAP: peak_alloc::PeakAlloc = peak_alloc::PeakAlloc;
 
-/// `VmRSS` or `VmHWM` of this process, in bytes.
-fn memory(field: &str) -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|line| line.starts_with(field)).unwrap();
-    let kib: u64 = line
-        .trim_start_matches(field)
-        .trim_start_matches(':')
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .unwrap();
-    kib * 1024
-}
+const FILE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Counts what is written and keeps nothing.
 struct Counter(u64);
@@ -81,25 +71,27 @@ fn a_64_mib_file_downloads_holding_a_few_blocks_at_most() {
     let drive = DriveClient::new(&client, &account, &my_files, Sandbox::Unrestricted);
     let mut counter = Counter(0);
 
-    std::fs::write("/proc/self/clear_refs", "5").unwrap();
-    let before = memory("VmRSS");
+    let before = HEAP.current_usage();
+    HEAP.reset_peak_usage();
     let report = drive
         .download(file.node(), my_files.root(), &mut counter)
         .unwrap();
-    let peak = memory("VmHWM");
+    let growth = HEAP.peak_usage().saturating_sub(before);
 
     assert_eq!(report.size, ByteCount::new(FILE_SIZE as u64));
     assert_eq!(counter.0, FILE_SIZE as u64);
     assert_eq!(report.blocks, FILE_SIZE / BLOCK_SIZE);
-    let growth = peak.saturating_sub(before);
-    eprintln!("peak growth during the download: {} KiB", growth / 1024);
-    // One block in flight on each side: its encrypted copy in the fake's answer and in pdrive's
-    // buffer, its plaintext, the decryption's own buffers, and what the allocator of each
-    // thread keeps for the next block. Measured on 2026-11-28: about 25 MiB, the same for files
-    // of 16, 64 and 160 MiB. Holding the file would take 64 MiB at least.
-    let bound = 8 * BLOCK_SIZE as u64;
+    eprintln!(
+        "peak heap growth during the download: {} KiB",
+        growth / 1024
+    );
+    // One block at a time on each side: the fake's copy of the block it serves, pdrive's
+    // response buffer, the decryption's working buffer and the plaintext. Measured on
+    // 2026-11-28: 20 801 KiB, the same on every run (about five blocks). Holding the file would
+    // take 64 MiB at least; a few blocks is the design (ARCHITECTURE § 4.5).
+    let bound = 6 * BLOCK_SIZE;
     assert!(
         growth < bound,
-        "the download grew the process by {growth} bytes (bound: {bound})"
+        "the download grew the heap by {growth} bytes at its peak (bound: {bound})"
     );
 }

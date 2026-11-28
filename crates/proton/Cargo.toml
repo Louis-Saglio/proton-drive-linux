@@ -47,6 +47,12 @@ getrandom = "0.4"
 fake-proton = { path = "../fake-proton" }
 # Dossiers temporaires pour le fichier de session des tests.
 tempfile = "3"
+# Allocateur global de test qui compte les octets vivants du tas et leur pic (remis à zéro à
+# volonté) : la borne mémoire des transferts se mesure en octets alloués, déterministe, et non
+# plus en RSS, que la charge de la machine et l'allocateur faisaient varier. Écrire un tel
+# allocateur demande `unsafe`, interdit dans le workspace ; celui-ci tient en 200 lignes, MIT,
+# sans dépendance. Tests seulement (`download_memory.rs`, `upload_memory.rs`).
+peak_alloc = "0.3"
 
 [lints]
 workspace = true

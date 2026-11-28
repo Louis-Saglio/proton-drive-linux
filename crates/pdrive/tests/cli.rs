@@ -752,6 +752,166 @@ fn get_never_overwrites_and_never_reads_outside_the_test_folder() {
 }
 
 #[test]
+fn put_uploads_into_the_test_folder_and_get_brings_it_back_identical() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("report été.bin");
+    std::fs::write(&source, content(10_240, 3)).unwrap();
+    let run = |args: &[&str]| {
+        let output = command(&fake, &session, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert_no_secret(&output, &tokens);
+        text(&output.stdout)
+    };
+    run(&["mkdir", "/proton-drive-linux-tests"]);
+    run(&["mkdir", "/proton-drive-linux-tests/run"]);
+    let writes_before = writes(&fake).len();
+
+    // Into a folder, under its own name; then to a new name.
+    assert_eq!(
+        run(&[
+            "put",
+            source.to_str().unwrap(),
+            "/proton-drive-linux-tests/run"
+        ]),
+        format!(
+            "Uploaded {} to /proton-drive-linux-tests/run/report été.bin (10 KiB)\n",
+            source.display()
+        )
+    );
+    assert_eq!(
+        run(&[
+            "put",
+            source.to_str().unwrap(),
+            "/proton-drive-linux-tests/run/copy.bin"
+        ]),
+        format!(
+            "Uploaded {} to /proton-drive-linux-tests/run/copy.bin (10 KiB)\n",
+            source.display()
+        )
+    );
+    assert_eq!(
+        run(&["ls", "/proton-drive-linux-tests/run"]),
+        "copy.bin\nreport été.bin\n"
+    );
+    // Draft, verification, block URL, block, commit, twice.
+    let expected: Vec<String> = (0..2)
+        .flat_map(|n| {
+            [
+                "POST files".to_owned(),
+                "POST blocks".to_owned(),
+                "POST uploads".to_owned(),
+                format!("PUT {}", revision_of_upload(&fake, n)),
+            ]
+        })
+        .collect();
+    assert_eq!(writes(&fake)[writes_before..], expected);
+
+    let downloads = tempfile::tempdir().unwrap();
+    run(&[
+        "get",
+        "/proton-drive-linux-tests/run/report été.bin",
+        downloads.path().to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read(downloads.path().join("report été.bin")).unwrap(),
+        content(10_240, 3)
+    );
+}
+
+/// The revision ID that the `n`-th commit of the run was for (the last segment of its path).
+fn revision_of_upload(fake: &FakeProton, n: usize) -> String {
+    fake.requests()
+        .into_iter()
+        .filter(|request| request.method == "PUT" && request.path.contains("/revisions/"))
+        .nth(n)
+        .unwrap()
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn put_never_overwrites_and_never_writes_outside_the_test_folder() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("notes.txt");
+    std::fs::write(&source, b"local notes").unwrap();
+    let source = source.to_str().unwrap();
+    let refused = |args: &[&str], expected: &str| {
+        let output = command(&fake, &session, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert_no_secret(&output, &tokens);
+    };
+
+    refused(
+        &["put", source, "/Documents"],
+        "/proton-drive-linux-tests does not exist",
+    );
+    command(&fake, &session, &["mkdir", "/proton-drive-linux-tests"]);
+    command(
+        &fake,
+        &session,
+        &["put", source, "/proton-drive-linux-tests"],
+    );
+    let before = writes(&fake).len();
+
+    refused(&["put", source, "/"], "outside the test folder");
+    refused(&["put", source, "/Documents"], "not inside the test folder");
+    refused(
+        &["put", source, "/proton-drive-linux-tests"],
+        "/proton-drive-linux-tests/notes.txt already exists",
+    );
+    refused(&["put", source, "/notes.txt"], "/notes.txt already exists");
+    refused(
+        &[
+            "put",
+            local.path().to_str().unwrap(),
+            "/proton-drive-linux-tests",
+        ],
+        "is not a regular file",
+    );
+    refused(
+        &[
+            "put",
+            local.path().join("missing").to_str().unwrap(),
+            "/proton-drive-linux-tests",
+        ],
+        "No such file",
+    );
+
+    // Only the draft of the name already taken reached Proton, which refused it (like the SDKs,
+    // pdrive does not look the name up first: the server's answer is the authority); nothing
+    // else, and nothing was created.
+    assert_eq!(writes(&fake)[before..], ["POST files"]);
+    let links = fake.drive().unwrap().links.len();
+    assert_eq!(
+        links, 8,
+        "the 6 nodes made, the test folder, the one upload"
+    );
+}
+
+#[test]
 fn whoami_help_states_the_client_is_unofficial() {
     let output = pdrive().args(["whoami", "--help"]).output().unwrap();
 

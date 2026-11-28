@@ -32,11 +32,11 @@ fn out_of_sync(message: &str) -> Reply {
     Reply::error(422, 2000, message)
 }
 
-fn invalid(message: &str) -> Reply {
+pub(crate) fn invalid(message: &str) -> Reply {
     Reply::error(422, 2001, message)
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -46,7 +46,10 @@ fn now() -> i64 {
 
 /// The body as a JSON object whose fields are all in `allowed`. [S] stricter: a field pdrive
 /// misnames (`SignatureAddress` for `SignatureEmail`, note 02 § 9.1) must not go unnoticed.
-fn object<'a>(body: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, Reply> {
+pub(crate) fn object<'a>(
+    body: &'a Value,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>, Reply> {
     let Some(fields) = body.as_object() else {
         return Err(Reply::error(400, 2001, "Body is not a JSON object"));
     };
@@ -58,7 +61,11 @@ fn object<'a>(body: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value
 
 /// [S] An armored `OpenPGP` block of the given type (`MESSAGE`, `SIGNATURE`,
 /// `PRIVATE KEY BLOCK`): the real server parses them, the fake only checks they are one.
-fn armored<'a>(fields: &'a Map<String, Value>, name: &str, kind: &str) -> Result<&'a str, Reply> {
+pub(crate) fn armored<'a>(
+    fields: &'a Map<String, Value>,
+    name: &str,
+    kind: &str,
+) -> Result<&'a str, Reply> {
     let text = fields
         .get(name)
         .and_then(Value::as_str)
@@ -73,7 +80,7 @@ fn armored<'a>(fields: &'a Map<String, Value>, name: &str, kind: &str) -> Result
 }
 
 /// [V] `Hash`: 64 lowercase hexadecimal characters (note 02 § 7.2).
-fn hash<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, Reply> {
+pub(crate) fn hash<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, Reply> {
     let text = fields
         .get(name)
         .and_then(Value::as_str)
@@ -91,7 +98,7 @@ fn hash<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, Reply
 
 /// [S] stricter: a signature e-mail must be one of the account's addresses (the real server
 /// answers 2001 for a wrong one, note 02 § 12).
-fn email<'a>(
+pub(crate) fn email<'a>(
     fields: &'a Map<String, Value>,
     name: &str,
     emails: &[String],
@@ -107,23 +114,23 @@ fn email<'a>(
     }
 }
 
-fn find<'a>(drive: &'a FakeDrive, link_id: &str) -> Option<&'a FakeLink> {
+pub(crate) fn find<'a>(drive: &'a FakeDrive, link_id: &str) -> Option<&'a FakeLink> {
     drive.links.iter().find(|link| link.link_id == link_id)
 }
 
-fn find_mut<'a>(drive: &'a mut FakeDrive, link_id: &str) -> Option<&'a mut FakeLink> {
+pub(crate) fn find_mut<'a>(drive: &'a mut FakeDrive, link_id: &str) -> Option<&'a mut FakeLink> {
     drive.links.iter_mut().find(|link| link.link_id == link_id)
 }
 
 /// [V] an active folder (note 02 § 9.1: 2501 "parent inactive").
-fn is_active_folder(drive: &FakeDrive, link_id: &str) -> bool {
+pub(crate) fn is_active_folder(drive: &FakeDrive, link_id: &str) -> bool {
     find(drive, link_id).is_some_and(|link| link.folder.is_some() && link.state == 1)
 }
 
 /// [V] `Hash` values are unique among the children of a folder (2500). Drafts hold their name
 /// too ([V] `ConflictDraftRevisionID`). [S] a trashed node does not: the web client lets one
 /// create a node of the same name after trashing one, and restoring then conflicts.
-fn holder_of<'a>(
+pub(crate) fn holder_of<'a>(
     drive: &'a FakeDrive,
     parent: &str,
     name_hash: &str,
@@ -393,7 +400,7 @@ pub(crate) fn move_node(
 
 /// The `LinkIDs` of a batch body. [S] stricter: no duplicate, no empty batch, at most the
 /// JS SDK's batch.
-fn batch_ids(body: &Value) -> Result<Vec<String>, Reply> {
+pub(crate) fn batch_ids(body: &Value) -> Result<Vec<String>, Reply> {
     let fields = object(body, &["LinkIDs"])?;
     let ids: Vec<String> = fields
         .get("LinkIDs")
@@ -424,7 +431,12 @@ fn batch_ids(body: &Value) -> Result<Vec<String>, Reply> {
 }
 
 /// One entry of a multi-status answer ([V] `types:6940-6947`).
-fn item(link_id: &str, code: i64, message: Option<&str>, conflict: Option<&str>) -> Value {
+pub(crate) fn item(
+    link_id: &str,
+    code: i64,
+    message: Option<&str>,
+    conflict: Option<&str>,
+) -> Value {
     let response = match (message, conflict) {
         (None, _) => json!({ "Code": code }),
         (Some(message), None) => json!({ "Code": code, "Error": message, "Details": {} }),

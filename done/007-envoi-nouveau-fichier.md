@@ -100,3 +100,71 @@ Nouvelle révision d'un fichier existant (008), miniatures, chemin « petit fich
 
 ## À faire d'abord (ajouté par Hermes, 28/11 02:45)
 Le gate est passé au ROUGE une fois après le ticket 006 : `crates/proton/tests/download_memory.rs` a mesuré une croissance de 35 952 Kio pour une borne de 32 Mio, alors qu'il passe 3 fois sur 3 lancé seul et que le gate complet est repassé vert. La machine est très chargée cette nuit (une dizaine d'agents). Un test mesuré sur le RSS du processus est instable. Rends-le déterministe, par exemple en comptant les octets alloués avec un allocateur global de test plutôt que le RSS, et garde une borne qui prouve bien « quelques blocs au plus ». Ne te contente pas d'élargir la borne.
+
+## Notes d'implémentation
+
+### Fait d'abord : test de mémoire déterministe
+- `download_memory.rs` ne mesure plus le RSS mais les **octets du tas** : allocateur global de
+  test `peak_alloc` (0.3, MIT, sans dépendance, dev-dependency de `pdrive-proton` ; l'écrire
+  nous-mêmes demandait `unsafe`, interdit). Pic remis à zéro juste avant le transfert. Mesuré :
+  20 801 Kio pour 64 Mio, **identique à l'octet près** d'un essai à l'autre (faux serveur compris :
+  sa copie du bloc servi compte). Borne : 6 blocs (24 Mio), soit « quelques blocs » ; tenir le
+  fichier en prendrait 64.
+
+### Envoi (`crates/proton/src/drive/upload.rs`)
+- `DriveClient::upload_new(dossier, nom, source: impl Read, taille, mtime, &ClientUid) ->
+  UploadedFile { link_id, revision_id, size, sha1, blocks, confirmed }`. Séquence et règles :
+  ARCHITECTURE § 4.5. Format : clé de fichier v4 qui annonce `SEIPDv2` (`HAZARD_AEAD_PROFILE`),
+  clé de contenu `SEIPDv2` AES-256-GCM dans un PKESK v6, blocs = paquet de données seul, signature
+  détachée par la clé d'adresse, `EncSignature` à la C# (clé de session neuve, non AEAD), manifeste
+  signé, xattr compressés et signés.
+- Chaque bloc est **déchiffré avant envoi** avec la clé de contenu rendue par le serveur
+  (`/verification`) et comparé au clair lu (contrôle du SDK JS) ; un écart → rechiffré une fois,
+  puis arrêt.
+- Échec avant validation (ou validation refusée par un 4xx) → suppression de **notre** brouillon,
+  seulement s'il est relu comme brouillon (`DraftCleanup`). Réponse de validation perdue →
+  relecture : `Ok(confirmed: ReadBack)` si notre révision est active, sinon
+  `CommitUnconfirmed { NotCommitted | Unknown }`, brouillon laissé, rien n'est rejoué.
+- Décision d'architecture : `delete_multiple` (suppression définitive) n'entre **pas** dans la
+  liste blanche : `Route::new` le refuse toujours (le test existant est inchangé) ; seul
+  `Route::delete_own_drafts`, `pub(crate)`, le construit, pour ce seul usage.
+- Envoi au stockage (`api::MultipartBlock`) : bloc chiffré écrit directement dans le corps
+  multipart (aucune copie), réessayé comme une lecture (mêmes octets, même case), 404 → nouvelle
+  URL une fois par bloc. `POST drive/blocks` et la validation ne sont jamais rejoués.
+- `ModificationTime::from_unix` / `to_rfc3339` (format `toISOString`).
+- `pdrive put <local> </distant>` : comme cp(1), jamais sur un nom pris, bac à sable en session
+  importée, `fstat` avant/après pour signaler un fichier modifié pendant l'envoi.
+
+### Faux serveur (`crates/fake-proton/src/upload.rs`)
+- Brouillon, vérification (code aléatoire par brouillon), `drive/blocks` (`Verifier` exigé),
+  stockage (jeton vérifié 200501, bloc vide 2003, taille max, cohérence PKESK v6 ↔ SEIPD v2),
+  validation (blocs annoncés = reçus, consécutifs depuis 1, **signature du manifeste vérifiée** avec
+  la clé publique de l'adresse sur les SHA-256 calculés à la réception), `delete_multiple` réservé
+  aux brouillons. Chaque règle porte sa source (`[V]`/`[R]`/`[S]`, numéros du tableau 5.1 de la
+  note 08) et a son test unitaire.
+- `inspect_file` : relecture indépendante (proton-rpgp seul) de tout ce que pdrive écrit.
+- `Fault::AnswerLate`, `fault_matching`, `discard_uploaded_content`.
+
+### Tests (critères d'acceptation)
+- `tests/upload.rs` : tailles 0, 1, 4 Mio, 4 Mio + 1, 10 Mio, aller-retour `upload_new` puis
+  `download` identique (rapport `Matched`/`Matched`/`Valid`) ; relecture indépendante ; PKESK v6
+  et blocs SEIPDv2 sur les octets ; nom pris (fichier et brouillon) → `AlreadyExists` ; coupure
+  pendant le 2e bloc → brouillon supprimé, rien de visible ; fichier qui change pendant la lecture
+  (plus court, plus long, erreur de lecture) → rien de validé ; réponse de validation perdue →
+  relue, une seule validation, pas de doublon ; validation perdue avant d'avoir eu lieu →
+  `NotCommitted` ; URL expirée renouvelée une fois ; bac à sable.
+- `tests/upload_memory.rs` : 64 Mio envoyés, 20 856 Kio de pic de tas (borne 6 blocs).
+- `pdrive/tests/cli.rs` : `put` puis `get` identique ; refus hors du dossier de test, nom pris,
+  dossier local, fichier absent.
+- `./gate.sh` vert.
+
+### Limites connues
+- **Pas d'essai réel** (prévu au ticket 009 par ce ticket) : rien n'a été envoyé au compte de
+  Louis cette nuit ; points à observer listés dans `todo/009` (« Hérité du ticket 007 »).
+- Séquentiel (un bloc à la fois) ; parallélisme au ticket 022. Pas de miniatures, pas de chemin
+  « petit fichier », `MIMEType` toujours `application/octet-stream`.
+- `ClientUid` de `pdrive put` aléatoire à chaque appel (pas de base d'état) ; un brouillon
+  orphelin (crash, `DraftUnknown`, `CommitUnconfirmed`) bloque le nom jusqu'au ticket 008, qui en
+  hérite (avec le décodage des `Details` de brouillon dans `ApiFailure`).
+- `ChecksumVerified` toujours `false` (le SHA-1 vient de la lecture même).
+- `XAttr` limité à 65 535 octets : `BlockSizes` d'un fichier de plus de ~30 Gio à vérifier (022).

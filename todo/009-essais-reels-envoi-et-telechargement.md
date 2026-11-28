@@ -64,3 +64,20 @@ serveur s'ils diffèrent (règles `[S]` aujourd'hui) :
 Ne télécharger que des fichiers créés par le test, sous le dossier de test : `pdrive get` et
 `DriveClient::download` passent par la garde bac à sable (refus avant toute requête de révision ou
 de bloc, testé contre le faux serveur).
+
+## Hérité du ticket 007
+
+L'envoi n'a jamais parlé au vrai serveur (le ticket 007 prévoyait l'essai réel ici). À observer,
+et à reporter dans le faux serveur (règles `[S]` de `fake-proton/src/upload.rs`) :
+- réponse de `POST drive/v2/volumes/{v}/files` (`File.ID`, `File.RevisionID`) et du
+  `GET …/links/{l}/revisions/{r}/verification` (`VerificationCode` : 32 octets ? égal aux 32
+  derniers octets du `ContentKeyPacket` ?) ; acceptation de nos jetons (`200501` sinon) ;
+- hôte des `BareURL` d'envoi (garde `api::BlockUrl` : `https://<hôte>.proton.me/…` seulement ;
+  sinon l'envoi s'arrête avant d'envoyer quoi que ce soit, brouillon supprimé) et réponse du
+  stockage à un envoi réussi ;
+- `delete_multiple` sur un brouillon à nous (le test peut provoquer un échec à mi-chemin, par une
+  source qui renvoie une erreur de lecture, pour l'observer) ;
+- **lisibilité dans l'application web** d'un fichier pdrive (clé v4 AEAD, contenu `SEIPDv2`,
+  `MIMEType: application/octet-stream` : l'aperçu web dépend peut-être du type ; noter ce que voit
+  Louis) ;
+- `pdrive put` envoie depuis le binaire ; `IntendedUploadSize` est arrondi (rien sous 200 000).

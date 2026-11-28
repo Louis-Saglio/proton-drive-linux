@@ -10,8 +10,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use proton_rpgp::{
     AsPublicKeyRef as _, CheckUnixTime, DEFAULT_PROFILE, DataEncoding, Decryptor, EncryptedMessage,
-    Encryptor, KeyGenerationType, KeyGenerator, KeyLock, KeyOperationError, Signer, UnixTime,
-    VerificationError, Verifier,
+    Encryptor, HAZARD_AEAD_PROFILE, KeyGenerationType, KeyGenerator, KeyLock, KeyOperationError,
+    Signer, UnixTime, VerificationError, Verifier,
 };
 use zeroize::Zeroizing;
 
@@ -452,13 +452,31 @@ pub enum GenerateNodeKeyError {
     Lock(String),
 }
 
+/// What a node key is for: it decides whether the key announces AEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyPurpose {
+    /// A folder's key: no AEAD preference (the SDKs force everything but file content to
+    /// `SEIPDv1`, note 03 § 2).
+    Folder,
+    /// A file's key announces `SEIPDv2` and the AEAD suites, like the official clients' (JS
+    /// `aeadProtect: true`, C# `PgpProfile.ProtonAead`, note 02 § 3.2). Still a v4 key: rclone's
+    /// v6 node keys made files the official apps could not read (note 03 § 14).
+    File,
+}
+
 /// P1 + P2 + P3: a random passphrase and a new node key locked by it. Both SDKs make the same
 /// key: v4, Ed25519 "legacy" primary key with a Curve25519 encryption subkey, user ID
-/// `Drive key <no-reply@proton.me>` (`CryptoGenerator.cs:23-26`), no AEAD preference (only file
-/// keys have one, and files come with ticket 007).
-pub(crate) fn generate_node_key(now: ServerTime) -> Result<GeneratedNodeKey, GenerateNodeKeyError> {
+/// `Drive key <no-reply@proton.me>` (`CryptoGenerator.cs:23-26`); a file's key announces AEAD.
+pub(crate) fn generate_node_key(
+    purpose: KeyPurpose,
+    now: ServerTime,
+) -> Result<GeneratedNodeKey, GenerateNodeKeyError> {
     let passphrase = random_passphrase().map_err(GenerateNodeKeyError::Randomness)?;
-    let secret = KeyGenerator::new(DEFAULT_PROFILE.clone())
+    let profile = match purpose {
+        KeyPurpose::Folder => DEFAULT_PROFILE.clone(),
+        KeyPurpose::File => HAZARD_AEAD_PROFILE.clone(),
+    };
+    let secret = KeyGenerator::new(profile)
         .with_user_id("Drive key", "no-reply@proton.me")
         .with_key_type(KeyGenerationType::ECC)
         .at_date(UnixTime::new(
@@ -483,14 +501,24 @@ pub(crate) fn generate_node_key(now: ServerTime) -> Result<GeneratedNodeKey, Gen
 #[error("cannot encrypt and sign: {0}")]
 pub struct EncryptSignedError(String);
 
+/// Whether a signed message is compressed before encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compression {
+    /// Names, hash keys: as the SDKs write them.
+    None,
+    /// Extended attributes: the SDKs compress them (`driveCrypto.ts:546-564`).
+    Zlib,
+}
+
 /// P4: `data` encrypted to `recipient` (under `session_key` when given, a new one otherwise) and
-/// signed inside by `signer`, as a binary literal, uncompressed, never AEAD (only file content
-/// is, note 02 § 3.2). For names and hash keys.
+/// signed inside by `signer`, as a binary literal, never AEAD (only file content is, note 02
+/// § 3.2). For names, hash keys and extended attributes.
 pub(crate) fn encrypt_signed(
     data: &[u8],
     recipient: &PublicKey,
     session_key: Option<&SessionKey>,
     signer: &UnlockedPrivateKey,
+    compression: Compression,
     now: ServerTime,
 ) -> Result<ArmoredMessage, EncryptSignedError> {
     let encryptor = Encryptor::new(DEFAULT_PROFILE.clone())
@@ -500,6 +528,10 @@ pub(crate) fn encrypt_signed(
     let encryptor = match session_key {
         Some(session_key) => encryptor.with_session_key(&session_key.0),
         None => encryptor,
+    };
+    let encryptor = match compression {
+        Compression::None => encryptor,
+        Compression::Zlib => encryptor.compress(),
     };
     let armored = encryptor
         .encrypt_raw(data, DataEncoding::Armored)
@@ -610,6 +642,121 @@ pub(crate) fn decrypt_block(
         .map(proton_rpgp::DataVerificationResult::into_unverified_data)
         // rPGP's messages name packets and algorithms, never plaintext.
         .map_err(|error| DecryptBlockError(error.to_string()))
+}
+
+// ----- File content: the primitives of the upload (note 03 §§ 2–6) -----
+
+/// The content key of a new file: a session key for `SEIPDv2`, AES-256 (and then GCM, the
+/// library's suite for a 32-byte key, as the SDKs write it: note 03 § 2), like
+/// `PgpSessionKey.GenerateForAead()` of the C# SDK.
+pub(crate) fn generate_content_key() -> SessionKey {
+    SessionKey(proton_rpgp::SessionKey::generate_for_seipdv2(
+        proton_rpgp::pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+        &DEFAULT_PROFILE,
+    ))
+}
+
+impl SessionKey {
+    /// Whether `other` is the same key for the same format: the server's copy of a content key
+    /// against the one pdrive encrypts with.
+    pub(crate) fn same_key_as(&self, other: &SessionKey) -> bool {
+        self.0.is_seipdv2_aead() == other.0.is_seipdv2_aead()
+            && self.0.export_bytes().as_ref() == other.0.export_bytes().as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContentKeyPacketError {
+    #[error("cannot encrypt the content key to the file's key: {0}")]
+    Encrypt(String),
+    #[error("cannot sign the content key: {0}")]
+    Sign(String),
+}
+
+/// `ContentKeyPacket` and `ContentKeyPacketSignature` (note 03 § 3, U2.6): the content key
+/// encrypted to the file's own key (binary key packets; a PKESK v6 for a `SEIPDv2` key, even to
+/// a v4 key), and a detached signature of its raw bytes by the file's key
+/// (`NewFileDraftProvider.cs:120,143`).
+pub(crate) fn content_key_packet(
+    content_key: &SessionKey,
+    file_key: &UnlockedPrivateKey,
+    now: ServerTime,
+) -> Result<(Vec<u8>, DetachedSignature), ContentKeyPacketError> {
+    let key_packets = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(&file_key.public.0)
+        .at_date(signing_date(now))
+        .encrypt_session_key(&content_key.0)
+        .map_err(|error| ContentKeyPacketError::Encrypt(error.to_string()))?;
+    let signature = sign_detached(content_key.0.export_bytes().as_ref(), file_key, now)
+        .map_err(|SignError(error)| ContentKeyPacketError::Sign(error))?;
+    Ok((key_packets, signature))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot sign: {0}")]
+pub struct SignError(String);
+
+/// An armored detached signature of `data` by `signer`, at the server's time: the manifest, the
+/// raw content key.
+pub(crate) fn sign_detached(
+    data: &[u8],
+    signer: &UnlockedPrivateKey,
+    now: ServerTime,
+) -> Result<DetachedSignature, SignError> {
+    let signature = Signer::new(DEFAULT_PROFILE.clone())
+        .with_signing_key(&signer.secret)
+        .at_date(signing_date(now))
+        .sign_detached(data, DataEncoding::Armored)
+        .map_err(|error| SignError(error.to_string()))?;
+    String::from_utf8(signature)
+        .map(DetachedSignature)
+        .map_err(|error| SignError(error.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot encrypt the block: {0}")]
+pub struct EncryptBlockError(String);
+
+/// One block of content (note 03 § 4.2, `ContentEncryptionOperations.cs:135-184`): the lone data
+/// packet under the content key, no key packet, uncompressed, appended to `out` (so that the
+/// caller can frame it without a copy); returns the binary detached signature of the plaintext
+/// by `signer` (the address key), which is not part of the block.
+pub(crate) fn encrypt_block(
+    plaintext: &[u8],
+    content_key: &SessionKey,
+    signer: &UnlockedPrivateKey,
+    now: ServerTime,
+    out: &mut Vec<u8>,
+) -> Result<Vec<u8>, EncryptBlockError> {
+    let info = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_session_key(&content_key.0)
+        .with_signing_key(&signer.secret)
+        .using_detached_signature(false)
+        .at_date(signing_date(now))
+        .encrypt_stream(plaintext, DataEncoding::Unarmored, &mut *out)
+        .map_err(|error| EncryptBlockError(error.to_string()))?;
+    info.detached_signature()
+        .ok_or_else(|| EncryptBlockError("no detached signature was made".to_owned()))?
+        .unarmored()
+        .map_err(|error| EncryptBlockError(error.to_string()))
+}
+
+/// `EncSignature` of a block (note 03 § 4.3): its signature encrypted to the file's key under a
+/// fresh session key, never AEAD, as the C# SDK and rclone make it. Deprecated by the API but
+/// still sent by both SDKs, and checked by the Go clients when they download.
+pub(crate) fn encrypt_block_signature(
+    signature: &[u8],
+    file_key: &PublicKey,
+    now: ServerTime,
+) -> Result<ArmoredMessage, EncryptBlockError> {
+    let armored = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(&file_key.0)
+        .at_date(signing_date(now))
+        .encrypt_raw(signature, DataEncoding::Armored)
+        .map_err(|error| EncryptBlockError(error.to_string()))?;
+    String::from_utf8(armored)
+        .map(ArmoredMessage)
+        .map_err(|error| EncryptBlockError(error.to_string()))
 }
 
 /// The 16-byte bcrypt salt of a user key (`core/v4/keys/salts`, `KeySalt`).
@@ -894,7 +1041,7 @@ mod tests {
     #[test]
     fn a_generated_node_key_is_backdated_and_unlocks_with_its_passphrase() {
         use proton_rpgp::pgp::types::KeyDetails as _;
-        let generated = generate_node_key(now()).unwrap();
+        let generated = generate_node_key(KeyPurpose::Folder, now()).unwrap();
 
         let unlocked = generated
             .locked
@@ -919,6 +1066,7 @@ mod tests {
             generated.unlocked.public_key(),
             None,
             &generated.unlocked,
+            Compression::None,
             now(),
         )
         .unwrap();
@@ -930,10 +1078,24 @@ mod tests {
 
     #[test]
     fn a_name_reencrypted_under_its_session_key_keeps_it() {
-        let signer = generate_node_key(now()).unwrap().unlocked;
-        let old_parent = generate_node_key(now()).unwrap().unlocked;
-        let new_parent = generate_node_key(now()).unwrap().unlocked;
-        let original = encrypt_signed(b"a", old_parent.public_key(), None, &signer, now()).unwrap();
+        let signer = generate_node_key(KeyPurpose::Folder, now())
+            .unwrap()
+            .unlocked;
+        let old_parent = generate_node_key(KeyPurpose::Folder, now())
+            .unwrap()
+            .unlocked;
+        let new_parent = generate_node_key(KeyPurpose::Folder, now())
+            .unwrap()
+            .unlocked;
+        let original = encrypt_signed(
+            b"a",
+            old_parent.public_key(),
+            None,
+            &signer,
+            Compression::None,
+            now(),
+        )
+        .unwrap();
         let session_key = session_key_of(&original, &[&old_parent]).unwrap();
 
         let renamed = encrypt_signed(
@@ -941,6 +1103,7 @@ mod tests {
             new_parent.public_key(),
             Some(&session_key),
             &signer,
+            Compression::None,
             now(),
         )
         .unwrap();
@@ -960,8 +1123,12 @@ mod tests {
 
     #[test]
     fn a_passphrase_comes_with_a_detached_signature_of_its_plaintext() {
-        let signer = generate_node_key(now()).unwrap().unlocked;
-        let parent = generate_node_key(now()).unwrap().unlocked;
+        let signer = generate_node_key(KeyPurpose::Folder, now())
+            .unwrap()
+            .unlocked;
+        let parent = generate_node_key(KeyPurpose::Folder, now())
+            .unwrap()
+            .unlocked;
 
         let (message, signature) = encrypt_with_detached_signature(
             b"passphrase",

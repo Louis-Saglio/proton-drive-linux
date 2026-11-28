@@ -181,6 +181,79 @@ impl fmt::Debug for StorageToken {
     }
 }
 
+/// The body of a block upload to the storage: `multipart/form-data` with one part, `Block`,
+/// file name `blob`, as the three official implementations send it (note 03 § 4.6). The block
+/// is written straight into the body, between its framing, so that a 4 MiB block is never
+/// copied to be sent.
+pub(crate) struct MultipartBlock {
+    boundary: String,
+    body: Vec<u8>,
+    data_start: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the kernel's random number generator is unavailable: {0}")]
+pub struct BoundaryUnavailable(String);
+
+impl MultipartBlock {
+    /// Framing for a block of about `capacity` bytes. The boundary is random: 128 bits, so that
+    /// it cannot occur in the ciphertext (a collision would only make the storage see a
+    /// truncated block, whose hash then fails the signed manifest, never a silent corruption).
+    pub(crate) fn new(capacity: usize) -> Result<Self, BoundaryUnavailable> {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(|error| BoundaryUnavailable(error.to_string()))?;
+        let mut boundary = String::from("pdrive-");
+        for byte in random {
+            use std::fmt::Write as _;
+            // Writing to a String cannot fail.
+            let _ = write!(boundary, "{byte:02x}");
+        }
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"Block\"; filename=\"blob\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        );
+        let mut body = Vec::with_capacity(head.len() + capacity + boundary.len() + 8);
+        body.extend_from_slice(head.as_bytes());
+        Ok(Self {
+            data_start: body.len(),
+            boundary,
+            body,
+        })
+    }
+
+    /// Where the block is written: everything appended goes into the part.
+    pub(crate) fn data_buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.body
+    }
+
+    /// The block written so far.
+    pub(crate) fn data(&self) -> &[u8] {
+        self.body.get(self.data_start..).unwrap_or_default()
+    }
+
+    /// Forgets the block, keeping the framing: for a block encrypted again.
+    pub(crate) fn clear_data(&mut self) {
+        self.body.truncate(self.data_start);
+    }
+
+    /// Closes the part; nothing can be written to the block any more.
+    pub(crate) fn finish(mut self) -> FramedBlock {
+        self.body.extend_from_slice(b"\r\n--");
+        self.body.extend_from_slice(self.boundary.as_bytes());
+        self.body.extend_from_slice(b"--\r\n");
+        FramedBlock {
+            content_type: format!("multipart/form-data; boundary={}", self.boundary),
+            body: self.body,
+        }
+    }
+}
+
+/// A block upload ready to be sent, and sent again if a try fails.
+pub(crate) struct FramedBlock {
+    content_type: String,
+    body: Vec<u8>,
+}
+
 /// Largest block body accepted from the storage. The API declares 5 300 000 bytes as the largest
 /// encrypted block (`BlockMaxSizeInBytes`, note 03 § 13); the margin keeps a slightly larger
 /// block of an old client readable, while a broken server still cannot exhaust memory.
@@ -395,6 +468,29 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::Writes,
         &[],
     ),
+    // Upload of a new file (note 03 § 3), each write sent once: the draft (link and first
+    // revision), the verification data of the draft revision, the storage URLs of its blocks,
+    // and its commit. Deleting our own failed draft is not on this list: `delete_multiple`
+    // deletes for good, so only `Route::delete_own_drafts` builds it, for the upload alone.
+    allowed(
+        Method::Post,
+        "drive/v2/volumes/{id}/files",
+        Effect::Writes,
+        &[],
+    ),
+    allowed(
+        Method::Get,
+        "drive/v2/volumes/{id}/links/{id}/revisions/{id}/verification",
+        Effect::ReadOnly,
+        &[],
+    ),
+    allowed(Method::Post, "drive/blocks", Effect::Writes, &[]),
+    allowed(
+        Method::Put,
+        "drive/v2/volumes/{id}/files/{id}/revisions/{id}",
+        Effect::Writes,
+        &[],
+    ),
 ];
 
 /// A request target that passed the allow-list.
@@ -479,6 +575,20 @@ impl Route {
         }
         self.query.push((name, value.to_owned()));
         Ok(self)
+    }
+
+    /// `POST drive/v2/volumes/{v}/delete_multiple`, which [`Route::new`] refuses: it deletes for
+    /// good, and "can only be done for draft links" (`driveTypes.ts:585-590`). Only the upload
+    /// builds it, to delete the draft it created itself, after reading it back as a draft
+    /// (`drive/upload.rs`); no other code can express it.
+    pub(crate) fn delete_own_drafts(volume: &crate::ids::VolumeId) -> Self {
+        Self {
+            method: Method::Post,
+            path: Cow::Owned(format!("drive/v2/volumes/{volume}/delete_multiple")),
+            effect: Effect::Writes,
+            allowed_query: &[],
+            query: Vec::new(),
+        }
     }
 
     /// For the crate's own constants; a unit test proves each of them is on the allow-list.
@@ -862,10 +972,25 @@ impl ApiClient {
         self.send_request(Request::Block { url, token }, auth)
     }
 
+    /// Uploads one encrypted block to the storage (`POST {BareURL}`, `multipart/form-data`,
+    /// `pm-storage-token`, note 03 § 4.6). Retried like a read, as both SDKs do (note 03 § 4.7):
+    /// a try sends the same bytes for the same slot of the same draft, which the token alone
+    /// designates, so a repeat can only store the same block again. An expired token is a 404,
+    /// not retried: the caller asks for a new URL.
+    pub(crate) fn upload_block(
+        &self,
+        url: &BlockUrl,
+        token: &StorageToken,
+        block: &FramedBlock,
+        auth: Auth<'_>,
+    ) -> Result<Vec<u8>, SendError> {
+        self.send_request(Request::BlockUpload { url, token, block }, auth)
+    }
+
     fn send_request(&self, request: Request<'_>, auth: Auth<'_>) -> Result<Vec<u8>, SendError> {
         let retryable = match request {
             Request::Api { route, .. } => route.effect == Effect::ReadOnly,
-            Request::Block { .. } => true,
+            Request::Block { .. } | Request::BlockUpload { .. } => true,
         };
         let mut attempt: u32 = 1;
         loop {
@@ -929,6 +1054,12 @@ impl ApiClient {
             Request::Block { url, token } => with_headers(self.agent.get(&url.0), auth)
                 .header("pm-storage-token", token.0.as_str())
                 .call(),
+            Request::BlockUpload { url, token, block } => {
+                with_headers(self.agent.post(&url.0), auth)
+                    .header("pm-storage-token", token.0.as_str())
+                    .header("content-type", block.content_type.as_str())
+                    .send(block.body.as_slice())
+            }
         };
         let mut response = match sent {
             Ok(response) => response,
@@ -951,7 +1082,7 @@ impl ApiClient {
         }
         let retry_after = header("retry-after").as_deref().and_then(parse_retry_after);
         let limit = match request {
-            Request::Api { .. } => MAX_RESPONSE_BYTES,
+            Request::Api { .. } | Request::BlockUpload { .. } => MAX_RESPONSE_BYTES,
             Request::Block { .. } => MAX_BLOCK_BYTES,
         };
         // Reserved from the announced length, so that a 4 MiB block is not copied into 8 MiB
@@ -982,6 +1113,19 @@ impl ApiClient {
                 Envelope::Success | Envelope::Unreadable => Outcome::Unreadable { status },
             };
         }
+        if let Request::BlockUpload { .. } = request {
+            // The C# SDK reads a Proton envelope from the storage, the JS SDK only the status:
+            // a success status is enough, unless the body is an envelope that says otherwise.
+            return match decode_envelope(status, &bytes) {
+                Envelope::Failure(failure) => Outcome::Failure {
+                    failure,
+                    retry_after,
+                },
+                Envelope::Success => Outcome::Success(bytes),
+                Envelope::Unreadable if (200..300).contains(&status) => Outcome::Success(bytes),
+                Envelope::Unreadable => Outcome::Unreadable { status },
+            };
+        }
         match decode_envelope(status, &bytes) {
             Envelope::Success => Outcome::Success(bytes),
             Envelope::Failure(failure) => Outcome::Failure {
@@ -993,7 +1137,7 @@ impl ApiClient {
     }
 }
 
-/// What one request is: a call to the API, or the download of a block from the storage.
+/// What one request is: a call to the API, or the download or upload of a block at the storage.
 #[derive(Clone, Copy)]
 enum Request<'a> {
     Api {
@@ -1003,6 +1147,11 @@ enum Request<'a> {
     Block {
         url: &'a BlockUrl,
         token: &'a StorageToken,
+    },
+    BlockUpload {
+        url: &'a BlockUrl,
+        token: &'a StorageToken,
+        block: &'a FramedBlock,
     },
 }
 
@@ -1538,6 +1687,79 @@ mod tests {
         ] {
             assert!(Route::new(method, path).is_err(), "{method} {path}");
         }
+    }
+
+    #[test]
+    fn upload_routes_are_writes_and_draft_deletion_is_not_on_the_list() {
+        for (method, path, effect) in [
+            (Method::Post, "drive/v2/volumes/v==/files", Effect::Writes),
+            (
+                Method::Get,
+                "drive/v2/volumes/v==/links/l==/revisions/r==/verification",
+                Effect::ReadOnly,
+            ),
+            (Method::Post, "drive/blocks", Effect::Writes),
+            (
+                Method::Put,
+                "drive/v2/volumes/v==/files/l==/revisions/r==",
+                Effect::Writes,
+            ),
+        ] {
+            assert_eq!(
+                Route::new(method, path).unwrap().effect(),
+                effect,
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::Post, "drive/v2/volumes/v==/delete_multiple"),
+            (
+                Method::Delete,
+                "drive/v2/volumes/v==/files/l==/revisions/r==",
+            ),
+            (Method::Post, "drive/v2/volumes/v==/files/small"),
+            (Method::Post, "drive/v2/volumes/v==/files/l==/revisions"),
+            (Method::Get, "drive/blocks"),
+        ] {
+            assert!(Route::new(method, path).is_err(), "{method} {path}");
+        }
+        let volume = crate::ids::VolumeId::new("v==".to_owned()).unwrap();
+        let deletion = Route::delete_own_drafts(&volume);
+        assert_eq!(
+            (deletion.method(), deletion.path(), deletion.effect()),
+            (
+                Method::Post,
+                "drive/v2/volumes/v==/delete_multiple",
+                Effect::Writes
+            )
+        );
+    }
+
+    #[test]
+    fn a_block_is_framed_as_the_official_clients_send_it() {
+        let mut block = MultipartBlock::new(5).unwrap();
+        block.data_buffer().extend_from_slice(b"wrong");
+        block.clear_data();
+        block.data_buffer().extend_from_slice(b"\x00\r\n--x");
+        assert_eq!(block.data(), b"\x00\r\n--x");
+        let boundary = block.boundary.clone();
+        let framed = block.finish();
+
+        assert_eq!(boundary.len(), 39);
+        assert_eq!(
+            framed.content_type,
+            format!("multipart/form-data; boundary={boundary}")
+        );
+        assert_eq!(
+            framed.body,
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"Block\"; \
+                 filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\r\n--x\
+                 \r\n--{boundary}--\r\n"
+            )
+            .into_bytes()
+        );
+        assert_ne!(MultipartBlock::new(0).unwrap().boundary, boundary);
     }
 
     #[test]

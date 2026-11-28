@@ -48,3 +48,18 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
   URL et jeton, soit ≈ 1,3 Mio pour 5 Gio) et les URLs listées au début expirent au bout de
   30 min : elles sont renouvelées bloc par bloc (relisting de la page), ce qui suffit mais coûte
   une requête par page à chaque expiration.
+
+## Hérité du ticket 007
+
+- Les deux bornes de mémoire des transferts sont désormais mesurées en **octets du tas**
+  (allocateur de test `peak_alloc`, `download_memory.rs` et `upload_memory.rs`, chacun seul dans
+  son binaire), plus en RSS (instable sous charge) : 20,3 Mio (téléchargement) et 20,4 Mio
+  (envoi) de pic pour 64 Mio, identiques d'un essai à l'autre, bornes à 6 blocs. Pour un fichier
+  creux de 5 Gio, `FakeProton::discard_uploaded_content()` existe (le faux serveur ne garde que
+  les condensats, ni les octets ni les corps dans son journal).
+- L'envoi est séquentiel (un bloc lu, chiffré, contrôlé, annoncé et envoyé à la fois ; un
+  `POST drive/blocks` par bloc, comme le SDK C#) : le parallélisme (deux blocs en vol) reste à
+  faire ici. Le contrôle de chaque bloc le déchiffre en entier (comme le SDK JS) : le C# ne
+  déchiffre qu'un préfixe de 16 octets, à envisager si le temps CPU compte.
+- `XAttr` est limité à 65 535 octets (note 03 § 13) et `BlockSizes` y grandit de ≈ 8 octets par
+  bloc : au-delà d'environ 30 Gio, à vérifier (et à refuser proprement avant l'envoi).
