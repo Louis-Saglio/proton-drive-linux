@@ -61,18 +61,25 @@ un ticket n'ajoute que celles dont il a besoin) :
 | `keyring-core` + `dbus-secret-service-keyring-store` | `pdrive` | Secret Service synchrone (libdbus présente sur la machine). À confirmer dans le ticket de connexion ; repli possible : `zbus` en mode bloquant. |
 | `clap` (derive) | `pdrive` | Une quinzaine de sous-commandes, aide et erreurs cohérentes. |
 | `rpassword` | `pdrive` | Lecture du mot de passe sans écho (connexion SRP uniquement). |
-| `jiff` | `pdrive-proton` | Dates RFC 3339 des attributs étendus (`ModificationTime`). |
 | `thiserror` | partout | Moins de code répétitif pour les types d'erreur dédiés à chaque fonction. |
 | `proptest` (dev) | `engine`, `pdrive` | Tests de propriétés à graine. |
 | `tempfile` (dev) | `pdrive`, `pdrive-proton` | Dossiers temporaires de test. |
 | `tiny_http` | `fake-proton` (tests seulement) | Serveur HTTP synchrone minimal pour le faux serveur Proton. |
 
-Refusés : tokio/reqwest (async inutile), `notify` (abstraction), `trash` (la spécification XDG de la
+Refusés : `jiff` (prévu en phase 0 pour les dates RFC 3339 des attributs étendus ; le ticket 003
+les lit avec une centaine de lignes d'arithmétique entière, `pdrive-proton/src/time.rs` et
+`ModificationTime::parse_rfc3339`, couvertes par des tests : deux formats fixes, en UTC, ne
+justifient pas une bibliothèque de dates), tokio/reqwest (async inutile), `notify` (abstraction), `trash` (la spécification XDG de la
 corbeille tient en une centaine de lignes et nous voulons contrôler le cas des systèmes de fichiers
 multiples), `tracing` (le démon écrit sur stderr avec les préfixes de niveau de `sd-daemon`
 `<3>`/`<4>`/`<6>`/`<7>`, que journald comprend ; aucune dépendance), `sd-notify` (envoi de
 `READY=1` par `UnixDatagram` de la bibliothèque standard), crates `proton-*` de crates.io
 (republiés par un tiers), `proton-sdk`/`proton-drive-rs` (voir RESEARCH § 4).
+
+**Profil de compilation.** Les dépendances sont optimisées (`opt-level = 2`) même en `dev` et en
+test (`[profile.dev.package."*"]` du `Cargo.toml` racine) : la crypto non optimisée est des
+dizaines de fois plus lente (déverrouillage S2K de chaque clé de nœud), un listing de 130 nœuds
+passait de 28 s à 0,5 s. Nos propres crates restent non optimisées.
 
 **Registre de Proton.** Le registre cargo officiel (`sparse+https://rust-registry.proton.me/index/`)
 publie des versions plus récentes que le miroir GitHub. L'utiliser demande un
@@ -154,8 +161,15 @@ scan local ────────────────┤                  
   `Route`, qui ne se construit que depuis la liste ; la correspondance est **exacte**
   (méthode + chemin, ni préfixe, ni `..`, ni chaîne de requête libre). Aujourd'hui : `auth/v4`
   (info, auth, 2fa, refresh, déconnexion), `core/v4/users`, `core/v4/addresses`,
-  `core/v4/keys/salts`, `core/v4/keys/all`. Les routes `drive/…` sont ajoutées **une par une** par
-  le ticket qui en a besoin (motif avec segment d'identifiant opaque, décidé au ticket 003), jamais
+  `core/v4/keys/salts`, `core/v4/keys/all`, et depuis le ticket 003 `GET drive/v2/shares/my-files`,
+  `GET drive/v2/volumes/{id}/folders/{id}/children`, `POST drive/v2/volumes/{id}/links`. Un motif
+  `{id}` vaut exactement un segment d'identifiant opaque (`[A-Za-z0-9_=-]{1,256}`, base64 URL) ;
+  les identifiants reçus du serveur sont validés de même dès leur lecture (`ids.rs` : `VolumeId`,
+  `ShareId`, `LinkId`, `RevisionId`), si bien qu'un `LinkID` piégé (`../../mail`) ne devient
+  jamais un chemin. Les paramètres de requête sont typés (`QueryName::AnchorId`), autorisés route
+  par route, leur valeur est un identifiant opaque (`=` encodé `%3D`). Chaque route porte son
+  effet (`Effect::ReadOnly` / `Writes`) : c'est lui, et non la méthode, qui décide du rejeu. Les
+  routes `drive/…` sont ajoutées **une par une** par le ticket qui en a besoin, jamais
   par famille ; ne le seront jamais : photos, appareils, invitations, membres, liens publics,
   partages (création, suppression), corbeille (vider, supprimer définitivement). Le stockage de
   blocs (hôtes `*.proton.me` en HTTPS uniquement) aura sa propre garde. Le jeton donne accès au
@@ -164,13 +178,16 @@ scan local ────────────────┤                  
 - Les redirections ne sont jamais suivies (un changement de serveur non relu). Proxy : celui de
   l'environnement en production, aucun vers `127.0.0.1`.
 - **Politique de réessai** (`NetworkPolicy`, 5 tentatives en production) : seules les requêtes
-  sans effet sont rejouées automatiquement — aujourd'hui les GET ; le listing par lot en POST de
-  lecture recevra un marqueur explicite au ticket 003. 429/503 : respect de `Retry-After` en
+  sans effet (`Effect::ReadOnly`) sont rejouées automatiquement — les GET, et le seul POST de
+  lecture, `volumes/{id}/links` (lot d'IDs dans le corps). 429/503 : respect de `Retry-After` en
   secondes (plafonné à 5 min, 10 s si absent ou illisible) ; autres 5xx, délai dépassé, connexion
   perdue : backoff exponentiel avec gigue dans `[d/2, d]` (1 s → 5 min). Une écriture (y compris
   le rafraîchissement) n'est **jamais** rejouée : l'appelant relit l'état et décide (§ 8.2).
-  Limiteur global de débit (seau à jetons, quelques requêtes par seconde, 4 transferts de blocs
-  simultanés au plus) : **pas encore posé**, prévu au ticket 003 avant les listings par lots.
+  Limiteur global de débit (ticket 003) : seau à jetons sous la forme GCRA (heure théorique de la
+  prochaine requête), partagé par tous les fils d'un `ApiClient`, appliqué à **chaque tentative**
+  (réessais et rafraîchissement compris) : 10 requêtes/s en régime, rafales de 20. La place est
+  réservée sous verrou, l'attente se fait hors verrou. Les 4 transferts de blocs simultanés au
+  plus viendront avec les transferts (tickets 006–007).
 - Heure serveur : l'en-tête `Date` des réponses alimente une horloge « serveur » (max observé),
   utilisée pour dater les clés générées (moins 60 s) et les signatures : un client en avance de
   quelques secondes voit ses envois rejetés (200501), constaté par `proton-sdk-rs`.
@@ -274,6 +291,25 @@ Calqué sur le SDK (notes 02, 03, 10) :
 - Lecture : `GET drive/v2/volumes/{v}/folders/{l}/children` (IDs, pagination `AnchorID`, tout ou
   rien), puis `POST drive/v2/volumes/{v}/links` par lots de ≤ 100. Un nœud indéchiffrable est rendu
   comme tel (`Undecryptable`), **jamais omis** (bug B212 de narrrl : nœud omis → lu comme supprimé).
+- Posé au ticket 003 (`drive.rs`) : `open_my_files` (clé de partage déchiffrée par les clés de
+  **l'adresse du partage**, signature vérifiée avec les clés de `CreatorEmail` ; racine lue dans la
+  réponse même, sans second appel), `list_folder` (pages d'IDs puis lots de 100), `resolve_path`
+  (un listing par segment, comparaison exacte, nœuds actifs seulement) et `name_hash`
+  (`crypto.rs`). Un `RemoteNode` porte chaque échec séparément : `name: Result<NodeName,
+  NameError>`, `node_key: Result<(), NodeKeyError>`, `attributes: Result<Attributes, …>`
+  (taille, SHA-1, date déclarés ; chaque champ absent ou mal typé est **inconnu**, jamais deviné :
+  la taille chiffrée n'est jamais montrée comme taille réelle), et `signatures` (clé, nom, clé de
+  hachage, attributs, chacune `Option<VerificationResult>`). Les tolérances de date du SDK JS
+  sont reprises (nom non signé avant 2021-01-01, clé de hachage avant 2021-08-01).
+  **Tout ou rien, plus strict que les SDK** : une page en échec, une pagination qui boucle ou
+  annonce une suite sans `AnchorID`, un ID listé absent de son lot (« supprimé entre-temps »), un
+  nœud dont le parent a changé entre les deux appels, un type ou un état de lien inconnu font
+  échouer tout le listing (l'appelant réessaie), plutôt que de rendre une liste dont un manque se
+  lirait comme une suppression. Les brouillons (fichier sans révision active) sont rendus avec
+  `NodeState::Draft`. Les clés de vérification ne viennent que des adresses du compte : un nœud
+  écrit par un collaborateur dans un dossier partagé a une signature « inconnue » (`NoKey`),
+  signalée, non bloquante (récupérer ses clés publiques par `core/v4/keys/all` le jour où ce cas
+  compte).
 - Écritures de métadonnées : création de dossier, renommage (`OriginalHash`), déplacement
   (rechiffrement de la phrase secrète vers le nouveau parent, nouveau `Hash`, `NameSignatureEmail`),
   mise à la corbeille, restauration. Pas de suppression définitive, pas de vidage de corbeille.
@@ -600,7 +636,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
 | `pdrive waybar` | § 12. |
-| `pdrive ls`, `get`, `put`, `mkdir` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. |
+| `pdrive ls`, `get`, `put`, `mkdir` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
 

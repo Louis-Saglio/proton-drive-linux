@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fake_proton::{FakeProton, FakeUser, IssuedTokens};
+use fake_proton::{DriveBuilder, FakeProton, FakeUser, IssuedTokens};
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
 use pdrive_proton::session::{
     AccessToken, AuthenticatedClient, KeyPassphrase, MemorySessionStore, RefreshToken, Session, Uid,
@@ -31,6 +31,19 @@ pub fn fake() -> FakeProton {
     FakeProton::start(alice()).unwrap()
 }
 
+/// Alice with a Drive whose tree `build` makes (its root is `builder.root()`).
+pub fn alice_with_drive(build: impl FnOnce(&mut DriveBuilder)) -> FakeUser {
+    let (user, address_key) =
+        FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE).unwrap();
+    let mut builder =
+        DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+    build(&mut builder);
+    FakeUser {
+        drive: Some(builder.build()),
+        ..user
+    }
+}
+
 /// Short delays so that retry tests run in milliseconds.
 pub fn fast_policy() -> NetworkPolicy {
     NetworkPolicy {
@@ -40,6 +53,9 @@ pub fn fast_policy() -> NetworkPolicy {
         default_retry_after: Duration::from_millis(10),
         retry_after_cap: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
+        // No pacing in the tests: the production pace is covered by the unit tests.
+        requests_per_second: NonZeroU32::new(1_000_000).unwrap(),
+        burst: NonZeroU32::new(1_000).unwrap(),
     }
 }
 

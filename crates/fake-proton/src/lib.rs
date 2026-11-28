@@ -19,6 +19,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod drive;
+pub use drive::{
+    Damage, DriveBuilder, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare,
+    FileSpec,
+};
 mod keys;
 pub use keys::{
     FakeAddress, FakeAddressKey, FakeUserKey, KeyFactoryError, KeyMaterial, address_key,
@@ -37,6 +42,8 @@ pub struct FakeUser {
     /// In the order `core/v4/addresses` lists them, which need not follow `order`: sorting is
     /// the client's job (go-proton-api `address.go:23-25`).
     pub addresses: Vec<FakeAddress>,
+    /// `None`: the account never opened Drive (`my-files` answers 2501).
+    pub drive: Option<FakeDrive>,
 }
 
 impl FakeUser {
@@ -47,9 +54,20 @@ impl FakeUser {
         email: &str,
         key_passphrase: &[u8],
     ) -> Result<Self, KeyFactoryError> {
+        Self::generated_with_address_key(name, email, key_passphrase).map(|(user, _)| user)
+    }
+
+    /// Like [`FakeUser::generated`], with the unlocked key of the address, from which a test
+    /// builds a Drive tree ([`DriveBuilder::new`] with the address `fake-address-1`).
+    pub fn generated_with_address_key(
+        name: &str,
+        email: &str,
+        key_passphrase: &[u8],
+    ) -> Result<(Self, KeyMaterial), KeyFactoryError> {
         let (user_key, material) = user_key("fake-user-key-1", email, key_passphrase)?;
-        let address_key = address_key("fake-address-key-1", email, &material, &material)?;
-        Ok(Self {
+        let (address_key, address_material) =
+            keys::address_key_with_material("fake-address-key-1", email, &material, &material)?;
+        let user = Self {
             name: name.to_owned(),
             email: email.to_owned(),
             used_space: 0,
@@ -62,7 +80,9 @@ impl FakeUser {
                 order: 1,
                 keys: vec![address_key],
             }],
-        })
+            drive: None,
+        };
+        Ok((user, address_material))
     }
 }
 
@@ -108,6 +128,15 @@ pub enum Fault {
 }
 
 type Hook = Box<dyn FnMut(&RecordedRequest) + Send>;
+type Matcher = Box<dyn Fn(&RecordedRequest) -> bool + Send>;
+
+/// Children per page of `folders/{id}/children` unless a test says otherwise. [S] The real page
+/// size is not documented.
+pub const DEFAULT_CHILDREN_PAGE_SIZE: usize = 150;
+
+/// Largest `LinkIDs` batch accepted by `volumes/{id}/links`. [S] stricter than the real server
+/// may be: 100 is the largest batch an official client sends (JS SDK).
+pub const MAX_LINKS_PER_BATCH: usize = 100;
 
 struct FakeSession {
     uid: String,
@@ -123,6 +152,11 @@ struct State {
     /// twice" case that loses the session.
     consumed_refresh_tokens: Vec<String>,
     faults: VecDeque<Fault>,
+    /// Failures applied to every matching request, for as long as the fake runs.
+    persistent_faults: Vec<(Matcher, u16)>,
+    children_page_size: usize,
+    /// Listed among the children but absent from metadata batches: deleted in between.
+    missing_from_batches: Vec<String>,
     log: Vec<RecordedRequest>,
     next_serial: u64,
 }
@@ -182,6 +216,9 @@ impl FakeProton {
                 sessions: Vec::new(),
                 consumed_refresh_tokens: Vec::new(),
                 faults: VecDeque::new(),
+                persistent_faults: Vec::new(),
+                children_page_size: DEFAULT_CHILDREN_PAGE_SIZE,
+                missing_from_batches: Vec::new(),
                 log: Vec::new(),
                 next_serial: 0,
             }),
@@ -257,6 +294,32 @@ impl FakeProton {
         self.shared.state().faults.push_back(fault);
     }
 
+    /// Answers `status` (with a Proton error body) to every request for which `matches` is
+    /// true, from now on: a permanent outage of one route or one page.
+    pub fn fail_matching(
+        &self,
+        matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
+        status: u16,
+    ) {
+        self.shared
+            .state()
+            .persistent_faults
+            .push((Box::new(matches), status));
+    }
+
+    pub fn set_children_page_size(&self, size: usize) {
+        self.shared.state().children_page_size = size.max(1);
+    }
+
+    /// Keeps listing `link_id` among its folder's children but leaves it out of metadata
+    /// batches, as the real server does for a node deleted between the two requests.
+    pub fn omit_from_batches(&self, link_id: &str) {
+        self.shared
+            .state()
+            .missing_from_batches
+            .push(link_id.to_owned());
+    }
+
     /// Every request received so far, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<RecordedRequest> {
@@ -326,7 +389,15 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
     let fault = {
         let mut state = shared.state();
         state.log.push(recorded.clone());
-        state.faults.pop_front()
+        let persistent = state
+            .persistent_faults
+            .iter()
+            .find(|(matches, _)| matches(&recorded))
+            .map(|(_, status)| Fault::Status {
+                status: *status,
+                retry_after: None,
+            });
+        persistent.or_else(|| state.faults.pop_front())
     };
     if let Some(hook) = shared
         .hook
@@ -437,8 +508,194 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             Ok(()) => addresses(state),
             Err(reply) => reply,
         },
+        (method, path) if path.starts_with("drive/") => match authenticate(state, request) {
+            Ok(()) => drive_route(state, method, path, &request.body),
+            Err(reply) => reply,
+        },
         _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
     }
+}
+
+/// [V] 2501 for a volume, share or link that does not exist or is not active (note 02 § 12).
+fn not_exists() -> Reply {
+    Reply::error(422, 2501, "The requested item does not exist")
+}
+
+fn drive_route(state: &State, method: &str, target: &str, body: &[u8]) -> Reply {
+    let Some(drive) = &state.user.drive else {
+        // [V] `my-files` without a volume: Code 2501 (`shares/manager.ts:76-80`).
+        return not_exists();
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let segments: Vec<&str> = path.split('/').collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["drive", "v2", "shares", "my-files"]) if query.is_empty() => my_files(drive),
+        (
+            "GET",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "folders",
+                folder,
+                "children",
+            ],
+        ) => {
+            if *volume != drive.volume_id {
+                return not_exists();
+            }
+            children(drive, folder, query, state.children_page_size)
+        }
+        ("POST", ["drive", "v2", "volumes", volume, "links"]) if query.is_empty() => {
+            if *volume != drive.volume_id {
+                return not_exists();
+            }
+            links(drive, body, &state.missing_from_batches)
+        }
+        _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
+    }
+}
+
+/// [V] `PrimaryRootShareResponseDto` (`driveTypes.ts:6052-6077`).
+fn my_files(drive: &FakeDrive) -> Reply {
+    let Some(root) = drive
+        .links
+        .iter()
+        .find(|link| link.link_id == drive.root_link_id)
+    else {
+        return not_exists();
+    };
+    Reply::ok(json!({
+        "Code": 1000,
+        "Volume": { "VolumeID": drive.volume_id, "UsedSpace": 0 },
+        "Share": {
+            "ShareID": drive.share.share_id,
+            "CreatorEmail": drive.share.creator_email,
+            "Key": drive.share.key,
+            "Passphrase": drive.share.passphrase,
+            "PassphraseSignature": drive.share.passphrase_signature,
+            "AddressID": drive.share.address_id,
+        },
+        "Link": link_details(drive, root),
+    }))
+}
+
+/// [V] `ListChildrenResponseDto` (`driveTypes.ts:4432-4444`): IDs only, `AnchorID` = last ID
+/// of the page, `More`. [S] trashed children are not listed (note 02 § 6.1).
+fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> Reply {
+    let is_folder = drive
+        .links
+        .iter()
+        .any(|link| link.link_id == folder && link.folder.is_some() && link.state == 1);
+    if !is_folder {
+        return not_exists();
+    }
+    let mut anchor = None;
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        match parameter.split_once('=') {
+            Some(("AnchorID", value)) => anchor = Some(value.replace("%3D", "=")),
+            // [S] stricter: pdrive sends nothing else.
+            _ => return Reply::error(400, 2001, "Unknown query parameter (fake-proton)"),
+        }
+    }
+    let listed: Vec<&str> = drive
+        .links
+        .iter()
+        .filter(|link| link.parent_link_id.as_deref() == Some(folder) && link.state != 2)
+        .map(|link| link.link_id.as_str())
+        .collect();
+    let start = match &anchor {
+        None => 0,
+        Some(anchor) => match listed.iter().position(|id| id == anchor) {
+            Some(position) => position + 1,
+            None => return not_exists(),
+        },
+    };
+    let page: Vec<&str> = listed.iter().skip(start).take(page_size).copied().collect();
+    let more = start + page.len() < listed.len();
+    Reply::ok(json!({
+        "Code": 1000,
+        "LinkIDs": page,
+        "AnchorID": if more { page.last().copied() } else { None },
+        "More": more,
+    }))
+}
+
+/// [V] `LoadLinkDetailsResponseDto`: unknown IDs are left out, not an error (note 02 § 6.2).
+fn links(drive: &FakeDrive, body: &[u8], missing: &[String]) -> Reply {
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
+        return Reply::error(400, 2001, "Body is not JSON");
+    };
+    let Some(ids) = request.get("LinkIDs").and_then(Value::as_array) else {
+        return Reply::error(400, 2001, "Missing LinkIDs");
+    };
+    if ids.is_empty() || ids.len() > MAX_LINKS_PER_BATCH {
+        return Reply::error(400, 2001, "Too many or too few LinkIDs (fake-proton)");
+    }
+    let details: Vec<Value> = ids
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| !missing.iter().any(|hidden| hidden == id))
+        .filter_map(|id| drive.links.iter().find(|link| link.link_id == id))
+        .map(|link| link_details(drive, link))
+        .collect();
+    Reply::ok(json!({ "Code": 1000, "Links": details }))
+}
+
+/// [V] `FolderDetailsDto` / `FileDetailsDto` (`driveTypes.ts:4591-4757`).
+fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
+    let is_folder = link.folder.is_some();
+    json!({
+        "Link": {
+            "LinkID": link.link_id,
+            "Type": if is_folder { 1 } else { 2 },
+            "ParentLinkID": link.parent_link_id,
+            "State": link.state,
+            "CreateTime": link.create_time,
+            "ModifyTime": link.modify_time,
+            "TrashTime": if link.state == 2 { Some(link.modify_time) } else { None },
+            "Name": link.name,
+            "NameHash": link.name_hash,
+            "NodeKey": link.node_key,
+            "NodePassphrase": link.node_passphrase,
+            "NodePassphraseSignature": link.node_passphrase_signature,
+            "SignatureEmail": link.signature_email,
+            "NameSignatureEmail": link.name_signature_email,
+            "OwnedBy": { "Email": drive.share.creator_email, "Organization": null },
+            "DirectPermissions": null,
+            "ThirdParty": false,
+            "Sdk": false,
+        },
+        "Folder": link.folder.as_ref().map(|folder| json!({
+            "NodeHashKey": folder.node_hash_key,
+            "XAttr": folder.xattr,
+            "IsImported": false,
+        })),
+        "File": link.file.as_ref().map(|file| json!({
+            "MediaType": file.media_type,
+            "TotalEncryptedSize": file.total_encrypted_size,
+            "ActiveRevision": file.active_revision.as_ref().map(|revision| json!({
+                "RevisionID": revision.revision_id,
+                "CreateTime": link.create_time,
+                "EncryptedSize": file.total_encrypted_size,
+                "ChecksumVerified": true,
+                "XAttr": revision.xattr,
+                "Thumbnails": [],
+                "SignatureEmail": revision.signature_email,
+                "IsImported": false,
+                "ThirdParty": false,
+                "Sdk": false,
+            })),
+        })),
+        "Album": null,
+        "Sharing": if link.parent_link_id.is_none() {
+            json!({ "ShareID": drive.share.share_id, "ShareURLID": null })
+        } else {
+            Value::Null
+        },
+        "Membership": null,
+    })
 }
 
 /// [V] `x-pm-uid` and `Authorization: Bearer` on authenticated requests; expired or unknown

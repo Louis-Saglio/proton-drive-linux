@@ -186,7 +186,7 @@ impl LockedPrivateKey {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the message cannot be decrypted with the keys at hand: {0}")]
 pub struct DecryptMessageError(String);
 
@@ -204,20 +204,13 @@ pub(crate) fn decrypt_message(
     Ok(Plaintext(Zeroizing::new(decrypted.into_unverified_data())))
 }
 
-/// Checks `signature` over `data` with `keys`, as of the server's clock (plus the official
-/// clients' tolerance): the local clock may be wrong, the server's is the reference.
-pub(crate) fn verify_detached(
-    data: &[u8],
-    signature: &DetachedSignature,
-    keys: &[&PublicKey],
-    now: ServerTime,
-) -> VerificationResult {
-    let result = Verifier::new(DEFAULT_PROFILE.clone())
-        .with_verification_keys(keys.iter().map(|key| &key.0))
-        .at_date(CheckUnixTime::new(
-            now.unix_seconds().saturating_add(CLOCK_TOLERANCE_SECONDS),
-        ))
-        .verify_detached(data, signature.0.as_bytes(), DataEncoding::Armored);
+/// The moment signatures are checked at: the server's clock plus the official clients'
+/// tolerance. The local clock may be wrong; the server's is the reference.
+fn verification_date(now: ServerTime) -> CheckUnixTime {
+    CheckUnixTime::new(now.unix_seconds().saturating_add(CLOCK_TOLERANCE_SECONDS))
+}
+
+fn classify<T>(result: &Result<T, VerificationError>) -> VerificationResult {
     match result {
         Ok(_) => VerificationResult::Valid,
         Err(VerificationError::NotSigned) => VerificationResult::NotSigned,
@@ -228,6 +221,135 @@ pub(crate) fn verify_detached(
             | VerificationError::RuntimeError(_),
         ) => VerificationResult::Invalid,
     }
+}
+
+/// Checks `signature` over `data` with `keys`, as of the server's clock.
+pub(crate) fn verify_detached(
+    data: &[u8],
+    signature: &DetachedSignature,
+    keys: &[&PublicKey],
+    now: ServerTime,
+) -> VerificationResult {
+    let result = Verifier::new(DEFAULT_PROFILE.clone())
+        .with_verification_keys(keys.iter().map(|key| &key.0))
+        .at_date(verification_date(now))
+        .verify_detached(data, signature.0.as_bytes(), DataEncoding::Armored);
+    classify(&result)
+}
+
+/// Decrypts a message signed inside (names, hash keys, extended attributes) and checks that
+/// signature with `verification_keys`. A bad signature is reported, never an error: the
+/// official clients still show the data (note 02 § 6.4).
+pub(crate) fn decrypt_and_verify(
+    message: &ArmoredMessage,
+    decryption_keys: &[&UnlockedPrivateKey],
+    verification_keys: &[&PublicKey],
+    now: ServerTime,
+) -> Result<(Plaintext, VerificationResult), DecryptMessageError> {
+    let decrypted = Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_keys(decryption_keys.iter().map(|key| &key.secret))
+        .with_verification_keys(verification_keys.iter().map(|key| &key.0))
+        .at_date(verification_date(now))
+        .decrypt(message.0.as_bytes(), DataEncoding::Armored)
+        .map_err(|error| DecryptMessageError(error.to_string()))?;
+    let verification = classify(&decrypted.verification_result);
+    Ok((
+        Plaintext(Zeroizing::new(decrypted.into_unverified_data())),
+        verification,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnlockWithEncryptedPassphraseError {
+    #[error("its passphrase cannot be decrypted: {0}")]
+    Passphrase(DecryptMessageError),
+    // The official clients decode the passphrase as strict UTF-8 (note 02 § 4.4).
+    #[error("its passphrase is not UTF-8 text")]
+    PassphraseNotText,
+    #[error(transparent)]
+    Key(UnlockKeyError),
+}
+
+/// Unlocks a share or node key whose passphrase is a message encrypted to `decryption_keys`
+/// (the parent's key) with a detached signature (sequence S-KEY, note 02 § 4.4). The result of
+/// the signature check comes with the key; it never prevents the unlocking.
+pub(crate) fn unlock_with_encrypted_passphrase(
+    key: &LockedPrivateKey,
+    passphrase: &ArmoredMessage,
+    signature: Option<&DetachedSignature>,
+    decryption_keys: &[&UnlockedPrivateKey],
+    verification_keys: &[&PublicKey],
+    now: ServerTime,
+) -> Result<(UnlockedPrivateKey, VerificationResult), UnlockWithEncryptedPassphraseError> {
+    let plaintext = decrypt_message(passphrase, decryption_keys)
+        .map_err(UnlockWithEncryptedPassphraseError::Passphrase)?;
+    if std::str::from_utf8(plaintext.expose()).is_err() {
+        return Err(UnlockWithEncryptedPassphraseError::PassphraseNotText);
+    }
+    let verification = match signature {
+        Some(signature) => verify_detached(plaintext.expose(), signature, verification_keys, now),
+        None => VerificationResult::NotSigned,
+    };
+    let unlocked = key
+        .unlock(plaintext.expose())
+        .map_err(UnlockWithEncryptedPassphraseError::Key)?;
+    Ok((unlocked, verification))
+}
+
+/// The key of a folder's `NameHash`es: opaque bytes, used as they decrypt (the JS SDK makes
+/// 44 base64 characters, the C# SDK 32 raw bytes; both coexist, note 02 § 7.2).
+pub struct NameHashKey(Zeroizing<Vec<u8>>);
+
+impl NameHashKey {
+    pub(crate) fn from_plaintext(plaintext: Plaintext) -> Self {
+        Self(plaintext.0)
+    }
+}
+
+impl fmt::Debug for NameHashKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("NameHashKey(<redacted>)")
+    }
+}
+
+/// `Hash` of a name in its folder: 64 lowercase hexadecimal characters. The server enforces
+/// uniqueness on it, byte for byte (no case folding, no Unicode normalization).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NameHash(String);
+
+impl NameHash {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// HMAC-SHA256 of the UTF-8 bytes of `name` under the parent folder's hash key, in lowercase
+/// hexadecimal (`driveCrypto.ts:442-447`, `NodeCrypto.cs:69-83`).
+///
+/// # Panics
+///
+/// Never: see the `expect` below.
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC accepts keys of any length (RFC 2104 § 2: longer keys are hashed first); \
+              `Hmac::new_from_slice` documents that it never returns `InvalidLength`"
+)]
+pub fn name_hash(parent_hash_key: &NameHashKey, name: &str) -> NameHash {
+    use hmac::Mac as _;
+    let digest = hmac::Hmac::<sha2::Sha256>::new_from_slice(&parent_hash_key.0)
+        .expect("HMAC takes keys of any length")
+        .chain_update(name.as_bytes())
+        .finalize()
+        .into_bytes();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    NameHash(hex)
 }
 
 /// The 16-byte bcrypt salt of a user key (`core/v4/keys/salts`, `KeySalt`).
@@ -468,6 +590,33 @@ mod tests {
 
         assert!(decrypt_message(&token, &[&address_key]).is_err());
         assert!(decrypt_message(&ArmoredMessage::from_armored("garbage".to_owned()), &[]).is_err());
+    }
+
+    /// Vectors of the JS SDK (`integration-tests/nodesCrypto.test.ts:37-40, 128, 196`),
+    /// recomputed independently with Python's `hmac` module on 2026-11-28, plus a non-ASCII
+    /// name computed the same way (no normalization: the UTF-8 bytes as typed).
+    #[test]
+    fn name_hash_matches_independent_vectors() {
+        let key = NameHashKey(Zeroizing::new(
+            b"+q1jLrJ6NiKSF/7/6eB4zgBAeUygMdTZ5rdp3WRkF+A=".to_vec(),
+        ));
+        for (name, expected) in [
+            (
+                "new folder",
+                "758c29f021892c8180fc4c70777a39d312394f5bd1752502dba034980f82e91a",
+            ),
+            (
+                "changed name",
+                "3b97d84974c61c722d2b2da26ba918cf910a1c8d101b0ca5914d2841d6aad12c",
+            ),
+            (
+                "Résumé — été.txt",
+                "44d9587aa58edc712c46cd3e3944f0c3a2cae1456454c5e5dbb0b4ed7d88d4fd",
+            ),
+        ] {
+            assert_eq!(name_hash(&key, name).as_str(), expected, "{name}");
+        }
+        assert!(!format!("{key:?}").contains("+q1j"));
     }
 
     #[test]

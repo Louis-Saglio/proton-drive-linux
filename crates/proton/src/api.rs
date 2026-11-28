@@ -10,7 +10,8 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -110,21 +111,94 @@ impl fmt::Display for Method {
     }
 }
 
-/// Every request pdrive may send. Matching is exact: no prefix, no query string, no `..`.
+/// What a request does on the server, which decides whether it may be sent again after a
+/// failure whose outcome is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Changes nothing: replayed within the [`NetworkPolicy`].
+    ReadOnly,
+    /// May change something: sent exactly once, the caller re-reads and decides.
+    Writes,
+}
+
+/// A query parameter pdrive may send. Values are always opaque identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryName {
+    /// Pagination of `folders/{id}/children`: the last `LinkID` of the previous page.
+    AnchorId,
+}
+
+impl QueryName {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AnchorId => "AnchorID",
+        }
+    }
+}
+
+/// The segment of a route template that stands for one opaque identifier.
+const ID_SEGMENT: &str = "{id}";
+
+struct AllowedRoute {
+    method: Method,
+    /// Relative to the API base; `{id}` matches exactly one segment that is an opaque
+    /// identifier (`[A-Za-z0-9_=-]+`), everything else matches literally.
+    template: &'static str,
+    effect: Effect,
+    query: &'static [QueryName],
+}
+
+const fn allowed(
+    method: Method,
+    template: &'static str,
+    effect: Effect,
+    query: &'static [QueryName],
+) -> AllowedRoute {
+    AllowedRoute {
+        method,
+        template,
+        effect,
+        query,
+    }
+}
+
+/// Every request pdrive may send. Matching is exact: no prefix, no free query string, no `..`.
 ///
 /// The token gives access to the whole Proton account, so this list is the line that keeps
 /// pdrive inside Drive. Drive routes are added here by the ticket that needs them, one by one,
 /// never by family; photos, devices, sharing, public links and "empty trash" never are.
-const ALLOWED_ROUTES: &[(Method, &str)] = &[
-    (Method::Post, "auth/v4/info"),
-    (Method::Post, "auth/v4"),
-    (Method::Post, "auth/v4/2fa"),
-    (Method::Post, "auth/v4/refresh"),
-    (Method::Delete, "auth/v4"),
-    (Method::Get, "core/v4/users"),
-    (Method::Get, "core/v4/addresses"),
-    (Method::Get, "core/v4/keys/salts"),
-    (Method::Get, "core/v4/keys/all"),
+const ALLOWED_ROUTES: &[AllowedRoute] = &[
+    allowed(Method::Post, "auth/v4/info", Effect::Writes, &[]),
+    allowed(Method::Post, "auth/v4", Effect::Writes, &[]),
+    allowed(Method::Post, "auth/v4/2fa", Effect::Writes, &[]),
+    allowed(Method::Post, "auth/v4/refresh", Effect::Writes, &[]),
+    allowed(Method::Delete, "auth/v4", Effect::Writes, &[]),
+    allowed(Method::Get, "core/v4/users", Effect::ReadOnly, &[]),
+    allowed(Method::Get, "core/v4/addresses", Effect::ReadOnly, &[]),
+    allowed(Method::Get, "core/v4/keys/salts", Effect::ReadOnly, &[]),
+    allowed(Method::Get, "core/v4/keys/all", Effect::ReadOnly, &[]),
+    // Bootstrap: volume, root share and root folder of "My files" (note 02 § 5.1).
+    allowed(
+        Method::Get,
+        "drive/v2/shares/my-files",
+        Effect::ReadOnly,
+        &[],
+    ),
+    // Child IDs of a folder, paginated by `AnchorID` (note 02 § 6.1).
+    allowed(
+        Method::Get,
+        "drive/v2/volumes/{id}/folders/{id}/children",
+        Effect::ReadOnly,
+        &[QueryName::AnchorId],
+    ),
+    // A POST only because the batch of IDs is a body: it reads metadata and changes nothing
+    // (note 02 § 6.2), so replaying it after a lost response is harmless.
+    allowed(
+        Method::Post,
+        "drive/v2/volumes/{id}/links",
+        Effect::ReadOnly,
+        &[],
+    ),
 ];
 
 /// A request target that passed the allow-list.
@@ -132,6 +206,9 @@ const ALLOWED_ROUTES: &[(Method, &str)] = &[
 pub struct Route {
     method: Method,
     path: Cow<'static, str>,
+    effect: Effect,
+    allowed_query: &'static [QueryName],
+    query: Vec<(QueryName, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,31 +218,82 @@ pub struct RouteRefused {
     path: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum QueryRefused {
+    #[error("{method} {path} takes no `{}` parameter; refused before sending", .name.as_str())]
+    NotAllowed {
+        method: Method,
+        path: String,
+        name: QueryName,
+    },
+    #[error("`{}` is already set on {method} {path}", .name.as_str())]
+    Repeated {
+        method: Method,
+        path: String,
+        name: QueryName,
+    },
+    #[error("the value of `{}` is not an opaque identifier; refused before sending", .name.as_str())]
+    InvalidValue { name: QueryName },
+}
+
 impl Route {
-    pub(crate) const USERS: Route = Route::trusted(Method::Get, "core/v4/users");
-    pub(crate) const ADDRESSES: Route = Route::trusted(Method::Get, "core/v4/addresses");
-    pub(crate) const REFRESH: Route = Route::trusted(Method::Post, "auth/v4/refresh");
+    pub(crate) const USERS: Route = Route::trusted(Method::Get, "core/v4/users", Effect::ReadOnly);
+    pub(crate) const ADDRESSES: Route =
+        Route::trusted(Method::Get, "core/v4/addresses", Effect::ReadOnly);
+    pub(crate) const REFRESH: Route =
+        Route::trusted(Method::Post, "auth/v4/refresh", Effect::Writes);
+    pub(crate) const MY_FILES: Route =
+        Route::trusted(Method::Get, "drive/v2/shares/my-files", Effect::ReadOnly);
 
     /// Checks `path` (relative to the API base) against the allow-list.
     pub fn new(method: Method, path: &str) -> Result<Self, RouteRefused> {
-        if is_allowed(method, path) {
-            Ok(Self {
+        match find_allowed(method, path) {
+            Some(allowed) => Ok(Self {
                 method,
                 path: Cow::Owned(path.to_owned()),
-            })
-        } else {
-            Err(RouteRefused {
+                effect: allowed.effect,
+                allowed_query: allowed.query,
+                query: Vec::new(),
+            }),
+            None => Err(RouteRefused {
                 method,
                 path: path.to_owned(),
-            })
+            }),
         }
     }
 
+    /// Adds a query parameter, if the route takes it; `value` must be an opaque identifier, so
+    /// that nothing but that one parameter can ever reach the query string.
+    pub fn with_query(mut self, name: QueryName, value: &str) -> Result<Self, QueryRefused> {
+        if !self.allowed_query.contains(&name) {
+            return Err(QueryRefused::NotAllowed {
+                method: self.method,
+                path: self.path.into_owned(),
+                name,
+            });
+        }
+        if self.query.iter().any(|(present, _)| *present == name) {
+            return Err(QueryRefused::Repeated {
+                method: self.method,
+                path: self.path.into_owned(),
+                name,
+            });
+        }
+        if !crate::ids::is_opaque_id(value) {
+            return Err(QueryRefused::InvalidValue { name });
+        }
+        self.query.push((name, value.to_owned()));
+        Ok(self)
+    }
+
     /// For the crate's own constants; a unit test proves each of them is on the allow-list.
-    const fn trusted(method: Method, path: &'static str) -> Self {
+    const fn trusted(method: Method, path: &'static str, effect: Effect) -> Self {
         Self {
             method,
             path: Cow::Borrowed(path),
+            effect,
+            allowed_query: &[],
+            query: Vec::new(),
         }
     }
 
@@ -178,15 +306,48 @@ impl Route {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    #[must_use]
+    pub fn effect(&self) -> Effect {
+        self.effect
+    }
+
+    /// Path and query string, relative to the API base.
+    #[must_use]
+    pub fn target(&self) -> String {
+        let mut target = self.path.to_string();
+        for (index, (name, value)) in self.query.iter().enumerate() {
+            target.push(if index == 0 { '?' } else { '&' });
+            target.push_str(name.as_str());
+            target.push('=');
+            // `=` (base64 padding) is the only character of an opaque identifier that is not
+            // unreserved in a URL; encoded as browsers do, so no parser can mistake it.
+            target.push_str(&value.replace('=', "%3D"));
+        }
+        target
+    }
 }
 
-fn is_allowed(method: Method, path: &str) -> bool {
+fn find_allowed(method: Method, path: &str) -> Option<&'static AllowedRoute> {
     ALLOWED_ROUTES
         .iter()
-        .any(|(allowed_method, allowed_path)| *allowed_method == method && *allowed_path == path)
+        .find(|allowed| allowed.method == method && matches_template(allowed.template, path))
 }
 
-/// Bounds on waiting and retrying. Only side-effect-free requests (GET) are ever retried.
+fn matches_template(template: &str, path: &str) -> bool {
+    let mut template_segments = template.split('/');
+    let mut path_segments = path.split('/');
+    loop {
+        match (template_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(ID_SEGMENT), Some(segment)) if crate::ids::is_opaque_id(segment) => {}
+            (Some(expected), Some(segment)) if expected != ID_SEGMENT && expected == segment => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Bounds on waiting, retrying and pacing. Only side-effect-free requests are ever retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkPolicy {
     /// Total attempts for a read, first one included.
@@ -199,9 +360,16 @@ pub struct NetworkPolicy {
     pub retry_after_cap: Duration,
     /// Whole-request deadline (connection, sending, response).
     pub request_timeout: Duration,
+    /// Sustained pace of requests, all threads together (every attempt counts).
+    pub requests_per_second: NonZeroU32,
+    /// Requests that may go out at once after a quiet period.
+    pub burst: NonZeroU32,
 }
 
 impl NetworkPolicy {
+    /// 10 requests per second, 20 in a burst: a 1 000-folder tree lists in a few minutes,
+    /// far below what the official clients send in parallel, so Proton has no reason to throttle
+    /// us; 429 and `Retry-After` remain the real authority.
     pub const PRODUCTION: Self = Self {
         max_attempts: NonZeroU32::MIN.saturating_add(4),
         backoff_base: Duration::from_secs(1),
@@ -209,7 +377,45 @@ impl NetworkPolicy {
         default_retry_after: Duration::from_secs(10),
         retry_after_cap: Duration::from_mins(5),
         request_timeout: Duration::from_secs(60),
+        requests_per_second: NonZeroU32::MIN.saturating_add(9),
+        burst: NonZeroU32::MIN.saturating_add(19),
     };
+}
+
+/// Global pacing of requests: the generic cell rate algorithm, a token bucket expressed as the
+/// time at which the next request would be "on schedule".
+#[derive(Debug)]
+struct RateLimiter {
+    /// Time between two requests at the sustained pace.
+    interval: Duration,
+    /// How far ahead of schedule a request may go: `(burst - 1) × interval`.
+    tolerance: Duration,
+    /// When the next request is due at the sustained pace; `None` before the first one.
+    schedule: Option<Instant>,
+}
+
+impl RateLimiter {
+    fn new(policy: &NetworkPolicy) -> Self {
+        let interval = Duration::from_secs(1) / policy.requests_per_second.get();
+        Self {
+            interval,
+            tolerance: interval.saturating_mul(policy.burst.get() - 1),
+            schedule: None,
+        }
+    }
+
+    /// Books a slot for one request made at `now` and returns how long to wait before sending
+    /// it. Booking before waiting keeps concurrent callers in line without holding a lock.
+    fn reserve(&mut self, now: Instant) -> Duration {
+        let due = self.schedule.map_or(now, |schedule| schedule.max(now));
+        let wait = due
+            .checked_sub(self.tolerance)
+            .map_or(Duration::ZERO, |allowed| {
+                allowed.saturating_duration_since(now)
+            });
+        self.schedule = Some(due.checked_add(self.interval).unwrap_or(due));
+        wait
+    }
 }
 
 /// Known `Code` values of the error envelope. Only what pdrive branches on or reports
@@ -386,6 +592,7 @@ pub struct ApiClient {
     agent: ureq::Agent,
     base: ApiBase,
     policy: NetworkPolicy,
+    limiter: Mutex<RateLimiter>,
     /// Latest server time seen, in Unix seconds; 0 until the first response.
     latest_server_time: AtomicU64,
 }
@@ -412,6 +619,7 @@ impl ApiClient {
         Self {
             agent: ureq::Agent::new_with_config(config),
             base,
+            limiter: Mutex::new(RateLimiter::new(&policy)),
             policy,
             latest_server_time: AtomicU64::new(0),
         }
@@ -441,7 +649,7 @@ impl ApiClient {
         body: Option<&[u8]>,
         auth: Auth<'_>,
     ) -> Result<Vec<u8>, SendError> {
-        let retryable = route.method == Method::Get;
+        let retryable = route.effect == Effect::ReadOnly;
         let mut attempt: u32 = 1;
         loop {
             let outcome = self.attempt(route, body, auth);
@@ -481,7 +689,17 @@ impl ApiClient {
     }
 
     fn attempt(&self, route: &Route, body: Option<&[u8]>, auth: Auth<'_>) -> Outcome {
-        let url = format!("{}{}", self.base.url, route.path);
+        // The limiter only holds plain numbers, so a panic elsewhere cannot have left it
+        // half-updated: recovering from poisoning is sound.
+        let wait = self
+            .limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reserve(Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        let url = format!("{}{}", self.base.url, route.target());
         let sent = match route.method {
             Method::Get => with_headers(self.agent.get(&url), auth).call(),
             Method::Delete => with_headers(self.agent.delete(&url), auth).call(),
@@ -681,14 +899,7 @@ fn parse_http_date(value: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let month_length = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if day == 0 || day > month_length {
+    if day == 0 || day > crate::time::days_in_month(year, month) {
         return None;
     }
     let clock: Vec<&str> = time.split(':').collect();
@@ -704,15 +915,7 @@ fn parse_http_date(value: &str) -> Option<u64> {
     if hours > 23 || minutes > 59 || seconds > 60 {
         return None;
     }
-    // Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's
-    // `days_from_civil`), with March as the first month so that February comes last.
-    let shifted_year = if month <= 2 { year - 1 } else { year };
-    let era = shifted_year.div_euclid(400);
-    let year_of_era = shifted_year.rem_euclid(400);
-    let shifted_month = i64::from((month + 9) % 12);
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
+    let days = crate::time::days_from_civil(year, month, day);
     let unix = days * 86_400 + hours * 3_600 + minutes * 60 + seconds;
     u64::try_from(unix).ok().filter(|seconds| *seconds > 0)
 }
@@ -771,9 +974,114 @@ mod tests {
 
     #[test]
     fn crate_route_constants_are_on_the_allow_list() {
-        for route in [Route::USERS, Route::ADDRESSES, Route::REFRESH] {
-            assert!(is_allowed(route.method(), route.path()), "{route:?}");
+        for route in [
+            Route::USERS,
+            Route::ADDRESSES,
+            Route::REFRESH,
+            Route::MY_FILES,
+        ] {
+            let allowed = find_allowed(route.method(), route.path()).unwrap();
+            assert_eq!(allowed.effect, route.effect(), "{route:?}");
+            assert_eq!(allowed.query, route.allowed_query, "{route:?}");
         }
+    }
+
+    #[test]
+    fn id_segments_accept_only_opaque_identifiers() {
+        let children = "drive/v2/volumes/vol-1==/folders/Ab_9-x/children";
+        assert_eq!(
+            Route::new(Method::Get, children).unwrap().effect(),
+            Effect::ReadOnly
+        );
+        for refused in [
+            "drive/v2/volumes//folders/l/children",
+            "drive/v2/volumes/v/folders//children",
+            "drive/v2/volumes/../folders/l/children",
+            "drive/v2/volumes/v/folders/../children",
+            "drive/v2/volumes/v/w/folders/l/children",
+            "drive/v2/volumes/v/folders/l/children?AnchorID=x",
+            "drive/v2/volumes/v?x/folders/l/children",
+            "drive/v2/volumes/v/folders/l/children/",
+            "drive/v2/volumes/{id}/folders/{id}/children",
+            "drive/v2/volumes/v%2Fw/folders/l/children",
+            "drive/v2/volumes/v/folders/l",
+            "drive/v2/volumes/v/trash",
+        ] {
+            assert!(Route::new(Method::Get, refused).is_err(), "{refused}");
+        }
+        assert!(Route::new(Method::Post, children).is_err());
+        assert!(Route::new(Method::Get, "drive/v2/volumes/v/links").is_err());
+    }
+
+    #[test]
+    fn the_batch_read_is_the_only_post_marked_replayable() {
+        let links = Route::new(Method::Post, "drive/v2/volumes/v/links").unwrap();
+        assert_eq!(links.effect(), Effect::ReadOnly);
+        for route in ALLOWED_ROUTES {
+            let replayable = route.effect == Effect::ReadOnly;
+            let expected = route.method == Method::Get
+                || (route.method, route.template) == (Method::Post, "drive/v2/volumes/{id}/links");
+            assert_eq!(replayable, expected, "{} {}", route.method, route.template);
+        }
+    }
+
+    #[test]
+    fn query_parameters_are_typed_and_checked() {
+        let route = Route::new(Method::Get, "drive/v2/volumes/v/folders/l/children").unwrap();
+        assert_eq!(route.target(), "drive/v2/volumes/v/folders/l/children");
+        let paged = route
+            .clone()
+            .with_query(QueryName::AnchorId, "a_B-9==")
+            .unwrap();
+        assert_eq!(
+            paged.target(),
+            "drive/v2/volumes/v/folders/l/children?AnchorID=a_B-9%3D%3D"
+        );
+        assert!(matches!(
+            paged.with_query(QueryName::AnchorId, "again"),
+            Err(QueryRefused::Repeated { .. })
+        ));
+        for value in ["", "a&Page=2", "a/b", "..", "a b", "a?b"] {
+            assert!(
+                matches!(
+                    route.clone().with_query(QueryName::AnchorId, value),
+                    Err(QueryRefused::InvalidValue { .. })
+                ),
+                "{value:?}"
+            );
+        }
+        assert!(matches!(
+            Route::USERS.with_query(QueryName::AnchorId, "x"),
+            Err(QueryRefused::NotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn the_rate_limiter_allows_a_burst_then_the_sustained_pace() {
+        let policy = NetworkPolicy {
+            requests_per_second: NonZeroU32::new(10).unwrap(),
+            burst: NonZeroU32::new(3).unwrap(),
+            ..NetworkPolicy::PRODUCTION
+        };
+        let mut limiter = RateLimiter::new(&policy);
+        let start = Instant::now();
+        let waits: Vec<u128> = (0..6).map(|_| limiter.reserve(start).as_millis()).collect();
+        assert_eq!(waits, [0, 0, 0, 100, 200, 300]);
+        // After a quiet second, the burst is available again.
+        let later = start + Duration::from_secs(2);
+        assert_eq!(limiter.reserve(later), Duration::ZERO);
+        assert_eq!(limiter.reserve(later), Duration::ZERO);
+        assert_eq!(limiter.reserve(later), Duration::ZERO);
+        assert_eq!(limiter.reserve(later), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn production_pace_is_ten_per_second_with_bursts_of_twenty() {
+        let mut limiter = RateLimiter::new(&NetworkPolicy::PRODUCTION);
+        let start = Instant::now();
+        let waits: Vec<Duration> = (0..21).map(|_| limiter.reserve(start)).collect();
+        assert!(waits[..20].iter().all(Duration::is_zero));
+        assert_eq!(waits[20], Duration::from_millis(100));
     }
 
     #[test]

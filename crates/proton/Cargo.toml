@@ -28,6 +28,12 @@ thiserror = "2"
 proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 
+# HMAC-SHA256 of node names under the parent's hash key (`NameHash`, note 02 § 7.2), the only
+# hash the official clients compute outside OpenPGP. Same versions as already in the tree via
+# rPGP: no new crate is compiled.
+hmac = "0.12"
+sha2 = "0.10"
+
 [dev-dependencies]
 # Faux serveur Proton : les tests parlent HTTP pour de vrai, jamais au vrai serveur.
 fake-proton = { path = "../fake-proton" }

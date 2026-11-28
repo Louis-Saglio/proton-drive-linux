@@ -47,3 +47,13 @@ vérifications, vers un fichier temporaire qui n'est publié que si tout a véri
 
 `crates/proton/src/{download.rs,crypto.rs,drive.rs}`, `crates/proton/tests/fixtures/`,
 `crates/fake-proton/src/`, `crates/pdrive/src/`.
+
+## Hérité du ticket 003
+
+- `ContentKeyPacket` / `ContentKeyPacketSignature` ne sont pas encore lus (`RawFile` de
+  `drive.rs` ne garde que la révision active), et `ListedNode` ne conserve la clé déverrouillée que
+  des **dossiers** (`UnlockedFolder`) : garder aussi celle des fichiers (ou la redéchiffrer depuis
+  le parent) pour le téléchargement. Vérification de la signature du paquet de clé : avec
+  `[clé du nœud, clés de SignatureEmail]` (note 02 § 6.3, point 6).
+- Le faux serveur n'émet pas encore de `ContentKeyPacket` (`FakeFile`) : à ajouter avec les blocs.
+- `Attributes` donne déjà taille, SHA-1 et date déclarés (champs `Option` : inconnus si absents).

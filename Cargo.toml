@@ -39,3 +39,9 @@ too_many_lines = "allow"
 # Chaque fonction faillible a son propre type d'erreur, défini juste au-dessus d'elle :
 # ses variantes documentent déjà les cas d'échec.
 missing_errors_doc = "allow"
+
+# Crypto in an unoptimized build is tens of times slower (S2K key unlocking, AEAD): the
+# dependencies are optimized even in dev and test builds, so that tests on real-sized trees run
+# in seconds. Our own crates stay unoptimized: fast to compile, debug assertions on.
+[profile.dev.package."*"]
+opt-level = 2

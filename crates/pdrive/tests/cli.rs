@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use fake_proton::{FakeProton, FakeUser, IssuedTokens};
+use fake_proton::{Damage, DriveBuilder, FakeProton, FakeUser, FileSpec, IssuedTokens};
 
 fn pdrive() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
@@ -202,6 +202,165 @@ fn whoami_reports_a_wrong_key_passphrase_without_secrets() {
     for secret in [wrong, "not-the-key-passphrase", "BEGIN PGP"] {
         assert!(!shown.contains(secret), "{shown}");
     }
+}
+
+fn fake_with_drive() -> FakeProton {
+    let (user, address_key) =
+        FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE).unwrap();
+    let mut drive = DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+    let root = drive.root();
+    let documents = drive.folder(&root, "Documents").unwrap();
+    drive.folder(&root, "Photos").unwrap();
+    drive
+        .file(
+            &root,
+            "notes.txt",
+            &FileSpec {
+                size: 42,
+                sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
+                modification_time: "2026-11-20T08:05:00.000Z".to_owned(),
+            },
+        )
+        .unwrap();
+    drive
+        .damaged(&root, "hidden", None, Damage::UndecryptableName)
+        .unwrap();
+    drive
+        .file(
+            &documents,
+            "rapport été.pdf",
+            &FileSpec {
+                size: 1_048_576,
+                sha1: "84983e441c3bd26ebaae4aa1f95129e5e54670f1".to_owned(),
+                modification_time: "2026-11-21T09:30:00+01:00".to_owned(),
+            },
+        )
+        .unwrap();
+    FakeProton::start(FakeUser {
+        drive: Some(drive.build()),
+        ..user
+    })
+    .unwrap()
+}
+
+fn ls(fake: &FakeProton, session: &Path, args: &[&str]) -> Output {
+    pdrive()
+        .arg("ls")
+        .args(args)
+        .env("PDRIVE_SESSION_FILE", session)
+        .env("PDRIVE_API_URL", fake.base_url())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ls_lists_the_root_of_my_files() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+    fake.expire_access_tokens();
+
+    let output = ls(&fake, &path, &[]);
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "Documents/\nPhotos/\nnotes.txt\n<name cannot be decrypted>/\n"
+    );
+    // The undecryptable entry is shown and explained, never silently left out.
+    let stderr = text(&output.stderr);
+    assert!(stderr.starts_with("Warning: entry fake-link-"), "{stderr}");
+    assert!(stderr.contains("the name cannot be decrypted"), "{stderr}");
+    assert_no_secret(&output, &tokens);
+    let fresh = fake.tokens(&tokens.uid).unwrap();
+    assert!(text(&std::fs::read(&path).unwrap()).contains(&fresh.refresh_token));
+    assert_no_secret(&output, &fresh);
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(!shown.contains("BEGIN PGP"), "{shown}");
+    // Read-only: nothing but reads was sent.
+    assert!(fake.requests().iter().all(|request| request.method == "GET"
+        || request.path == "auth/v4/refresh"
+        || request.path.ends_with("/links")));
+}
+
+#[test]
+fn ls_long_shows_sizes_times_digests_revisions_and_signatures() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = ls(&fake, &path, &["--long", "/Documents"]);
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [header, entry] = lines.as_slice() else {
+        panic!("{stdout}")
+    };
+    assert!(header.starts_with("TYPE"), "{stdout}");
+    let columns: Vec<&str> = entry.split("  ").filter(|cell| !cell.is_empty()).collect();
+    assert_eq!(columns[0], "file");
+    assert_eq!(columns[1].trim(), "1048576");
+    assert_eq!(columns[2], "2026-11-21 08:30");
+    assert_eq!(columns[3], "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    assert!(columns[4].starts_with("fake-revision-"), "{entry}");
+    assert_eq!(columns[5].trim(), "valid");
+    assert_eq!(columns[6], "rapport été.pdf");
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+}
+
+#[test]
+fn ls_of_a_file_shows_that_file() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = ls(&fake, &path, &["/Documents/rapport été.pdf"]);
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "rapport été.pdf\n");
+}
+
+#[test]
+fn ls_of_a_missing_path_fails_with_a_clear_message() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = ls(&fake, &path, &["/documents"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "Error: /documents: no such file or folder\n"
+    );
+}
+
+#[test]
+fn ls_on_an_account_without_drive_says_so_and_creates_nothing() {
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+
+    let output = ls(&fake, &path, &[]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("no Drive volume"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
 }
 
 #[test]

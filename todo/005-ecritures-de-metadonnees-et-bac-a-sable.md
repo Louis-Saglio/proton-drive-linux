@@ -59,3 +59,16 @@ clients officiels ; et la **garde bac à sable** qui, en mode essai, interdit lo
 ## Hors périmètre
 
 Envoi et téléchargement de contenu (006–008).
+
+## Hérité du ticket 003
+
+- `crypto::name_hash(&NameHashKey, nom)` (vérifié sur les vecteurs du SDK recalculés à part) ;
+  la clé de hachage d'un dossier : `UnlockedFolder::hash_key()` (`Err(HashKeyError)` si absente
+  ou indéchiffrable : refuser alors toute écriture dans ce dossier). La clé du dossier
+  (`UnlockedFolder::key`, privée au crate) sert de clé parente pour chiffrer nom et phrase secrète.
+- Les routes d'écriture s'ajoutent à `api::ALLOWED_ROUTES` avec `Effect::Writes` (jamais rejouées).
+- Le faux serveur (`fake-proton/src/drive.rs`, `DriveBuilder`) calcule déjà `NameHash` avec son
+  propre HMAC ; l'unicité des `Hash` par dossier reste à y faire respecter (2500).
+- Les clés de session du nom et de la phrase secrète ne sont pas encore conservées (renommage et
+  déplacement doivent réutiliser celle du nom, note 02 § 4.3) : `crypto::decrypt_and_verify` et
+  `unlock_with_encrypted_passphrase` sont à compléter pour les rendre.

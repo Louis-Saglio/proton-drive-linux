@@ -45,3 +45,18 @@ métadonnées. Corriger le code et durcir le faux serveur avec tout écart const
 
 `crates/proton/tests/live_read.rs`, `crates/proton/src/`, `crates/fake-proton/src/`,
 `docs/premier-essai.md`.
+
+## Hérité du ticket 003
+
+- `pdrive ls [--long] [/chemin]` et `drive::{open_my_files, list_folder, resolve_path}` existent ;
+  le test réel peut s'appuyer sur ces fonctions (et `pdrive ls --long /` donne une vue d'ensemble,
+  mais ses noms ne vont pas dans les notes commitées).
+- Hypothèses à confronter au vrai serveur (chacune est une règle `[S]` du faux serveur ou un refus
+  strict du client) : identifiants dans `[A-Za-z0-9_=-]{1,256}` (sinon la réponse est refusée) ;
+  `AnchorID` accepté encodé `%3D` ; taille réelle des pages de `children` (faux : 150) ; présence ou
+  non des enfants à la corbeille et des brouillons dans `children` ; seuls `State` 0/1/2 et `Type`
+  1/2 rencontrés (un autre fait échouer le listing) ; `NodeHashKey` présent sur chaque dossier ;
+  forme de `my-files` (racine dans `Link`, `ParentLinkID` nul) ; `SignatureEmail` des nœuds de
+  Louis = une de ses adresses (sinon signatures `unknown signer`).
+- Le limiteur (10 requêtes/s, rafales de 20) s'applique : un listing de la racine fait 1 page +
+  1 lot, soit une poignée de requêtes avec l'identité, les clés et l'amorçage.

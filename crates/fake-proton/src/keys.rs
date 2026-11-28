@@ -44,7 +44,7 @@ pub struct FakeAddress {
 }
 
 /// An unlocked key the test keeps to make further keys (encrypt a token to it, sign with it).
-pub struct KeyMaterial(PrivateKey);
+pub struct KeyMaterial(pub(crate) PrivateKey);
 
 #[derive(Debug)]
 pub struct KeyFactoryError(pub String);
@@ -57,7 +57,17 @@ impl std::fmt::Display for KeyFactoryError {
 
 impl std::error::Error for KeyFactoryError {}
 
+/// A node or share key as both SDKs make it: ECC, user ID `Drive key <no-reply@proton.me>`
+/// (`CS/Cryptography/CryptoGenerator.cs:23-26`).
+pub(crate) fn generate_drive_key() -> Result<PrivateKey, KeyFactoryError> {
+    generate_with_user_id("Drive key", "no-reply@proton.me")
+}
+
 fn generate(email: &str) -> Result<PrivateKey, KeyFactoryError> {
+    generate_with_user_id(email, email)
+}
+
+fn generate_with_user_id(name: &str, email: &str) -> Result<PrivateKey, KeyFactoryError> {
     // Dated an hour ago, like a key made at sign-up: a key "from the future" would be refused
     // by any verifier whose clock is a little behind.
     let created = SystemTime::now()
@@ -66,14 +76,14 @@ fn generate(email: &str) -> Result<PrivateKey, KeyFactoryError> {
         .as_secs()
         .saturating_sub(3600);
     KeyGenerator::new(DEFAULT_PROFILE.clone())
-        .with_user_id(email, email)
+        .with_user_id(name, email)
         .with_key_type(KeyGenerationType::ECC)
         .at_date(UnixTime::new(created))
         .generate()
         .map_err(|error| KeyFactoryError(error.to_string()))
 }
 
-fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, KeyFactoryError> {
+pub(crate) fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, KeyFactoryError> {
     let armored = key
         .export(&DEFAULT_PROFILE, passphrase, DataEncoding::Armored)
         .map_err(|error| KeyFactoryError(error.to_string()))?;
@@ -82,7 +92,7 @@ fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, KeyFactoryError> 
 
 /// 32 random bytes, hex-encoded: the shape of the web client's address key tokens. Randomness
 /// from the standard library's hasher seeds is plenty for a test passphrase.
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let [a, b, c, d] = [0_u8, 1, 2, 3].map(|part| RandomState::new().hash_one(part));
     format!("{a:016x}{b:016x}{c:016x}{d:016x}")
 }
@@ -111,6 +121,16 @@ pub fn address_key(
     encrypt_to: &KeyMaterial,
     sign_with: &KeyMaterial,
 ) -> Result<FakeAddressKey, KeyFactoryError> {
+    address_key_with_material(id, email, encrypt_to, sign_with).map(|(key, _)| key)
+}
+
+/// [`address_key`], with the unlocked key kept to make the account's Drive tree.
+pub(crate) fn address_key_with_material(
+    id: &str,
+    email: &str,
+    encrypt_to: &KeyMaterial,
+    sign_with: &KeyMaterial,
+) -> Result<(FakeAddressKey, KeyMaterial), KeyFactoryError> {
     let key = generate(email)?;
     let token = random_token();
     let encrypted = Encryptor::new(DEFAULT_PROFILE.clone())
@@ -121,7 +141,7 @@ pub fn address_key(
         .with_signing_key(&sign_with.0)
         .sign_detached(token.as_bytes(), DataEncoding::Armored)
         .map_err(|error| KeyFactoryError(error.to_string()))?;
-    Ok(FakeAddressKey {
+    let fake = FakeAddressKey {
         id: id.to_owned(),
         private_key: lock(&key, token.as_bytes())?,
         token: Some(
@@ -132,7 +152,8 @@ pub fn address_key(
         ),
         primary: true,
         active: true,
-    })
+    };
+    Ok((fake, KeyMaterial(key)))
 }
 
 /// A primary, active address key in the legacy format: no token, locked by the key passphrase.

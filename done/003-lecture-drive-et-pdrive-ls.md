@@ -91,3 +91,84 @@ signatures. Aucun contenu de fichier n'est téléchargé.
 - Faux serveur : `FakeUser::generated(nom, adresse, mot_de_passe_de_clés)` et les fabriques
   `fake_proton::{user_key, address_key, legacy_address_key}`, directement sur `proton_rpgp` ;
   `KeyMaterial` est la clé déverrouillée à réutiliser pour chiffrer une clé de partage.
+
+## Notes d'implémentation
+
+Fait (28/11) :
+
+- **Identifiants** (`crates/proton/src/ids.rs`) : `VolumeId`, `ShareId`, `LinkId`, `RevisionId`,
+  validés dès la désérialisation (`[A-Za-z0-9_=-]{1,256}`) : un identifiant piégé renvoyé par le
+  serveur ne peut jamais devenir un chemin de requête.
+- **Liste blanche à motifs** (`api.rs`) : `{id}` = un segment d'identifiant opaque ; paramètres de
+  requête typés (`QueryName::AnchorId`, autorisés route par route, valeur opaque, `=` encodé
+  `%3D`, répétition refusée) ; chaque route porte son `Effect` (`ReadOnly`/`Writes`), qui décide du
+  rejeu : `POST volumes/{id}/links` est la seule écriture HTTP marquée sans effet. Tests : `{id}`
+  vide, `..`, `/`, `?`, `%2F`, segment en trop ou en moins, méthode différente.
+- **Limiteur global** (GCRA, 10 requêtes/s, rafales de 20, chaque tentative comptée), testé comme
+  fonction pure sur des `Instant` explicites.
+- **Crypto** (`crypto.rs`) : `decrypt_and_verify` (signature intégrée), `unlock_with_encrypted_passphrase`
+  (séquence S-KEY, phrase secrète UTF-8 stricte, signature rendue à côté de la clé, jamais
+  bloquante), `NameHashKey` (effacée à la libération), `name_hash` (HMAC-SHA256 hexadécimal
+  minuscule ; vérifié sur les deux vecteurs du SDK JS **recalculés indépendamment** avec le module
+  `hmac` de Python, plus un nom non ASCII).
+- **Drive** (`drive.rs`) : types du ticket (`NodeName`, `NodeKind`, `NodeState`, `Sha1Digest`,
+  `ModificationTime`, `Attributes`, `Signatures`, `RemoteNode`…), `open_my_files` (2501 → « pas de
+  volume Drive », aucun volume créé), `list_folder`, `resolve_path`, `DisplayPath`, lecture des
+  xattr aussi tolérante que le SDK JS (champ mal typé = inconnu), dates RFC 3339 des deux SDK
+  (`Z`, `+01:00`, `+0100`, 0 à 9+ décimales). Arithmétique calendaire partagée dans `time.rs`
+  (le parseur de l'en-tête `Date` l'utilise aussi).
+- **Faux serveur** : `DriveBuilder` (partage, racine `root`, dossiers, fichiers avec xattr
+  compressés et signés, brouillons, dégâts `UndecryptableName` / `NameSignedByStranger` /
+  `UndecryptableNodeKey`), tout fait avec `proton_rpgp` et son propre HMAC ; routes `my-files`,
+  `children` (pagination `AnchorID`, taille de page réglable), `links` (lots ≤ 100, IDs inconnus
+  omis) ; pannes permanentes ciblées (`fail_matching`) ; `omit_from_batches` (nœud supprimé entre
+  le listing et le lot) ; `FakeUser::generated_with_address_key`.
+- **CLI** : `pdrive ls [--long] [--session-file] [/chemin]` ; `whoami` et `ls` partagent
+  l'ouverture de session et le déverrouillage.
+
+Critères d'acceptation, et les tests qui les prouvent :
+
+- arbre de 3 niveaux (noms, tailles, dates, SHA-1, révision, signatures) :
+  `a_three_level_tree_lists_with_names_sizes_times_and_digests` ;
+- plusieurs pages d'enfants : `every_page_of_children_is_read` (23 enfants, pages de 5) ;
+- plus de 100 enfants : `more_than_a_batch_of_children_is_read_in_several_batches` (lots de 100
+  puis 30) ;
+- nœud au nom corrompu rendu avec son erreur, pas omis :
+  `a_node_that_cannot_be_decrypted_is_listed_with_its_error` (et clé indéchiffrable, signature
+  d'un inconnu), `ls_lists_the_root_of_my_files` côté binaire ;
+- page en 503 permanent → aucun listing partiel : `a_page_that_keeps_failing_fails_the_whole_listing`
+  (aucun lot n'est même demandé), `a_failing_batch_fails_the_whole_listing`,
+  `a_node_missing_from_its_batch_fails_the_listing_instead_of_vanishing` ;
+- `name_hash` : `name_hash_matches_independent_vectors` ;
+- `pdrive ls` de bout en bout : `crates/pdrive/tests/cli.rs` (`ls_*`, 5 tests) ;
+- `./gate.sh` vert.
+
+Choix :
+
+- **Plus strict que les SDK** : tout écart (ID absent de son lot, nœud déplacé entre les deux
+  appels, pagination incohérente, type ou état inconnu) fait échouer le listing entier plutôt
+  que de rendre une liste trouée ; l'appelant réessaie. C'est le pendant distant de la règle
+  « observation incomplète → rien n'est déduit ».
+- La racine est décodée depuis la réponse `my-files` elle-même (comme le SDK C#), sans second
+  appel.
+- Signatures : tolérances de date du SDK JS reprises ; clés de vérification limitées aux adresses
+  du compte (un collaborateur → `NoKey`, signalé).
+- `jiff` abandonné au profit d'un parseur RFC 3339 maison (ARCHITECTURE § 2 mis à jour).
+- Dépendances optimisées en `dev`/test (`[profile.dev.package."*"] opt-level = 2`) : 28 s → 0,5 s
+  pour les tests Drive ; ARCHITECTURE § 2.
+- `ls` court : nœuds actifs seulement ; `--long` montre aussi brouillons et corbeille. Une entrée
+  indéchiffrable sort quand même (`<name cannot be decrypted>`), expliquée sur stderr, code 0
+  (le listing est complet).
+
+Limites connues :
+
+- Pas d'essai réel dans ce ticket : c'est le ticket 004 (hypothèses à vérifier listées dans sa
+  section « Hérité du ticket 003 »).
+- `ContentKeyPacket` non lu et clé des fichiers non conservée (ticket 006) ; clés de session du
+  nom et de la phrase secrète non conservées (ticket 005) ; unicité des `Hash` non imposée par le
+  faux serveur (ticket 005).
+- `resolve_path` relit chaque dossier du chemin (pas de cache) : suffisant pour un outil de
+  diagnostic ; le démon travaillera sur son miroir.
+
+ARCHITECTURE.md mis à jour (§ 2, § 4.1, § 4.5, § 11) ; tickets 004, 005 et 006 complétés d'une
+section « Hérité du ticket 003 ».

@@ -850,8 +850,10 @@ dependencies = [
 name = "fake-proton"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "proton-rpgp",
  "serde_json",
+ "sha2 0.10.9",
  "tiny_http",
 ]
 
@@ -1426,10 +1428,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fake-proton",
+ "hmac",
  "proton-rpgp",
  "proton-srp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
