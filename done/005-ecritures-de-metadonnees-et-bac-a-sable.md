@@ -89,3 +89,75 @@ Envoi et téléchargement de contenu (006–008).
   page. Racine de « Mes fichiers » : pas de `XAttr`, `Sharing` nul.
 - `tests/live_read.rs::stop_on_request_error` est la règle d'arrêt (9001, 401 après
   rafraîchissement, réponse inattendue) ; la reprendre telle quelle.
+
+## Notes d'implémentation
+
+### Fait
+
+- **Crypto** (`crypto.rs`) : P1 `random_passphrase` (32 octets de `getrandom(2)`, base64, 44
+  caractères), P2+P3 `generate_node_key` (clé v4 ECC `Drive key <no-reply@proton.me>`, datée
+  **heure serveur − 60 s**), P4 `encrypt_signed`, P5 `encrypt_with_detached_signature`, P6
+  `session_key_of` (type secret `SessionKey`), signatures datées à l'heure serveur. Nouvelle
+  dépendance directe `getrandom 0.4` (déjà dans l'arbre, aucune crate compilée en plus).
+- **API** (`api.rs`) : cinq routes d'écriture `Effect::Writes` ajoutées une par une ; aucune route de
+  suppression définitive ni de vidage (test). `ApiFailure.conflict_link_id` (`Details.ConflictLinkID`,
+  tolérant à un `Details` vide ou `[]`) ; `decode_batch_item` pour les réponses 1001.
+- **Drive** (`drive.rs`) : `DriveClient { create_folder, rename, move_node, trash, restore,
+  check_download }`, `create_test_folder` (seule exception de la garde), `NewName`, `BatchOutcome`,
+  une erreur dédiée par opération. Chaque écriture **relit par ID** les nœuds touchés et refuse
+  (`Changed`, rien envoyé) s'ils ne sont plus tels que l'appelant les a vus (type, état, parent,
+  `NameHash` ; révision en plus avant une corbeille). `OriginalHash` = `NameHash` du serveur
+  fraîchement relu. Le résultat d'une écriture est décodé par `decode_node`, comme un nœud listé.
+  `RemoteNode.name_hash` ajouté ; `MyFiles` garde l'adresse du partage (signataire).
+- **Garde** (`sandbox.rs`, pure) : `Sandbox::{Unrestricted, TestFolder(LinkId)}` ; prévérification
+  sans requête (racine, dossier de test, enfants directs de la racine), puis chaîne des
+  `ParentLinkID` relue (lots par niveau) vérifiée par `check_ancestry` (dossier de test actif,
+  enfant direct de la racine de « Mes fichiers » ; chaîne coupée, bouclée ou > 256 niveaux : refus).
+- **Faux serveur** : `writes.rs` (création, renommage, déplacement, corbeille, restauration, règles
+  strictes listées en tête de chaque fonction avec leur source `[V]/[S]`) ; `FakeProton::drive()` ;
+  `inspect_node` redéchiffre un nœud depuis le partage avec `proton_rpgp` seul (signatures,
+  `NameHash`, clés de session).
+- **CLI** : `pdrive mkdir`, `pdrive mv` (comme mv(1)), `pdrive rm` (corbeille), confinés au dossier
+  de test avec la session importée ; `ls` partage désormais `open_remote`.
+- **Tests** : `tests/drive_writes.rs` (19 tests : chaque opération, ses erreurs, déplacement suivi
+  d'un renommage immédiat, dossier créé relu par la fabrique de comptes, garde sans aucune requête,
+  garde sur les vrais ancêtres, bac à sable mal placé, strictesse du faux serveur), tests unitaires
+  crypto et `sandbox`, 2 tests de bout en bout du binaire. Les outils de forme et la règle d'arrêt
+  de `live_read.rs` sont passés dans `tests/common/`.
+
+### Choix
+
+- Déplacement par l'endpoint unitaire v2 du SDK JS (`links/{l}/move`) **portant le nom cible**,
+  plutôt que `move-multiple` (route non v2 du SDK C#) : même garantie (une seule requête pour
+  déplacer et renommer), et c'est la route du client web actuel.
+- Pas de `XAttr` à la création de dossier (le SDK JS n'en envoie qu'avec une date) : YAGNI tant
+  que le moteur n'en a pas besoin.
+- `NewName` plus strict que les SDK (≤ 255 octets, ni `/`, NUL, `.`, `..`).
+- Corbeille/restauration : un seul lot (≤ 100) par appel ; un nœud absent de la réponse est
+  `Unknown`, jamais compté comme fait.
+- Avec une session importée, les commandes d'écriture de la CLI sont **toujours** en mode bac à
+  sable (c'est la seule connexion possible avant le ticket 020, et elle sert aux essais) ; noté
+  dans le ticket 020.
+
+### Limites connues
+
+- Petite fenêtre entre la relecture et l'écriture : le serveur protège renommage et déplacement
+  (`OriginalHash`), pas la corbeille.
+- Chemin « nœud anonyme » du déplacement (`NodePassphraseSignature` + `SignatureEmail`) écrit
+  d'après le SDK mais non testé : le faux serveur ne fabrique pas encore de nœud sans signataire.
+- Comportements serveur non documentés repris en `[S]` dans le faux : corbeille d'un nœud déjà à
+  la corbeille, restauration sur un nom repris (2500) ou sous un parent inactif, déplacement sous
+  soi-même (2000). Un `BatchOutcome::Unknown` n'est pas exercé (le faux répond pour chaque lien).
+
+### Essai réel (28/11, `live_metadata.rs`, lancé une fois)
+
+Réussi du premier coup. `proton-drive-linux-tests/` absent → créé à la racine. Dedans :
+`run-20261128T010427Z/a` créé, renommé `b`, `c` créé, `b` déplacé dans `c`, `c` mis à la corbeille
+puis restauré (avec `b` dedans), `run-20261128T010427Z` remis à la corbeille ; chaque étape
+vérifiée par un nouveau listing (noms, toutes signatures valides). 0 rafraîchissement, aucun
+CAPTCHA ni code inattendu, 0 relecture pour latence de listing, 18,9 s. Formes des réponses `links`
+de nos dossiers (actifs, et à la corbeille) : 0 écart avec le faux serveur. Constaté : les enfants
+à la corbeille ne sont pas listés par `children` (règle du faux passée de `[S]` à `[O]`), et
+`SignatureEmail` est bien le champ accepté à la création (incertitude 1 de la note 02 levée).
+Louis peut voir `proton-drive-linux-tests/` (vide) dans l'application web, et `run-…` dans la
+corbeille.

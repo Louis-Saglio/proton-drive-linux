@@ -363,6 +363,151 @@ fn ls_on_an_account_without_drive_says_so_and_creates_nothing() {
     );
 }
 
+fn command(fake: &FakeProton, session: &Path, args: &[&str]) -> Output {
+    pdrive()
+        .args(args)
+        .env("PDRIVE_SESSION_FILE", session)
+        .env("PDRIVE_API_URL", fake.base_url())
+        .output()
+        .unwrap()
+}
+
+/// Requests that change something, as `METHOD last-path-segment`.
+fn writes(fake: &FakeProton) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .filter(|request| {
+            request.method != "GET"
+                && request.path != "auth/v4/refresh"
+                && !request.path.ends_with("/links")
+        })
+        .map(|request| {
+            format!(
+                "{} {}",
+                request.method,
+                request.path.rsplit('/').next().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn mkdir_mv_and_rm_work_inside_the_test_folder() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let run = |args: &[&str]| {
+        let output = command(&fake, &session, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert_no_secret(&output, &tokens);
+        text(&output.stdout)
+    };
+
+    assert_eq!(
+        run(&["mkdir", "/proton-drive-linux-tests"]),
+        "Created folder /proton-drive-linux-tests\n"
+    );
+    run(&["mkdir", "/proton-drive-linux-tests/run"]);
+    run(&["mkdir", "/proton-drive-linux-tests/run/a"]);
+    assert_eq!(
+        run(&[
+            "mv",
+            "/proton-drive-linux-tests/run/a",
+            "/proton-drive-linux-tests/run/b"
+        ]),
+        "Moved /proton-drive-linux-tests/run/a to /proton-drive-linux-tests/run/b\n"
+    );
+    run(&["mkdir", "/proton-drive-linux-tests/run/c"]);
+    assert_eq!(
+        run(&[
+            "mv",
+            "/proton-drive-linux-tests/run/b",
+            "/proton-drive-linux-tests/run/c"
+        ]),
+        "Moved /proton-drive-linux-tests/run/b to /proton-drive-linux-tests/run/c/b\n"
+    );
+    assert_eq!(run(&["ls", "/proton-drive-linux-tests/run/c"]), "b/\n");
+    assert_eq!(
+        run(&["rm", "/proton-drive-linux-tests/run/c"]),
+        "Moved to trash: /proton-drive-linux-tests/run/c\n"
+    );
+    assert_eq!(run(&["ls", "/proton-drive-linux-tests/run"]), "");
+    assert_eq!(
+        writes(&fake),
+        [
+            "POST folders",
+            "POST folders",
+            "POST folders",
+            "PUT rename",
+            "POST folders",
+            "PUT move",
+            "POST trash_multiple",
+        ]
+    );
+}
+
+#[test]
+fn write_commands_refuse_everything_outside_the_test_folder() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let refused = |args: &[&str], expected: &str| {
+        let output = command(&fake, &session, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert_no_secret(&output, &tokens);
+    };
+
+    // No test folder yet: nothing can be written but the test folder itself.
+    refused(
+        &["mkdir", "/Documents/x"],
+        "/proton-drive-linux-tests does not exist",
+    );
+    refused(
+        &["rm", "/notes.txt"],
+        "/proton-drive-linux-tests does not exist",
+    );
+    command(&fake, &session, &["mkdir", "/proton-drive-linux-tests"]);
+    command(&fake, &session, &["mkdir", "/proton-drive-linux-tests/run"]);
+    let before = writes(&fake).len();
+
+    refused(&["mkdir", "/elsewhere"], "outside the test folder");
+    refused(&["mkdir", "/Documents/x"], "not inside the test folder");
+    refused(&["rm", "/notes.txt"], "not inside the test folder");
+    refused(&["rm", "/proton-drive-linux-tests"], "itself is never");
+    refused(
+        &["mv", "/notes.txt", "/proton-drive-linux-tests/"],
+        "not inside the test folder",
+    );
+    refused(
+        &["mv", "/proton-drive-linux-tests/run", "/"],
+        "outside the test folder",
+    );
+    refused(
+        &["mv", "/Documents", "/Archive"],
+        "not inside the test folder",
+    );
+    refused(
+        &["mkdir", "/proton-drive-linux-tests"],
+        "/proton-drive-linux-tests already exists",
+    );
+
+    assert_eq!(writes(&fake).len(), before, "{:?}", writes(&fake));
+    let output = command(&fake, &session, &["ls"]);
+    assert_eq!(
+        text(&output.stdout),
+        "Documents/\nPhotos/\nnotes.txt\nproton-drive-linux-tests/\n<name cannot be decrypted>/\n"
+    );
+}
+
 #[test]
 fn whoami_help_states_the_client_is_unofficial() {
     let output = pdrive().args(["whoami", "--help"]).output().unwrap();

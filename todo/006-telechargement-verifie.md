@@ -72,3 +72,13 @@ vérifications, vers un fichier temporaire qui n'est publié que si tout a véri
   dans ARCHITECTURE § 4.5 ; proposition : téléchargement autorisé avec ces seuls contrôles
   (signature du manifeste valide exigée), le SHA-1 calculé pendant le téléchargement devient celui
   de l'état synchronisé. Jamais un « même contenu » déduit d'un SHA-1 absent (§ 6.2).
+
+## Hérité du ticket 005
+
+- La garde existe : `DriveClient::check_download(&RemoteNode)` (`drive.rs`) refuse hors du
+  dossier de test en mode `Sandbox::TestFolder`, d'abord sur la vue de l'appelant (racine, dossier
+  de test, enfants directs de la racine : aucune requête), puis en remontant les `ParentLinkID`
+  relus. L'appeler **avant** toute requête de révision ou de bloc ; `download` doit donc être une
+  méthode de `DriveClient` (ou exiger la preuve que la garde a été passée).
+- `DriveClient` relit par ID (`read_links`, privé à `drive.rs`) : à réutiliser pour relire la
+  révision active juste avant de télécharger.

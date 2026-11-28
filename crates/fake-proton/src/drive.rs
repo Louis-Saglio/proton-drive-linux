@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use hmac::Mac as _;
 use proton_rpgp::{
-    AsPublicKeyRef as _, DEFAULT_PROFILE, DataEncoding, Encryptor, PrivateKey, Signer,
+    AsPublicKeyRef as _, DEFAULT_PROFILE, DataEncoding, Decryptor, EncryptedMessage, Encryptor,
+    KeyLock, LockedPrivateKey, PrivateKey, Signer, Verifier,
 };
 
 use crate::keys::{KeyFactoryError, KeyMaterial, generate_drive_key, lock, random_token};
@@ -197,6 +198,148 @@ fn name_hash(hash_key: &[u8], name: &str) -> Result<String, KeyFactoryError> {
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+/// Whether a signature verifies with the key an official client would check it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureCheck {
+    Valid,
+    Invalid,
+}
+
+impl SignatureCheck {
+    fn of<T, E>(result: &Result<T, E>) -> Self {
+        if result.is_ok() {
+            Self::Valid
+        } else {
+            Self::Invalid
+        }
+    }
+}
+
+/// What [`inspect_node`] found in a node, decrypting it the way the official clients would.
+/// Test data: the secrets are the fake account's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedNode {
+    pub name: String,
+    pub passphrase: Vec<u8>,
+    /// `NodePassphraseSignature`, by the address key, over the decrypted passphrase.
+    pub passphrase_signature: SignatureCheck,
+    /// The name's inline signature, by the address key.
+    pub name_signature: SignatureCheck,
+    /// A folder's decrypted hash key.
+    pub hash_key: Option<Vec<u8>>,
+    /// A folder's hash key's inline signature, by the node key itself, as the SDKs sign it.
+    pub hash_key_signature: Option<SignatureCheck>,
+    /// `NameHash` equals the HMAC of the name under the parent's hash key.
+    pub name_hash_matches: bool,
+    /// The session keys of the name and of the passphrase: a rename or a move must keep them
+    /// (note 02 § 4.3).
+    pub name_session_key: Vec<u8>,
+    pub passphrase_session_key: Vec<u8>,
+}
+
+/// The session key of an armored message, as bytes.
+fn session_key(armored: &str, key: &PrivateKey) -> Result<Vec<u8>, KeyFactoryError> {
+    let message = EncryptedMessage::from_armor(armored.as_bytes()).map_err(failed)?;
+    let key_packets = message.as_key_packets().map_err(failed)?;
+    let session_key = Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_key(key)
+        .decrypt_session_key(key_packets)
+        .map_err(failed)?;
+    Ok(session_key.export_bytes().as_ref().to_vec())
+}
+
+/// Decrypts `link_id` and everything above it, from the share down, with nothing but the
+/// address key and `proton_rpgp`: the independent check that what a client wrote is readable by
+/// the official clients (keys, passphrase, signatures, `NameHash`).
+pub fn inspect_node(
+    drive: &FakeDrive,
+    address_key: &KeyMaterial,
+    link_id: &str,
+) -> Result<InspectedNode, KeyFactoryError> {
+    let address = &address_key.0;
+    let decrypt = |armored: &str, key: &PrivateKey, verifier: &PrivateKey| {
+        Decryptor::new(DEFAULT_PROFILE.clone())
+            .with_decryption_key(key)
+            .with_verification_key(verifier.as_public_key())
+            .decrypt(armored.as_bytes(), DataEncoding::Armored)
+            .map(|decrypted| {
+                let check = SignatureCheck::of(&decrypted.verification_result);
+                (decrypted.into_unverified_data(), check)
+            })
+            .map_err(failed)
+    };
+    let unlock = |armored: &str, passphrase: &[u8]| {
+        LockedPrivateKey::import(armored.as_bytes(), DataEncoding::Armored)
+            .and_then(|locked| locked.unlock(passphrase, KeyLock::Expected))
+            .map_err(failed)
+    };
+    let (share_passphrase, _) = decrypt(&drive.share.passphrase, address, address)?;
+    let share_key = unlock(&drive.share.key, &share_passphrase)?;
+    let mut chain: Vec<&FakeLink> = Vec::new();
+    let mut current = Some(link_id.to_owned());
+    while let Some(id) = current.take() {
+        let link = drive
+            .links
+            .iter()
+            .find(|link| link.link_id == id)
+            .ok_or_else(|| KeyFactoryError(format!("no link {id}")))?;
+        if chain.len() > drive.links.len() {
+            return Err(KeyFactoryError("the parents loop".to_owned()));
+        }
+        chain.push(link);
+        current.clone_from(&link.parent_link_id);
+    }
+    chain.reverse();
+    let mut parent_key = share_key;
+    let mut parent_hash_key: Option<Vec<u8>> = None;
+    let mut inspected = None;
+    for link in chain {
+        let passphrase = Decryptor::new(DEFAULT_PROFILE.clone())
+            .with_decryption_key(&parent_key)
+            .decrypt(link.node_passphrase.as_bytes(), DataEncoding::Armored)
+            .map(proton_rpgp::DataVerificationResult::into_unverified_data)
+            .map_err(failed)?;
+        let passphrase_signature = SignatureCheck::of(
+            &Verifier::new(DEFAULT_PROFILE.clone())
+                .with_verification_key(address.as_public_key())
+                .verify_detached(
+                    &passphrase,
+                    link.node_passphrase_signature.as_bytes(),
+                    DataEncoding::Armored,
+                ),
+        );
+        let node_key = unlock(&link.node_key, &passphrase)?;
+        let (name, name_signature) = decrypt(&link.name, &parent_key, address)?;
+        let name = String::from_utf8(name).map_err(failed)?;
+        let name_hash_matches = match (&parent_hash_key, &link.name_hash) {
+            (Some(hash_key), Some(stored)) => name_hash(hash_key, &name)? == *stored,
+            (None, None) => true,
+            _ => false,
+        };
+        let (hash_key, hash_key_signature) = match &link.folder {
+            Some(folder) => {
+                let (hash_key, check) = decrypt(&folder.node_hash_key, &node_key, &node_key)?;
+                (Some(hash_key), Some(check))
+            }
+            None => (None, None),
+        };
+        inspected = Some(InspectedNode {
+            name_session_key: session_key(&link.name, &parent_key)?,
+            passphrase_session_key: session_key(&link.node_passphrase, &parent_key)?,
+            name,
+            passphrase: passphrase.clone(),
+            passphrase_signature,
+            name_signature,
+            hash_key: hash_key.clone(),
+            hash_key_signature,
+            name_hash_matches,
+        });
+        parent_key = node_key;
+        parent_hash_key = hash_key;
+    }
+    inspected.ok_or_else(|| KeyFactoryError("empty chain".to_owned()))
 }
 
 impl DriveBuilder {

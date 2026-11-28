@@ -199,6 +199,39 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::ReadOnly,
         &[],
     ),
+    // Metadata writes (note 02 § 9), each sent once and never replayed. There is deliberately no
+    // route for permanent deletion (`trash/delete_multiple`, `delete_multiple`, `remove-mine`)
+    // nor for emptying the trash: pdrive only ever moves things to the trash.
+    allowed(
+        Method::Post,
+        "drive/v2/volumes/{id}/folders",
+        Effect::Writes,
+        &[],
+    ),
+    allowed(
+        Method::Put,
+        "drive/v2/volumes/{id}/links/{id}/rename",
+        Effect::Writes,
+        &[],
+    ),
+    allowed(
+        Method::Put,
+        "drive/v2/volumes/{id}/links/{id}/move",
+        Effect::Writes,
+        &[],
+    ),
+    allowed(
+        Method::Post,
+        "drive/v2/volumes/{id}/trash_multiple",
+        Effect::Writes,
+        &[],
+    ),
+    allowed(
+        Method::Put,
+        "drive/v2/volumes/{id}/trash/restore_multiple",
+        Effect::Writes,
+        &[],
+    ),
 ];
 
 /// A request target that passed the allow-list.
@@ -517,6 +550,9 @@ pub struct ApiFailure {
     /// Absent when the body is not a Proton envelope (proxy page, empty body).
     pub code: Option<ApiCode>,
     pub message: Option<String>,
+    /// `Details.ConflictLinkID` of a 2500 ("a node with that name already exists"): the node
+    /// that holds the name (`ConflictErrorDetailsDto`, `driveTypes.ts:6948-6960`).
+    pub conflict_link_id: Option<crate::ids::LinkId>,
 }
 
 impl fmt::Display for ApiFailure {
@@ -778,6 +814,36 @@ struct RawEnvelope {
     code: Option<i64>,
     #[serde(rename = "Error")]
     error: Option<String>,
+    // A free-form value: the API sends an object, but an empty one may come as `[]`, and a
+    // detail pdrive cannot read must not hide the code.
+    #[serde(rename = "Details", default)]
+    details: serde_json::Value,
+}
+
+/// `Details.ConflictLinkID`, if it is there and is an identifier.
+fn conflict_link_id(details: &serde_json::Value) -> Option<crate::ids::LinkId> {
+    details
+        .get("ConflictLinkID")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| crate::ids::LinkId::new(id.to_owned()).ok())
+}
+
+/// Decodes one entry of a batch answer (`Responses[].Response`, note 02 § 1.3): a success only
+/// with a success `Code` and no `Error` (`nodes/apiService.ts:716-738`). `status` is the HTTP
+/// status of the whole batch.
+pub(crate) fn decode_batch_item(status: u16, value: &serde_json::Value) -> Result<(), ApiFailure> {
+    let raw = serde_json::from_value::<RawEnvelope>(value.clone()).ok();
+    let code = raw.as_ref().and_then(|raw| raw.code);
+    let error = raw.as_ref().and_then(|raw| raw.error.clone());
+    match (code, &error) {
+        (Some(1000..=1002), None) => Ok(()),
+        _ => Err(ApiFailure {
+            status,
+            code: code.map(ApiCode::from_number),
+            message: error.map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
+            conflict_link_id: raw.as_ref().and_then(|raw| conflict_link_id(&raw.details)),
+        }),
+    }
 }
 
 /// Success is `Code` 1000 (single), 1001 (batch) or 1002 (accepted, asynchronous) in a 2xx
@@ -792,6 +858,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
                 status,
                 code: None,
                 message: None,
+                conflict_link_id: None,
             })
         };
     };
@@ -801,6 +868,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
         code => Envelope::Failure(ApiFailure {
             status,
             code: code.map(ApiCode::from_number),
+            conflict_link_id: conflict_link_id(&raw.details),
             message: raw
                 .error
                 .map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
@@ -1106,6 +1174,80 @@ mod tests {
     }
 
     #[test]
+    fn metadata_writes_are_allowed_but_never_replayed_and_nothing_deletes_for_good() {
+        for (method, path) in [
+            (Method::Post, "drive/v2/volumes/v==/folders"),
+            (Method::Put, "drive/v2/volumes/v==/links/l==/rename"),
+            (Method::Put, "drive/v2/volumes/v==/links/l==/move"),
+            (Method::Post, "drive/v2/volumes/v==/trash_multiple"),
+            (Method::Put, "drive/v2/volumes/v==/trash/restore_multiple"),
+        ] {
+            let route = Route::new(method, path).unwrap();
+            assert_eq!(route.effect(), Effect::Writes, "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::Post, "drive/v2/volumes/v/trash/delete_multiple"),
+            (Method::Post, "drive/v2/volumes/v/delete_multiple"),
+            (Method::Post, "drive/v2/volumes/v/remove-mine"),
+            (Method::Delete, "drive/volumes/v/trash"),
+            (Method::Delete, "drive/v2/volumes/v/trash"),
+            (Method::Put, "drive/volumes/v/links/move-multiple"),
+            (Method::Post, "drive/volumes/v/links/l/copy"),
+            (Method::Get, "drive/v2/volumes/v/folders"),
+            (Method::Put, "drive/v2/volumes/v/links/l/rename/x"),
+        ] {
+            assert!(Route::new(method, path).is_err(), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_name_conflict_names_the_node_that_holds_the_name() {
+        let Envelope::Failure(failure) = decode_envelope(
+            422,
+            br#"{"Code":2500,"Error":"A file or folder with that name already exists",
+                "Details":{"ConflictLinkID":"abc-123=="}}"#,
+        ) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(failure.code, Some(ApiCode::AlreadyExists));
+        assert_eq!(failure.conflict_link_id.unwrap().as_str(), "abc-123==");
+        // Details as an empty array, or an identifier that is not one: the code still counts.
+        for body in [
+            r#"{"Code":2500,"Details":[]}"#,
+            r#"{"Code":2500,"Details":{"ConflictLinkID":"../x"}}"#,
+        ] {
+            let Envelope::Failure(failure) = decode_envelope(422, body.as_bytes()) else {
+                panic!("expected a failure");
+            };
+            assert_eq!(failure.code, Some(ApiCode::AlreadyExists), "{body}");
+            assert_eq!(failure.conflict_link_id, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn batch_items_succeed_only_with_a_success_code_and_no_error() {
+        assert_eq!(
+            decode_batch_item(200, &serde_json::json!({ "Code": 1000 })),
+            Ok(())
+        );
+        for item in [
+            serde_json::json!({}),
+            serde_json::json!({ "Code": 1000, "Error": "but" }),
+            serde_json::json!({ "Code": 2501, "Error": "gone" }),
+            serde_json::json!("garbage"),
+        ] {
+            assert!(decode_batch_item(200, &item).is_err(), "{item}");
+        }
+        let failure = decode_batch_item(
+            200,
+            &serde_json::json!({ "Code": 2500, "Error": "taken", "Details": { "ConflictLinkID": "x" } }),
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, Some(ApiCode::AlreadyExists));
+        assert_eq!(failure.conflict_link_id.unwrap().as_str(), "x");
+    }
+
+    #[test]
     fn envelope_success_codes() {
         for code in [1000, 1001, 1002] {
             let body = format!(r#"{{"Code":{code}}}"#);
@@ -1176,6 +1318,7 @@ mod tests {
                 status,
                 code: None,
                 message: None,
+                conflict_link_id: None,
             },
             retry_after,
         }

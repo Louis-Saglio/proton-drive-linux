@@ -9,8 +9,9 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use proton_rpgp::{
-    AsPublicKeyRef as _, CheckUnixTime, DEFAULT_PROFILE, DataEncoding, Decryptor, KeyLock,
-    KeyOperationError, VerificationError, Verifier,
+    AsPublicKeyRef as _, CheckUnixTime, DEFAULT_PROFILE, DataEncoding, Decryptor, EncryptedMessage,
+    Encryptor, KeyGenerationType, KeyGenerator, KeyLock, KeyOperationError, Signer, UnixTime,
+    VerificationError, Verifier,
 };
 use zeroize::Zeroizing;
 
@@ -32,6 +33,10 @@ pub struct LockedPrivateKey(String);
 impl LockedPrivateKey {
     pub(crate) fn from_armored(armored: String) -> Self {
         Self(armored)
+    }
+
+    pub(crate) fn armored(&self) -> &str {
+        &self.0
     }
 }
 
@@ -83,6 +88,10 @@ impl ArmoredMessage {
     pub(crate) fn from_armored(armored: String) -> Self {
         Self(armored)
     }
+
+    pub(crate) fn armored(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for ArmoredMessage {
@@ -102,6 +111,10 @@ pub struct DetachedSignature(String);
 impl DetachedSignature {
     pub(crate) fn from_armored(armored: String) -> Self {
         Self(armored)
+    }
+
+    pub(crate) fn armored(&self) -> &str {
+        &self.0
     }
 }
 
@@ -322,6 +335,13 @@ impl NameHash {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// As the server sent it (`NameHash`): kept byte for byte, because it goes back as the
+    /// `OriginalHash` of a rename or move and must be the server's, not a recomputed one (an old
+    /// client may have hashed another form of the name, note 02 § 9.2).
+    pub(crate) fn from_server(hash: String) -> Self {
+        Self(hash)
+    }
 }
 
 /// HMAC-SHA256 of the UTF-8 bytes of `name` under the parent folder's hash key, in lowercase
@@ -350,6 +370,183 @@ pub fn name_hash(parent_hash_key: &NameHashKey, name: &str) -> NameHash {
         let _ = write!(hex, "{byte:02x}");
     }
     NameHash(hex)
+}
+
+// ----- Writing: the primitives P1 to P6 of note 02 § 3.2 -----
+
+/// Generated keys are dated this much before the server's clock (ARCHITECTURE § 4.1): a key
+/// "from the future" makes the server refuse what it signs (200501), which is what a local clock
+/// a few seconds ahead would cause.
+const KEY_BACKDATING_SECONDS: u64 = 60;
+
+/// The symmetric key of one encrypted message. A rename or a move must reuse the session keys of
+/// the node's name and passphrase (note 02 § 4.3): shares pointing at the node depend on them.
+pub(crate) struct SessionKey(proton_rpgp::SessionKey);
+
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SessionKey(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionKeyError {
+    #[error("not an encrypted OpenPGP message: {0}")]
+    Malformed(String),
+    #[error("none of the keys at hand opens the message: {0}")]
+    NoKey(String),
+}
+
+/// P6: the session key of `message`, from its key packets, without decrypting its data.
+pub(crate) fn session_key_of(
+    message: &ArmoredMessage,
+    keys: &[&UnlockedPrivateKey],
+) -> Result<SessionKey, SessionKeyError> {
+    let parsed = EncryptedMessage::from_armor(message.0.as_bytes())
+        .map_err(|error| SessionKeyError::Malformed(error.to_string()))?;
+    let key_packets = parsed
+        .as_key_packets()
+        .map_err(|error| SessionKeyError::Malformed(error.to_string()))?;
+    Decryptor::new(DEFAULT_PROFILE.clone())
+        .with_decryption_keys(keys.iter().map(|key| &key.secret))
+        .decrypt_session_key(key_packets)
+        .map(SessionKey)
+        .map_err(|error| SessionKeyError::NoKey(error.to_string()))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the kernel's random number generator is unavailable: {0}")]
+pub struct RandomnessUnavailable(String);
+
+/// P1: 32 random bytes in standard base64 with padding, 44 ASCII characters. The passphrase is
+/// that text, not the bytes (`openPGPCrypto.ts:14-19`); the JS SDK makes the hash keys of new
+/// folders the same way (`driveCrypto.ts:418-440`).
+pub(crate) fn random_passphrase() -> Result<Plaintext, RandomnessUnavailable> {
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(bytes.as_mut_slice())
+        .map_err(|error| RandomnessUnavailable(error.to_string()))?;
+    Ok(Plaintext(Zeroizing::new(
+        STANDARD.encode(bytes.as_slice()).into_bytes(),
+    )))
+}
+
+/// Signatures are made at the server's time, for the same reason keys are backdated.
+fn signing_date(now: ServerTime) -> CheckUnixTime {
+    CheckUnixTime::new(now.unix_seconds())
+}
+
+/// A node key just made, with the passphrase that locks it.
+pub(crate) struct GeneratedNodeKey {
+    pub(crate) locked: LockedPrivateKey,
+    pub(crate) unlocked: UnlockedPrivateKey,
+    pub(crate) passphrase: Plaintext,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GenerateNodeKeyError {
+    #[error(transparent)]
+    Randomness(RandomnessUnavailable),
+    #[error("cannot generate a node key: {0}")]
+    Generation(String),
+    #[error("cannot lock the new node key: {0}")]
+    Lock(String),
+}
+
+/// P1 + P2 + P3: a random passphrase and a new node key locked by it. Both SDKs make the same
+/// key: v4, Ed25519 "legacy" primary key with a Curve25519 encryption subkey, user ID
+/// `Drive key <no-reply@proton.me>` (`CryptoGenerator.cs:23-26`), no AEAD preference (only file
+/// keys have one, and files come with ticket 007).
+pub(crate) fn generate_node_key(now: ServerTime) -> Result<GeneratedNodeKey, GenerateNodeKeyError> {
+    let passphrase = random_passphrase().map_err(GenerateNodeKeyError::Randomness)?;
+    let secret = KeyGenerator::new(DEFAULT_PROFILE.clone())
+        .with_user_id("Drive key", "no-reply@proton.me")
+        .with_key_type(KeyGenerationType::ECC)
+        .at_date(UnixTime::new(
+            now.unix_seconds().saturating_sub(KEY_BACKDATING_SECONDS),
+        ))
+        .generate()
+        .map_err(|error| GenerateNodeKeyError::Generation(error.to_string()))?;
+    let armored = secret
+        .export(&DEFAULT_PROFILE, passphrase.expose(), DataEncoding::Armored)
+        .map_err(|error| GenerateNodeKeyError::Lock(error.to_string()))?;
+    let armored = String::from_utf8(armored)
+        .map_err(|error| GenerateNodeKeyError::Lock(error.to_string()))?;
+    let public = PublicKey(secret.as_public_key().clone());
+    Ok(GeneratedNodeKey {
+        locked: LockedPrivateKey(armored),
+        unlocked: UnlockedPrivateKey { secret, public },
+        passphrase,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot encrypt and sign: {0}")]
+pub struct EncryptSignedError(String);
+
+/// P4: `data` encrypted to `recipient` (under `session_key` when given, a new one otherwise) and
+/// signed inside by `signer`, as a binary literal, uncompressed, never AEAD (only file content
+/// is, note 02 § 3.2). For names and hash keys.
+pub(crate) fn encrypt_signed(
+    data: &[u8],
+    recipient: &PublicKey,
+    session_key: Option<&SessionKey>,
+    signer: &UnlockedPrivateKey,
+    now: ServerTime,
+) -> Result<ArmoredMessage, EncryptSignedError> {
+    let encryptor = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(&recipient.0)
+        .with_signing_key(&signer.secret)
+        .at_date(signing_date(now));
+    let encryptor = match session_key {
+        Some(session_key) => encryptor.with_session_key(&session_key.0),
+        None => encryptor,
+    };
+    let armored = encryptor
+        .encrypt_raw(data, DataEncoding::Armored)
+        .map_err(|error| EncryptSignedError(error.to_string()))?;
+    String::from_utf8(armored)
+        .map(ArmoredMessage)
+        .map_err(|error| EncryptSignedError(error.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EncryptWithDetachedSignatureError {
+    #[error("cannot encrypt: {0}")]
+    Encrypt(String),
+    #[error("cannot sign: {0}")]
+    Sign(String),
+}
+
+/// P5: `data` encrypted to `recipient` (under `session_key` when given) without a signature
+/// inside, and a detached, unencrypted signature of the plaintext by `signer`. For node
+/// passphrases (`NodePassphrase`, `NodePassphraseSignature`).
+pub(crate) fn encrypt_with_detached_signature(
+    data: &[u8],
+    recipient: &PublicKey,
+    session_key: Option<&SessionKey>,
+    signer: &UnlockedPrivateKey,
+    now: ServerTime,
+) -> Result<(ArmoredMessage, DetachedSignature), EncryptWithDetachedSignatureError> {
+    let encryptor = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(&recipient.0)
+        .at_date(signing_date(now));
+    let encryptor = match session_key {
+        Some(session_key) => encryptor.with_session_key(&session_key.0),
+        None => encryptor,
+    };
+    let message = encryptor
+        .encrypt_raw(data, DataEncoding::Armored)
+        .map_err(|error| EncryptWithDetachedSignatureError::Encrypt(error.to_string()))?;
+    let signature = Signer::new(DEFAULT_PROFILE.clone())
+        .with_signing_key(&signer.secret)
+        .at_date(signing_date(now))
+        .sign_detached(data, DataEncoding::Armored)
+        .map_err(|error| EncryptWithDetachedSignatureError::Sign(error.to_string()))?;
+    let message = String::from_utf8(message)
+        .map_err(|error| EncryptWithDetachedSignatureError::Encrypt(error.to_string()))?;
+    let signature = String::from_utf8(signature)
+        .map_err(|error| EncryptWithDetachedSignatureError::Sign(error.to_string()))?;
+    Ok((ArmoredMessage(message), DetachedSignature(signature)))
 }
 
 /// The 16-byte bcrypt salt of a user key (`core/v4/keys/salts`, `KeySalt`).
@@ -617,6 +814,109 @@ mod tests {
             assert_eq!(name_hash(&key, name).as_str(), expected, "{name}");
         }
         assert!(!format!("{key:?}").contains("+q1j"));
+    }
+
+    #[test]
+    fn passphrases_are_44_characters_of_fresh_base64() {
+        let first = random_passphrase().unwrap();
+        let second = random_passphrase().unwrap();
+        for passphrase in [&first, &second] {
+            let bytes = passphrase.expose();
+            assert_eq!(bytes.len(), 44);
+            assert_eq!(STANDARD.decode(bytes).unwrap().len(), 32);
+        }
+        assert_ne!(first.expose(), second.expose());
+    }
+
+    #[test]
+    fn a_generated_node_key_is_backdated_and_unlocks_with_its_passphrase() {
+        use proton_rpgp::pgp::types::KeyDetails as _;
+        let generated = generate_node_key(now()).unwrap();
+
+        let unlocked = generated
+            .locked
+            .unlock(generated.passphrase.expose())
+            .unwrap();
+        assert!(generated.locked.unlock(b"wrong").is_err());
+        let created = UnixTime::from(
+            unlocked
+                .secret
+                .as_public_key()
+                .as_signed_public_key()
+                .primary_key
+                .created_at(),
+        );
+        assert_eq!(
+            created.unix_seconds(),
+            now().unix_seconds() - KEY_BACKDATING_SECONDS
+        );
+        // What it signs at the server's time verifies at the server's time.
+        let message = encrypt_signed(
+            b"hash key",
+            generated.unlocked.public_key(),
+            None,
+            &generated.unlocked,
+            now(),
+        )
+        .unwrap();
+        let (plaintext, verification) =
+            decrypt_and_verify(&message, &[&unlocked], &[unlocked.public_key()], now()).unwrap();
+        assert_eq!(plaintext.expose(), b"hash key");
+        assert_eq!(verification, VerificationResult::Valid);
+    }
+
+    #[test]
+    fn a_name_reencrypted_under_its_session_key_keeps_it() {
+        let signer = generate_node_key(now()).unwrap().unlocked;
+        let old_parent = generate_node_key(now()).unwrap().unlocked;
+        let new_parent = generate_node_key(now()).unwrap().unlocked;
+        let original = encrypt_signed(b"a", old_parent.public_key(), None, &signer, now()).unwrap();
+        let session_key = session_key_of(&original, &[&old_parent]).unwrap();
+
+        let renamed = encrypt_signed(
+            b"b",
+            new_parent.public_key(),
+            Some(&session_key),
+            &signer,
+            now(),
+        )
+        .unwrap();
+
+        let again = session_key_of(&renamed, &[&new_parent]).unwrap();
+        assert_eq!(
+            again.0.export_bytes().as_ref(),
+            session_key.0.export_bytes().as_ref()
+        );
+        assert!(session_key_of(&renamed, &[&old_parent]).is_err());
+        let (plaintext, verification) =
+            decrypt_and_verify(&renamed, &[&new_parent], &[signer.public_key()], now()).unwrap();
+        assert_eq!(plaintext.expose(), b"b");
+        assert_eq!(verification, VerificationResult::Valid);
+        assert!(!format!("{session_key:?}").contains(&format!("{:?}", again.0)));
+    }
+
+    #[test]
+    fn a_passphrase_comes_with_a_detached_signature_of_its_plaintext() {
+        let signer = generate_node_key(now()).unwrap().unlocked;
+        let parent = generate_node_key(now()).unwrap().unlocked;
+
+        let (message, signature) = encrypt_with_detached_signature(
+            b"passphrase",
+            parent.public_key(),
+            None,
+            &signer,
+            now(),
+        )
+        .unwrap();
+
+        let (plaintext, inside) =
+            decrypt_and_verify(&message, &[&parent], &[signer.public_key()], now()).unwrap();
+        assert_eq!(plaintext.expose(), b"passphrase");
+        assert_eq!(inside, VerificationResult::NotSigned);
+        assert_eq!(
+            verify_detached(b"passphrase", &signature, &[signer.public_key()], now()),
+            VerificationResult::Valid
+        );
     }
 
     #[test]

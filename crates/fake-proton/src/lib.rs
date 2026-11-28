@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 mod drive;
 pub use drive::{
     Damage, DriveBuilder, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare,
-    FileSpec, realistic_id,
+    FileSpec, InspectedNode, SignatureCheck, inspect_node, realistic_id,
 };
 mod keys;
+mod writes;
 pub use keys::{
     FakeAddress, FakeAddressKey, FakeUserKey, KeyFactoryError, KeyMaterial, address_key,
     legacy_address_key, user_key,
@@ -322,6 +323,13 @@ impl FakeProton {
             .push(link_id.to_owned());
     }
 
+    /// The Drive as the fake holds it now (after the client's writes), to inspect with
+    /// [`inspect_node`].
+    #[must_use]
+    pub fn drive(&self) -> Option<FakeDrive> {
+        self.shared.state().user.drive.clone()
+    }
+
     /// Every request received so far, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<RecordedRequest> {
@@ -523,13 +531,66 @@ fn not_exists() -> Reply {
     Reply::error(422, 2501, "The requested item does not exist")
 }
 
-fn drive_route(state: &State, method: &str, target: &str, body: &[u8]) -> Reply {
-    let Some(drive) = &state.user.drive else {
+fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Reply {
+    let serial = state.serial();
+    let emails: Vec<String> = state
+        .user
+        .addresses
+        .iter()
+        .map(|address| address.email.clone())
+        .collect();
+    let children_page_size = state.children_page_size;
+    let missing_from_batches = state.missing_from_batches.clone();
+    let Some(drive) = &mut state.user.drive else {
         // [V] `my-files` without a volume: Code 2501 (`shares/manager.ts:76-80`).
         return not_exists();
     };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let segments: Vec<&str> = path.split('/').collect();
+    let writes = match (method, segments.as_slice()) {
+        ("POST", ["drive", "v2", "volumes", volume, "folders"]) => Some((*volume, "folders", None)),
+        ("PUT", ["drive", "v2", "volumes", volume, "links", link, "rename"]) => {
+            Some((*volume, "rename", Some(*link)))
+        }
+        ("PUT", ["drive", "v2", "volumes", volume, "links", link, "move"]) => {
+            Some((*volume, "move", Some(*link)))
+        }
+        ("POST", ["drive", "v2", "volumes", volume, "trash_multiple"]) => {
+            Some((*volume, "trash", None))
+        }
+        (
+            "PUT",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "trash",
+                "restore_multiple",
+            ],
+        ) => Some((*volume, "restore", None)),
+        _ => None,
+    };
+    if let Some((volume, operation, link)) = writes {
+        if !query.is_empty() {
+            return Reply::error(400, 2001, "Unexpected query string (fake-proton)");
+        }
+        if volume != drive.volume_id {
+            return not_exists();
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Reply::error(400, 2001, "Body is not JSON");
+        };
+        return match (operation, link) {
+            ("folders", _) => writes::create_folder(drive, &emails, &body, serial),
+            ("rename", Some(link)) => writes::rename(drive, &emails, link, &body),
+            ("move", Some(link)) => writes::move_node(drive, &emails, link, &body),
+            ("trash", _) => writes::trash(drive, &body),
+            ("restore", _) => writes::restore(drive, &body),
+            _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
+        };
+    }
+    let drive = &*drive;
     match (method, segments.as_slice()) {
         ("GET", ["drive", "v2", "shares", "my-files"]) if query.is_empty() => my_files(drive),
         (
@@ -547,13 +608,13 @@ fn drive_route(state: &State, method: &str, target: &str, body: &[u8]) -> Reply 
             if *volume != drive.volume_id {
                 return not_exists();
             }
-            children(drive, folder, query, state.children_page_size)
+            children(drive, folder, query, children_page_size)
         }
         ("POST", ["drive", "v2", "volumes", volume, "links"]) if query.is_empty() => {
             if *volume != drive.volume_id {
                 return not_exists();
             }
-            links(drive, body, &state.missing_from_batches)
+            links(drive, body, &missing_from_batches)
         }
         _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
     }
@@ -588,8 +649,9 @@ fn my_files(drive: &FakeDrive) -> Reply {
 
 /// [V] `ListChildrenResponseDto` (`driveTypes.ts:4432-4444`): IDs only, `AnchorID` = last ID
 /// of the page, `More`. [O] `AnchorID` is set on the last page too (`More` false), and an
-/// `AnchorID` sent back, `=` encoded `%3D`, means "after this ID" (ticket 004). [S] trashed
-/// children are not listed (note 02 § 6.1).
+/// `AnchorID` sent back, `=` encoded `%3D`, means "after this ID" (ticket 004). [O] trashed
+/// children are not listed (ticket 005: a folder just trashed vanished from its parent's
+/// listing at once, and was back at once after its restoration).
 fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> Reply {
     let is_folder = drive
         .links

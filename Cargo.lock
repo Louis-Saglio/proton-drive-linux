@@ -1428,6 +1428,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fake-proton",
+ "getrandom 0.4.3",
  "hmac",
  "proton-rpgp",
  "proton-srp",

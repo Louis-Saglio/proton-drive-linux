@@ -715,7 +715,7 @@ Ce qui ne peut être validé qu'avec un vrai compte : que les messages produits 
 
 ## 16. Incertitudes
 
-1. **`SignatureEmail` ou `SignatureAddress` à la création de dossier** : les types disent `SignatureAddress`, les deux SDK envoient `SignatureEmail`. Je recommande de suivre les SDK, mais c'est à confirmer au premier essai.
+1. **`SignatureEmail` ou `SignatureAddress` à la création de dossier** : les types disent `SignatureAddress`, les deux SDK envoient `SignatureEmail`. Je recommande de suivre les SDK, mais c'est à confirmer au premier essai. **[O] Confirmé le 28/11 (ticket 005)** : `SignatureEmail` accepté par le vrai serveur, dossier relu avec toutes ses signatures valides. Constaté aussi : les enfants à la corbeille ne sont pas listés par `children`.
 2. **Comportements serveur absents du code** : code renvoyé quand on met à la corbeille un nœud qui y est déjà ; issue d'une restauration quand le nom est repris ou le parent supprimé ; présence ou non des nœuds à la corbeille dans `children` ; un nœud à la corbeille réserve-t-il encore son hash ; effet de la mise à la corbeille d'un dossier sur l'état de ses descendants ; valeurs réelles des limites (enfants par dossier, profondeur, taille de lot).
 3. **Dossier parent manquant** : `2501` d'après les descriptions, mais `2011` est aussi documenté pour « n'existe pas » à la création de dossier. Traiter les deux.
 4. **Détails OpenPGP côté JS** : la bibliothèque `@protontech/crypto` n'est pas dans `refs/`. Type de paquet littéral, algorithme de compression et paramètres S2K côté JS sont déduits ; le côté C# / Rust est vérifié.

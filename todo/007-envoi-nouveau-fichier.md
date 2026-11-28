@@ -58,3 +58,17 @@ par les clients officiels.
 ## Hors périmètre
 
 Nouvelle révision d'un fichier existant (008), miniatures, chemin « petit fichier » en une requête.
+
+## Hérité du ticket 005
+
+- Primitives en place dans `crypto.rs` : `generate_node_key` (P1+P2+P3, datée heure serveur −60 s,
+  sans préférence AEAD : la clé d'un **fichier** doit, elle, annoncer AEAD — ajouter une variante,
+  note 02 § 3.2), `encrypt_signed` (P4), `encrypt_with_detached_signature` (P5),
+  `session_key_of` (P6), `random_passphrase` (P1). Signataire : `share_signer` (`drive.rs`, clé
+  primaire de l'adresse du partage) ; e-mail en `SignatureAddress` pour un fichier (note 02 § 9.1).
+- Chaque écriture passe par `DriveClient` et sa garde (`precheck_destination` puis
+  `check_sandbox`) ; l'envoi doit faire de même (destination `Reach::BelowOrSelf`).
+- Le faux serveur vérifie la forme des écritures (`fake-proton/src/writes.rs` : champs inconnus
+  refusés, armures, e-mails du compte, unicité des `Hash` y compris brouillons) et
+  `fake_proton::inspect_node` relit un nœud avec `proton_rpgp` seul : l'étendre au paquet de clé
+  de contenu et aux xattr de révision.

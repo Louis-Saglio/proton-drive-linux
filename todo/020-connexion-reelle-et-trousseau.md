@@ -62,3 +62,11 @@ trousseau.
   le signal « second mot de passe erroné, redemander » (note 04 § 5.1).
 - Sel par clé : associer le sel à l'`ID` de la clé utilisateur primaire (`LockedUserKey::id()`),
   jamais « le premier de la liste ».
+
+## Hérité du ticket 005
+
+- Les commandes d'écriture de diagnostic (`pdrive mkdir`, `mv`, `rm`) sont confinées au dossier de
+  test `proton-drive-linux-tests/` parce que la seule connexion possible aujourd'hui est la session
+  importée, réservée aux essais (`pdrive/src/lib.rs`, `sandboxed`). Avec la vraie connexion
+  (trousseau), décider : `Sandbox::Unrestricted` pour une session du trousseau, `TestFolder` pour
+  une session importée — et le tester.

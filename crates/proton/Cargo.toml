@@ -33,6 +33,10 @@ proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f
 # rPGP: no new crate is compiled.
 hmac = "0.12"
 sha2 = "0.10"
+# Randomness of the passphrases and hash keys pdrive generates (P1, note 02 § 3.2: 32 random
+# bytes), straight from the kernel (`getrandom(2)`). Already in the tree through rPGP's `rand`,
+# same version: no new crate is compiled.
+getrandom = "0.4"
 
 [dev-dependencies]
 # Faux serveur Proton : les tests parlent HTTP pour de vrai, jamais au vrai serveur.

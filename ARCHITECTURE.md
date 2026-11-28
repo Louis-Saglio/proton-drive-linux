@@ -161,8 +161,14 @@ scan local ────────────────┤                  
   `Route`, qui ne se construit que depuis la liste ; la correspondance est **exacte**
   (méthode + chemin, ni préfixe, ni `..`, ni chaîne de requête libre). Aujourd'hui : `auth/v4`
   (info, auth, 2fa, refresh, déconnexion), `core/v4/users`, `core/v4/addresses`,
-  `core/v4/keys/salts`, `core/v4/keys/all`, et depuis le ticket 003 `GET drive/v2/shares/my-files`,
-  `GET drive/v2/volumes/{id}/folders/{id}/children`, `POST drive/v2/volumes/{id}/links`. Un motif
+  `core/v4/keys/salts`, `core/v4/keys/all`, depuis le ticket 003 `GET drive/v2/shares/my-files`,
+  `GET drive/v2/volumes/{id}/folders/{id}/children`, `POST drive/v2/volumes/{id}/links`, et depuis
+  le ticket 005 les écritures de métadonnées (`Effect::Writes`) : `POST drive/v2/volumes/{id}/folders`,
+  `PUT drive/v2/volumes/{id}/links/{id}/rename`, `PUT drive/v2/volumes/{id}/links/{id}/move`,
+  `POST drive/v2/volumes/{id}/trash_multiple`, `PUT drive/v2/volumes/{id}/trash/restore_multiple`
+  (un test vérifie que `trash/delete_multiple`, `delete_multiple`, `remove-mine` et le vidage de la
+  corbeille restent refusés). L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
+  un `Details` illisible ou vide (`[]`) ne masque jamais le code. Un motif
   `{id}` vaut exactement un segment d'identifiant opaque (`[A-Za-z0-9_=-]{1,256}`, base64 URL) ;
   les identifiants reçus du serveur sont validés de même dès leur lecture (`ids.rs` : `VolumeId`,
   `ShareId`, `LinkId`, `RevisionId`), si bien qu'un `LinkID` piégé (`../../mail`) ne devient
@@ -262,6 +268,15 @@ serveur connue, on refuse de vérifier plutôt que de prendre l'horloge locale) 
 `proton-rpgp`. Le faux serveur (crate de test) importe aussi `proton-rpgp`, pour fabriquer ses
 comptes sans passer par ce module.
 
+Posé au ticket 005 (écriture) : `random_passphrase` (P1 : 32 octets de `getrandom(2)` en base64
+standard, 44 caractères ; sert aussi de clé de hachage des nouveaux dossiers, format du SDK JS),
+`generate_node_key` (P2 + P3 : clé v4 Ed25519/Curve25519 « legacy », `Drive key
+<no-reply@proton.me>`, **datée heure serveur − 60 s**, verrouillée par la phrase secrète),
+`encrypt_signed` (P4 : signature en ligne, jamais AEAD, jamais compressé), `encrypt_with_detached_signature`
+(P5), `session_key_of` (P6 : clé de session tirée des paquets de clé d'un message armuré, type
+`SessionKey` secret). Une clé de session imposée sert au renommage et au déplacement. Les
+signatures sont datées à l'heure **serveur** (pas l'horloge locale).
+
 ### 4.4 bis Chaîne de clés du compte (`account/`)
 
 `GET core/v4/users` (clés utilisateur) puis `GET core/v4/addresses`, déverrouillage pur
@@ -318,11 +333,42 @@ Calqué sur le SDK (notes 02, 03, 10) :
   signatures valides) ; **un fichier actif sans `XAttr`** (taille, SHA-1 et date inconnus,
   probablement envoyé par un ancien client) : rendu avec des attributs inconnus, sans erreur.
   Pas encore observés (racine de 5 fichiers, sans dossier, sans brouillon, sans corbeille) :
-  taille réelle des pages, présence des nœuds à la corbeille et des brouillons dans `children`,
-  forme d'un dossier enfant.
-- Écritures de métadonnées : création de dossier, renommage (`OriginalHash`), déplacement
-  (rechiffrement de la phrase secrète vers le nouveau parent, nouveau `Hash`, `NameSignatureEmail`),
-  mise à la corbeille, restauration. Pas de suppression définitive, pas de vidage de corbeille.
+  taille réelle des pages, présence des brouillons dans `children` (les nœuds à la corbeille et la
+  forme d'un dossier enfant l'ont été au ticket 005, ci-dessous).
+- Écritures de métadonnées, posées au ticket 005 (`drive.rs`, `DriveClient`) : création de
+  dossier, renommage, déplacement, mise à la corbeille, restauration. Pas de suppression
+  définitive, pas de vidage de corbeille (aucune méthode, aucune route).
+  - `DriveClient::new(client, compte, my_files, Sandbox)` porte les écritures et la garde (§ 14).
+    Signataire : clé primaire de **l'adresse du partage** (`Share.AddressID`, note 02 § 4.2),
+    e-mail en `SignatureEmail` (création) et `NameSignatureEmail` (renommage, déplacement).
+  - **Chaque écriture relit d'abord par ID** (`POST links`) les nœuds qu'elle touche et ne part que
+    s'ils sont tels que l'appelant les a vus : même type, état, parent, `NameHash` (et même révision
+    active avant une corbeille). Sinon `Changed`, rien n'est envoyé (§ 8.1). L'`OriginalHash`
+    envoyé est le `NameHash` **du serveur**, fraîchement relu : un renommage juste après un
+    déplacement marche (B46/B121), et une modification faite ailleurs entre-temps arrête
+    l'écriture au lieu d'être écrasée. `RemoteNode` porte désormais `name_hash`.
+  - Création (`POST volumes/{v}/folders`) : nouvelle clé de nœud, phrase secrète chiffrée pour la
+    clé du parent et signée (détachée) par l'adresse, nom chiffré et signé, `Hash` sous la clé de
+    hachage du parent, clé de hachage chiffrée pour et signée par la nouvelle clé de nœud ; **sans
+    `XAttr`** (le SDK JS n'en envoie qu'avec une date de modification). Le résultat est décodé par
+    le même code que tout nœud listé (`decode_node`) : ce qui est rendu a été déchiffré et vérifié.
+  - Renommage (`PUT links/{l}/rename`) : nouveau nom sous la **clé de session du nom actuel**.
+    Déplacement : endpoint unitaire du SDK JS (`PUT links/{l}/move`) **avec le nom cible**, si bien
+    qu'un déplacement + renommage est une seule requête (note 12 § 4.3) — plutôt que
+    `move-multiple` (route `drive/volumes/…` non v2, SDK C#) ; nom et phrase secrète rechiffrés pour
+    la clé du nouveau parent sous leurs clés de session d'origine, `NodePassphraseSignature` et
+    `SignatureEmail` envoyés seulement pour un nœud anonyme (`ContentHash: null`).
+  - Corbeille et restauration : un lot de ≤ 100 nœuds, résultat **nœud par nœud** (`BatchOutcome` :
+    `Done`, `Vanished`, `Changed`, `Refused(ApiFailure)`, `Unknown` si la réponse ne le cite pas —
+    jamais compté comme fait, contrairement au SDK JS). Codes : 2500 → `AlreadyExists` avec le
+    `LinkID` en conflit, 2000 → `OutOfSync`, 2501/2011 → parent ou nœud introuvable.
+  - Noms écrits : `NewName`, plus strict que les SDK (≤ 255 **octets**, ni `/`, ni NUL, ni `.`/`..`) :
+    pdrive ne crée jamais à distance un nom qu'il ne saurait pas appliquer localement.
+  - **Constaté sur le vrai compte** (ticket 005) : les cinq écritures acceptées telles quelles sous
+    notre `x-pm-appversion`, sans CAPTCHA ; `children` ne liste **pas** les enfants à la corbeille
+    (disparus aussitôt, revenus aussitôt après restauration) ; aucune latence de listing après
+    écriture (0 relecture sur 9 vérifications) ; formes des réponses `links` de nos dossiers, actifs
+    et à la corbeille, identiques au faux serveur.
 - Envoi : brouillon (`POST drive/v2/volumes/{v}/files`), code de vérification, blocs de 4 Mio
   chiffrés et signés, jeton de vérification, URL de stockage, `POST` multipart, validation avec
   manifeste signé et xattr. Nouvelle révision : `CurrentRevisionID` (409 si le fichier a changé :
@@ -648,7 +694,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
 | `pdrive waybar` | § 12. |
-| `pdrive ls`, `get`, `put`, `mkdir` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. |
+| `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
 
@@ -701,8 +747,8 @@ le code :
 | --- | --- |
 | Session importée `/path/to/live-session.json`, réécrite immédiatement à chaque rafraîchissement | Adaptateur `FileSessionStore` (§ 4.2) : persistance **avant** utilisation des nouveaux jetons, écriture atomique 0600, verrou sur le dossier parent. Jamais de connexion SRP, jamais de nouvelle session. |
 | Essais = tests ignorés par défaut, hors gate | `crates/proton/tests/live_*.rs` (puis `crates/pdrive/tests/live_*.rs`), `#[ignore]`, lancés par `cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' test -p pdrive-proton --test live_<nom> -- --ignored --test-threads=1` (la section `[env]` de cargo transmet la variable au test). Sans la variable, ils échouent immédiatement avec un message clair. |
-| Écrire uniquement dans `proton-drive-linux-tests/` à la racine de « Mes fichiers » | **Garde « bac à sable »** dans `pdrive-proton` : un `DriveClient` construit en mode essai refuse localement toute écriture (création, envoi, renommage, déplacement, corbeille) dont la cible ou la destination n'a pas pour ancêtre le dossier de test (vérifié par `link_id`, pas par nom). En essai, le démon ne synchronise que ce dossier (`--remote /proton-drive-linux-tests`). |
-| Ne jamais télécharger ni déchiffrer le contenu d'un fichier non créé par nous | La garde refuse tout téléchargement d'un nœud hors du dossier de test. Lister les noms et métadonnées de la racine est permis. |
+| Écrire uniquement dans `proton-drive-linux-tests/` à la racine de « Mes fichiers » | **Garde « bac à sable »** (`pdrive-proton/src/sandbox.rs`, appliquée par `DriveClient`, ticket 005) : un `DriveClient` construit avec `Sandbox::TestFolder(link_id)` refuse localement toute écriture (création, envoi, renommage, déplacement, corbeille, restauration) dont la cible n'est pas **strictement sous** le dossier de test, ou dont la destination n'est pas lui ou sous lui. Deux temps : (1) sur la vue de l'appelant, **sans aucune requête** : la racine, le dossier de test lui-même et tout enfant direct de la racine sont refusés ; (2) avant la requête d'écriture, la chaîne des `ParentLinkID` **relue du serveur** (lots par niveau, ≤ 256 niveaux) doit passer par le dossier de test, qui doit être un dossier actif enfant direct de la racine de « Mes fichiers » (jamais par nom ; une chaîne coupée, bouclée ou trop longue refuse tout ; la racine ne peut pas être le bac à sable). Seule exception, nommée : `create_test_folder` crée `proton-drive-linux-tests/` à la racine. Le dossier de test n'est trouvé par son nom exact qu'une fois, pour obtenir son ID. En essai, le démon ne synchronise que ce dossier (`--remote /proton-drive-linux-tests`). |
+| Ne jamais télécharger ni déchiffrer le contenu d'un fichier non créé par nous | `DriveClient::check_download` applique la même garde (cible strictement sous le dossier de test) ; le téléchargement (ticket 006) l'appelle avant toute requête de bloc. Lister les noms et métadonnées de la racine est permis. |
 | Jamais vider la corbeille ; ne toucher ni partages, ni photos, ni appareils, ni rien hors Drive | Aucune méthode correspondante n'existe ; liste blanche des routes (§ 4.1). |
 | Jamais afficher un jeton, une clé, le contenu de la session | Types secrets sans `Debug`/`Display` ; les tests live n'impriment que des métadonnées. |
 | Backoff sur 429/503 ; arrêt sur 9001, 401 après rafraîchissement, réponse inattendue | Politique HTTP (§ 4.1). Les tests live s'arrêtent au premier de ces cas avec une erreur nommée ; l'agent le consigne dans son ticket et poursuit contre le faux serveur. |
@@ -725,6 +771,13 @@ Ticket 004 (28/11) : lecture complète de bout en bout sur le vrai compte (ident
 amorçage, listing de la racine de « Mes fichiers », 5 nœuds), sans erreur de déchiffrement, toutes
 les signatures valides, sans rafraîchissement, en 0,6 s et 9 requêtes. Écarts de forme avec le faux
 serveur corrigés (§ 4.5, § 15). Le dossier `proton-drive-linux-tests/` n'existe pas encore.
+
+Ticket 005 (28/11, `live_metadata.rs`) : premier essai en écriture, réussi du premier coup.
+`proton-drive-linux-tests/` n'existait pas : créé à la racine ; dedans,
+`run-20261128T010427Z/a` créé, renommé `b`, `c` créé, `b` déplacé dans `c`, `c` mis à la corbeille
+puis restauré (avec `b` dedans), `run-…` remis à la corbeille ; chaque étape vérifiée par un
+nouveau listing (noms, signatures). 0 rafraîchissement, 0 CAPTCHA, 19 s. Louis peut voir le
+dossier de test (vide) dans l'application web, et `run-…` dans la corbeille.
 
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
@@ -762,11 +815,18 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    certitude (`[V]` code officiel, `[R]` rapporté par des tiers, `[O]` observé par nos essais
    réels, `[S]` supposé, et alors plus strict). Les identifiants du faux serveur ont la forme des
    vrais (88 caractères terminés par `==`, `realistic_id`), pour que chaque test passe par
-   l'encodage `%3D`. Chaque essai réel de lecture compare la **forme** des réponses réelles
+   l'encodage `%3D`. Chaque essai réel compare la **forme** des réponses réelles
    (noms de champs et types JSON, jamais les valeurs) à celle du faux serveur
-   (`tests/live_read.rs`) ; chaque écart devient une règle `[O]` et un test hors ligne. La fabrique de comptes de test génère clés et arbres chiffrés **directement avec
+   (`tests/common/mod.rs` : `record_shape`, `compare_shapes`) ; chaque écart devient une règle `[O]`
+   et un test hors ligne. La fabrique de comptes de test génère clés et arbres chiffrés **directement avec
    `proton-rpgp`**, indépendamment de notre module `crypto` (une implémentation croisée vaut un
-   oracle partiel). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   oracle partiel) ; dans l'autre sens, `fake_proton::inspect_node` redéchiffre avec `proton-rpgp`
+   seul, depuis le partage, ce que pdrive a écrit (phrase secrète et sa signature, nom et sa
+   signature, clé de hachage, `NameHash`, clés de session conservées). Écritures du faux serveur
+   (`fake-proton/src/writes.rs`) : champs inconnus refusés, armures vérifiées, e-mails de signature
+   du compte, `Hash` uniques par dossier (brouillons compris, nœuds à la corbeille non), `OriginalHash`
+   obligatoire et vérifié (2000), parent actif (2501), pas de déplacement sous soi-même, lots de ≤ 100
+   sans doublon, réponses 1001 par lien. Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
 5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
    `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,
@@ -808,7 +868,7 @@ Crypto v2 (à porter quand Proton la publiera dans le SDK).
 
 ## 18. Risques et questions ouvertes
 
-- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11) ; à revérifier pour les écritures.
+- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), et pour les écritures de métadonnées (ticket 005) ; à revérifier pour l'envoi de blocs.
 - **Rafraîchissement de la session importée** sous notre identifiant : accepté (§ 14, 28/11).
 - **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
 - **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.

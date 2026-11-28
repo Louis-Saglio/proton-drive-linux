@@ -18,9 +18,12 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    DisplayPath, ListFolderError, ListedNode, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
-    ResolvePathError, SignedPart, list_folder, open_my_files, resolve_path,
+    BatchOutcome, CreateFolderError, DisplayPath, DriveClient, ListFolderError, ListedNode,
+    MAX_NODES_PER_BATCH, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
+    ResolvePathError, Resolved, SignedPart, create_test_folder, list_folder, open_my_files,
+    resolve_path,
 };
+use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
 /// What the process should report to its parent.
@@ -88,6 +91,40 @@ enum Command {
         #[arg(default_value = "/")]
         path: String,
     },
+    /// Create a folder in "My files". With an imported session, only inside
+    /// /proton-drive-linux-tests (or that folder itself, at the root).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Mkdir {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        /// The folder to create, from the root of "My files": `/Documents/2026`.
+        path: String,
+    },
+    /// Move or rename a file or folder of "My files", like mv: into a folder that exists, or
+    /// to a new name. With an imported session, only inside /proton-drive-linux-tests.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Mv {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        source: String,
+        destination: String,
+    },
+    /// Move files or folders of "My files" to Proton Drive's trash, from which the web app
+    /// restores them; nothing is ever deleted for good. With an imported session, only inside
+    /// /proton-drive-linux-tests.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Rm {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -127,6 +164,25 @@ pub fn run(
             session_file,
             path,
         } => ls(long, session_file, &path, environment, stdout, stderr),
+        Command::Mkdir { session_file, path } => {
+            mkdir(session_file, &path, environment, stdout, stderr)
+        }
+        Command::Mv {
+            session_file,
+            source,
+            destination,
+        } => mv(
+            session_file,
+            &source,
+            &destination,
+            environment,
+            stdout,
+            stderr,
+        ),
+        Command::Rm {
+            session_file,
+            paths,
+        } => rm(session_file, &paths, environment, stdout, stderr),
     }
 }
 
@@ -205,20 +261,13 @@ fn ls(
             return Ok(Exit::Usage);
         }
     };
-    let client = match connect(session_file, environment) {
-        Ok(client) => client,
+    let Remote {
+        client,
+        account,
+        my_files,
+    } = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
-    };
-    let account = match account_keys(&client) {
-        Ok(account) => account,
-        Err(message) => return fail(stderr, &message),
-    };
-    let my_files = match open_my_files(&client, &account) {
-        Ok(my_files) => my_files,
-        Err(OpenMyFilesError::Request(RequestError::SessionExpired)) => {
-            return fail(stderr, SIGNED_OUT);
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     let resolved = match resolve_path(&client, &account, &my_files, &path) {
         Ok(resolved) => resolved,
@@ -252,6 +301,335 @@ fn ls(
         writeln!(stderr, "Warning: {warning}").map_err(RunError::Output)?;
     }
     Ok(Exit::Success)
+}
+
+/// An opened "My files": the session, the account's keys, the share.
+struct Remote {
+    client: AuthenticatedClient,
+    account: AccountKeys,
+    my_files: MyFiles,
+}
+
+/// Connects and opens "My files". `Err` is the message for the user.
+fn open_remote(session_file: Option<PathBuf>, environment: &Environment) -> Result<Remote, String> {
+    let client = connect(session_file, environment)?;
+    let account = account_keys(&client)?;
+    let my_files = match open_my_files(&client, &account) {
+        Ok(my_files) => my_files,
+        Err(OpenMyFilesError::Request(RequestError::SessionExpired)) => {
+            return Err(SIGNED_OUT.to_owned());
+        }
+        Err(error) => return Err(format!("Error: {error}")),
+    };
+    Ok(Remote {
+        client,
+        account,
+        my_files,
+    })
+}
+
+const NO_TEST_FOLDER: &str = "Error: /proton-drive-linux-tests does not exist. With an imported \
+                              session, pdrive only writes in that folder: create it first with \
+                              `pdrive mkdir /proton-drive-linux-tests`.";
+
+/// The test folder, by its exact name among the active children of the root: the one time
+/// pdrive goes by name. From then on the sandbox knows it by ID and checks every write against
+/// the ancestors the server reports (`pdrive_proton::sandbox`).
+fn find_test_folder(remote: &Remote) -> Result<Option<ListedNode>, String> {
+    let children = list_folder(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        remote.my_files.root(),
+    )
+    .map_err(|error| format!("Error: {error}"))?;
+    let mut named: Vec<ListedNode> = children
+        .into_iter()
+        .filter(|child| {
+            child.node().state == NodeState::Active
+                && child
+                    .node()
+                    .name
+                    .as_ref()
+                    .is_ok_and(|name| name.as_str() == TEST_FOLDER_NAME)
+        })
+        .collect();
+    match (named.pop(), named.is_empty()) {
+        (None, _) => Ok(None),
+        (Some(folder), true) if folder.folder().is_some() => Ok(Some(folder)),
+        (Some(_), true) => Err(format!(
+            "Error: /{TEST_FOLDER_NAME} is not a folder that pdrive can open"
+        )),
+        (Some(_), false) => Err(format!(
+            "Error: several entries are named /{TEST_FOLDER_NAME}; pdrive will not choose"
+        )),
+    }
+}
+
+/// Every write of the diagnostic commands goes through the sandbox: the only way to sign in
+/// today is an imported session, and an imported session is how the real-account tests run
+/// (ARCHITECTURE § 14).
+fn sandboxed<'a>(remote: &'a Remote, test_folder: &ListedNode) -> DriveClient<'a> {
+    DriveClient::new(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        Sandbox::TestFolder(test_folder.node().link_id.clone()),
+    )
+}
+
+/// The folder at `path`, ready to receive nodes.
+fn folder_at<'a>(remote: &'a Remote, path: &DisplayPath) -> Result<Resolved<'a>, String> {
+    let resolved = resolve_path(&remote.client, &remote.account, &remote.my_files, path)
+        .map_err(|error| format!("Error: {error}"))?;
+    match (resolved.folder(), resolved.node().kind) {
+        (Some(_), _) => Ok(resolved),
+        (None, NodeKind::Folder) => Err(format!(
+            "Error: {path}: its key cannot be unlocked, its content is unreadable"
+        )),
+        (None, NodeKind::File) => Err(format!("Error: {path}: not a folder")),
+    }
+}
+
+fn parse_path(text: &str, stderr: &mut impl Write) -> Result<Option<DisplayPath>, RunError> {
+    match DisplayPath::parse(text) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) => {
+            writeln!(stderr, "Error: {error}").map_err(RunError::Output)?;
+            Ok(None)
+        }
+    }
+}
+
+fn mkdir(
+    session_file: Option<PathBuf>,
+    path: &str,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let Some(path) = parse_path(path, stderr)? else {
+        return Ok(Exit::Usage);
+    };
+    let Some((parent_path, last)) = path.split_last() else {
+        writeln!(stderr, "Error: / already exists").map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    };
+    let name = match NewName::new(last.to_owned()) {
+        Ok(name) => name,
+        Err(error) => {
+            writeln!(stderr, "Error: {error}").map_err(RunError::Output)?;
+            return Ok(Exit::Usage);
+        }
+    };
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(test_folder) => test_folder,
+        Err(message) => return fail(stderr, &message),
+    };
+    let created = if parent_path.is_root() && name.as_str() == TEST_FOLDER_NAME {
+        // The one write outside the sandbox: the sandbox itself.
+        if test_folder.is_some() {
+            return fail(stderr, &format!("Error: {path} already exists"));
+        }
+        create_test_folder(&remote.client, &remote.account, &remote.my_files)
+    } else {
+        let Some(test_folder) = test_folder else {
+            return fail(stderr, NO_TEST_FOLDER);
+        };
+        let parent = match folder_at(&remote, &parent_path) {
+            Ok(parent) => parent,
+            Err(message) => return fail(stderr, &message),
+        };
+        let Some(folder) = parent.folder() else {
+            return fail(stderr, &format!("Error: {parent_path}: not a folder"));
+        };
+        sandboxed(&remote, &test_folder).create_folder(folder, &name)
+    };
+    match created {
+        Ok(_) => {
+            writeln!(stdout, "Created folder {path}").map_err(RunError::Output)?;
+            Ok(Exit::Success)
+        }
+        Err(CreateFolderError::AlreadyExists { .. }) => {
+            fail(stderr, &format!("Error: {path} already exists"))
+        }
+        Err(error) => fail(stderr, &format!("Error: {path}: {error}")),
+    }
+}
+
+fn mv(
+    session_file: Option<PathBuf>,
+    source: &str,
+    destination: &str,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let (Some(source), Some(destination)) = (
+        parse_path(source, stderr)?,
+        parse_path(destination, stderr)?,
+    ) else {
+        return Ok(Exit::Usage);
+    };
+    let Some((source_parent_path, source_name)) = source.split_last() else {
+        writeln!(stderr, "Error: the root of \"My files\" cannot be moved")
+            .map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    };
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(Some(test_folder)) => test_folder,
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+        Err(message) => return fail(stderr, &message),
+    };
+    let source_parent = match folder_at(&remote, &source_parent_path) {
+        Ok(parent) => parent,
+        Err(message) => return fail(stderr, &message),
+    };
+    let node = match resolve_path(&remote.client, &remote.account, &remote.my_files, &source) {
+        Ok(resolved) => resolved.node().clone(),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    // Like mv(1): into a folder that exists, keeping the name; otherwise to the new name.
+    let (target_parent, target_name, target_path) = match resolve_path(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        &destination,
+    ) {
+        Ok(resolved) if resolved.folder().is_some() => {
+            let shown = if destination.is_root() {
+                format!("/{source_name}")
+            } else {
+                format!("{destination}/{source_name}")
+            };
+            (resolved, source_name.to_owned(), shown)
+        }
+        Ok(_) => return fail(stderr, &format!("Error: {destination} already exists")),
+        Err(ResolvePathError::NotFound { .. }) => {
+            let Some((parent_path, last)) = destination.split_last() else {
+                return fail(stderr, &format!("Error: {destination}: no such folder"));
+            };
+            match folder_at(&remote, &parent_path) {
+                Ok(parent) => (parent, last.to_owned(), destination.to_string()),
+                Err(message) => return fail(stderr, &message),
+            }
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let name = match NewName::new(target_name) {
+        Ok(name) => name,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let (Some(from), Some(to)) = (source_parent.folder(), target_parent.folder()) else {
+        return fail(stderr, "Error: a folder on the way cannot be opened");
+    };
+    let drive = sandboxed(&remote, &test_folder);
+    let result = if from.link_id() == to.link_id() {
+        if node
+            .name
+            .as_ref()
+            .is_ok_and(|current| current.as_str() == name.as_str())
+        {
+            return fail(stderr, "Error: source and destination are the same");
+        }
+        drive
+            .rename(&node, from, &name)
+            .map_err(|error| error.to_string())
+    } else {
+        drive
+            .move_node(&node, from, to, &name)
+            .map_err(|error| error.to_string())
+    };
+    match result {
+        Ok(_) => {
+            writeln!(stdout, "Moved {source} to {target_path}").map_err(RunError::Output)?;
+            Ok(Exit::Success)
+        }
+        Err(message) => fail(stderr, &format!("Error: {source}: {message}")),
+    }
+}
+
+fn rm(
+    session_file: Option<PathBuf>,
+    paths: &[String],
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let mut parsed = Vec::with_capacity(paths.len());
+    for path in paths {
+        match parse_path(path, stderr)? {
+            Some(path) if path.is_root() => {
+                writeln!(stderr, "Error: the root of \"My files\" cannot be trashed")
+                    .map_err(RunError::Output)?;
+                return Ok(Exit::Usage);
+            }
+            Some(path) => parsed.push(path),
+            None => return Ok(Exit::Usage),
+        }
+    }
+    if parsed.len() > MAX_NODES_PER_BATCH {
+        writeln!(
+            stderr,
+            "Error: at most {MAX_NODES_PER_BATCH} paths at a time"
+        )
+        .map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    }
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(Some(test_folder)) => test_folder,
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+        Err(message) => return fail(stderr, &message),
+    };
+    // Every path is found before anything is trashed: one that is missing stops them all.
+    let mut nodes: Vec<(DisplayPath, RemoteNode)> = Vec::with_capacity(parsed.len());
+    for path in parsed {
+        match resolve_path(&remote.client, &remote.account, &remote.my_files, &path) {
+            Ok(resolved) => {
+                let node = resolved.node().clone();
+                nodes.push((path, node));
+            }
+            Err(error) => return fail(stderr, &format!("Error: {error}")),
+        }
+    }
+    let targets: Vec<&RemoteNode> = nodes.iter().map(|(_, node)| node).collect();
+    let outcomes = match sandboxed(&remote, &test_folder).trash(&targets) {
+        Ok(outcomes) => outcomes,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let mut exit = Exit::Success;
+    for ((path, _), (_, outcome)) in nodes.iter().zip(&outcomes) {
+        match outcome {
+            BatchOutcome::Done => {
+                writeln!(stdout, "Moved to trash: {path}").map_err(RunError::Output)?;
+            }
+            other => {
+                exit = Exit::Failure;
+                let reason = match other {
+                    BatchOutcome::Vanished => "it no longer exists".to_owned(),
+                    BatchOutcome::Changed => "it changed meanwhile; nothing done".to_owned(),
+                    BatchOutcome::Refused(failure) => format!("Proton refused: {failure}"),
+                    BatchOutcome::Done | BatchOutcome::Unknown => {
+                        "no answer for it; check with `pdrive ls`".to_owned()
+                    }
+                };
+                writeln!(stderr, "Error: {path}: {reason}").map_err(RunError::Output)?;
+            }
+        }
+    }
+    Ok(exit)
 }
 
 /// What `pdrive ls` prints: one line per entry, and the problems to report.
@@ -609,6 +987,7 @@ mod tests {
             kind,
             state: NodeState::Active,
             name: name.map(|name| NodeName::new(name.to_owned()).unwrap()),
+            name_hash: None,
             revision: None,
             attributes: Ok(Attributes::default()),
             node_key: Ok(()),

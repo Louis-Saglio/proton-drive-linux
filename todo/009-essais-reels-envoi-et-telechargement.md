@@ -36,3 +36,13 @@ qui garde quelques fichiers pour le contrôle dans l'application web.
 
 `crates/proton/tests/live_transfer.rs`, `crates/proton/src/`, `crates/fake-proton/src/`,
 `docs/premier-essai.md`.
+
+## Hérité du ticket 005
+
+- `proton-drive-linux-tests/` **existe** à la racine de « Mes fichiers » (créé le 28/11 par
+  `live_metadata.rs`). Le trouver par son nom exact parmi les enfants actifs de la racine (seule
+  fois où l'on va par nom), puis `Sandbox::TestFolder(son LinkID)` ; voir `live_metadata.rs`
+  (`scenario`) pour le squelette : répétition contre le faux serveur d'abord, `run-<heure UTC>`
+  remis à la corbeille à la fin.
+- Constaté : les enfants à la corbeille ne sont **pas** listés par `children` ; aucune latence de
+  listing après écriture sur 9 vérifications.
