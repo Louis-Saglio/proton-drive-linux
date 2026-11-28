@@ -1932,6 +1932,58 @@ pub enum CheckDownloadError {
     Vanished,
 }
 
+/// What the server says a revision of a file is (`RevisionState`, `driveTypes.ts:5115`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionState {
+    /// Being uploaded, not committed: not part of the file's history.
+    Draft,
+    /// The file's current content.
+    Active,
+    /// Superseded by a later commit: the file's version history.
+    Obsolete,
+}
+
+/// A revision of a file, as its version history lists it (metadata only, no content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionSummary {
+    pub revision_id: RevisionId,
+    pub state: RevisionState,
+    /// What the server counts: the size of the encrypted blocks, never the plaintext's.
+    pub size: ByteCount,
+    /// The `ClientUID` its uploader gave, if any: whose unfinished upload a draft is.
+    pub client_uid: Option<String>,
+}
+
+/// `GET …/files/{l}/revisions` (`ListRevisionsResponseDto`, `driveTypes.ts:5122-5176`).
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RevisionList {
+    revisions: Vec<RawRevisionSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawRevisionSummary {
+    #[serde(rename = "ID")]
+    id: RevisionId,
+    state: i64,
+    size: u64,
+    #[serde(rename = "ClientUID")]
+    client_uid: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ListRevisionsError {
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Request(RequestError),
+    #[error("unexpected list of revisions from the server (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("revision {revision_id} has state {state}, which pdrive does not know")]
+    State { revision_id: RevisionId, state: i64 },
+}
+
 /// Reads and writes "My files", within a [`Sandbox`].
 ///
 /// Every write re-reads the nodes it touches by ID just before acting, and goes ahead only if
@@ -2390,6 +2442,55 @@ impl<'a> DriveClient<'a> {
         }
         self.check(&fresh, &[(&file.link_id, Reach::Below)])
             .map_err(CheckDownloadError::Ancestry)
+    }
+
+    /// The revisions of the file `file`, as the server lists them (`GET …/files/{l}/revisions`,
+    /// `nodes/apiService.ts:600-610`): metadata only, so allowed anywhere, like a listing. Drafts
+    /// are returned too when the server lists them (the JS SDK filters them out for its users);
+    /// a state pdrive does not know fails the whole list rather than being skipped.
+    pub fn list_revisions(
+        &self,
+        file: &LinkId,
+    ) -> Result<Vec<RevisionSummary>, ListRevisionsError> {
+        let route = Route::new(
+            Method::Get,
+            &format!(
+                "drive/v2/volumes/{}/files/{file}/revisions",
+                self.my_files.volume
+            ),
+        )
+        .map_err(ListRevisionsError::Route)?;
+        let body = self
+            .client
+            .request(&route, None)
+            .map_err(ListRevisionsError::Request)?;
+        let list: RevisionList =
+            serde_json::from_slice(&body).map_err(|error| ListRevisionsError::Unexpected {
+                line: error.line(),
+                column: error.column(),
+            })?;
+        list.revisions
+            .into_iter()
+            .map(|raw| {
+                let state = match raw.state {
+                    0 => RevisionState::Draft,
+                    1 => RevisionState::Active,
+                    2 => RevisionState::Obsolete,
+                    state => {
+                        return Err(ListRevisionsError::State {
+                            revision_id: raw.id,
+                            state,
+                        });
+                    }
+                };
+                Ok(RevisionSummary {
+                    revision_id: raw.id,
+                    state,
+                    size: ByteCount::new(raw.size),
+                    client_uid: raw.client_uid,
+                })
+            })
+            .collect()
     }
 }
 

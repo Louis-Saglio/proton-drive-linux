@@ -55,7 +55,107 @@ use crate::session::{ClientUid, RequestError};
 pub const UPLOAD_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 /// What the official clients put in `MIMEType` when they do not know better (note 03 § 3).
-const MEDIA_TYPE: &str = "application/octet-stream";
+const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// Media types by lowercase extension. The web app previews a file, and picks its icon, from
+/// its `MIMEType` alone (`shared/lib/helpers/preview.ts:37-49`): a text or a picture sent as
+/// `application/octet-stream` could only be downloaded. The official desktop clients guess it
+/// from the extension too (`windows-drive/…/MediaTypes/FileContentTypeProvider.cs`); this list
+/// covers what the web app can preview and the most common documents and archives, nothing is
+/// read from the file itself.
+const MEDIA_TYPES: &[(&str, &str)] = &[
+    ("7z", "application/x-7z-compressed"),
+    ("aac", "audio/aac"),
+    ("avif", "image/avif"),
+    ("bmp", "image/bmp"),
+    ("c", "text/x-c"),
+    ("cpp", "text/x-c++"),
+    ("css", "text/css"),
+    ("csv", "text/csv"),
+    ("doc", "application/msword"),
+    (
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    ("epub", "application/epub+zip"),
+    ("flac", "audio/flac"),
+    ("gif", "image/gif"),
+    ("gz", "application/gzip"),
+    ("h", "text/x-c"),
+    ("heic", "image/heic"),
+    ("heif", "image/heif"),
+    ("htm", "text/html"),
+    ("html", "text/html"),
+    ("ico", "image/x-icon"),
+    ("ics", "text/calendar"),
+    ("jpeg", "image/jpeg"),
+    ("jpg", "image/jpeg"),
+    ("js", "application/javascript"),
+    ("json", "application/json"),
+    ("jxl", "image/jxl"),
+    ("log", "text/plain"),
+    ("m4a", "audio/mp4"),
+    ("md", "text/markdown"),
+    ("mkv", "video/x-matroska"),
+    ("mov", "video/quicktime"),
+    ("mp3", "audio/mpeg"),
+    ("mp4", "video/mp4"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("oga", "audio/ogg"),
+    ("ogg", "audio/ogg"),
+    ("ogv", "video/ogg"),
+    ("opus", "audio/opus"),
+    ("pdf", "application/pdf"),
+    ("png", "image/png"),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    ("py", "text/x-python"),
+    ("rs", "text/x-rust"),
+    ("rtf", "application/rtf"),
+    ("sh", "application/x-sh"),
+    ("svg", "image/svg+xml"),
+    ("tar", "application/x-tar"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("toml", "text/plain"),
+    ("ts", "application/typescript"),
+    ("tsv", "text/tab-separated-values"),
+    ("txt", "text/plain"),
+    ("wav", "audio/wav"),
+    ("webm", "video/webm"),
+    ("webp", "image/webp"),
+    ("xhtml", "application/xhtml+xml"),
+    ("xls", "application/vnd.ms-excel"),
+    (
+        "xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    ("xml", "text/xml"),
+    ("yaml", "text/plain"),
+    ("yml", "text/plain"),
+    ("zip", "application/zip"),
+];
+
+/// The `MIMEType` of a new file named `name`, from its extension (case ignored); unknown or
+/// absent (`README`, `.bashrc`): `application/octet-stream`.
+fn media_type(name: &NewName) -> &'static str {
+    let Some((stem, extension)) = name.as_str().rsplit_once('.') else {
+        return UNKNOWN_MEDIA_TYPE;
+    };
+    if stem.is_empty() {
+        return UNKNOWN_MEDIA_TYPE;
+    }
+    let extension = extension.to_ascii_lowercase();
+    MEDIA_TYPES
+        .iter()
+        .find(|(known, _)| *known == extension)
+        .map_or(UNKNOWN_MEDIA_TYPE, |(_, media_type)| *media_type)
+}
 
 /// The JS SDK does not reveal the exact size of what it uploads: below 200 000 bytes nothing,
 /// above a multiple of 100 000 (`upload/apiService.ts:101-110`). The server only uses it for an
@@ -451,7 +551,7 @@ impl DriveClient<'_> {
             "ParentLinkID": parent.link_id.as_str(),
             "Name": encrypted_name.armored(),
             "Hash": hash.as_str(),
-            "MIMEType": MEDIA_TYPE,
+            "MIMEType": media_type(name),
             "ClientUID": client_uid.as_str(),
             "IntendedUploadSize": intended_upload_size(size),
             "NodeKey": file_key.locked.armored(),
@@ -1303,6 +1403,31 @@ mod tests {
         let long: Vec<u8> = (0..40).collect();
         let token = verification_token(&[0; 32], &long);
         assert_eq!(token.as_slice(), &long[..32]);
+    }
+
+    #[test]
+    fn the_media_type_comes_from_the_extension() {
+        let of = |name: &str| media_type(&NewName::new(name.to_owned()).unwrap());
+        assert_eq!(of("bonjour.txt"), "text/plain");
+        assert_eq!(of("Photo.PNG"), "image/png");
+        assert_eq!(of("archive.tar.gz"), "application/gzip");
+        assert_eq!(of("rapport.pdf"), "application/pdf");
+        for unknown in ["README", ".bashrc", "data.bin", "trailing.", "x.unknownext"] {
+            assert_eq!(of(unknown), UNKNOWN_MEDIA_TYPE, "{unknown}");
+        }
+        // Looked up by exact extension: the table must be lowercase and without duplicates.
+        let mut extensions: Vec<&str> = MEDIA_TYPES
+            .iter()
+            .map(|(extension, _)| *extension)
+            .collect();
+        assert!(
+            extensions
+                .iter()
+                .all(|extension| *extension == extension.to_ascii_lowercase())
+        );
+        extensions.sort_unstable();
+        extensions.dedup();
+        assert_eq!(extensions.len(), MEDIA_TYPES.len());
     }
 
     #[test]

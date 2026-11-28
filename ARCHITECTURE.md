@@ -432,7 +432,9 @@ Calqué sur le SDK (notes 02, 03, 10) :
   2. clé du fichier (AEAD, § 4.4), phrase secrète chiffrée pour la clé du dossier et signée
      (détachée) par l'adresse du partage, nom chiffré et signé, `Hash`, clé de contenu `SEIPDv2`,
      `ContentKeyPacket` (PKESK v6) et sa signature ; brouillon `POST volumes/{v}/files` avec
-     `SignatureAddress`, `ClientUID`, `MIMEType: application/octet-stream`,
+     `SignatureAddress`, `ClientUID`, `MIMEType` déduit de l'extension (ticket 009 : table
+     `MEDIA_TYPES` des types que l'application web prévisualise et des documents courants, comme le
+     client Windows ; `application/octet-stream` sinon — l'aperçu web ne dépend que de ce champ),
      `IntendedUploadSize` arrondi comme le SDK JS (rien sous 200 000 octets, sinon un multiple de
      100 000 : la taille exacte n'est pas révélée). 2500 → `AlreadyExists { conflict }` si un
      nœud validé tient le nom ; s'il s'agit d'un pur brouillon (`ConflictDraftRevisionID` sans
@@ -462,8 +464,7 @@ Calqué sur le SDK (notes 02, 03, 10) :
   encore brouillon → `CommitUnconfirmed(NotCommitted)`, brouillon **laissé** (une validation en
   vol pourrait encore aboutir) ; sinon `Unknown`. L'appelant décide.
   Mémoire mesurée (test `upload_memory`, octets du tas) : 20,4 Mio de pic pour 64 Mio, faux
-  serveur compris. Pas encore : parallélisme (ticket 022), miniatures, chemin « petit fichier »,
-  type MIME selon l'extension.
+  serveur compris. Pas encore : parallélisme (ticket 022), miniatures, chemin « petit fichier ».
 - Nouvelle révision, posée au ticket 008 (`drive/upload.rs`,
   `DriveClient::upload_revision(fichier, dossier parent, révision attendue, source, taille, mtime)
   -> UploadedRevision { revision_id, size, sha1, blocks, confirmed }`). La révision attendue est
@@ -483,8 +484,8 @@ Calqué sur le SDK (notes 02, 03, 10) :
      relu `State = 0` (`GET …/revisions/{r}?PageSize=1`) puis `DELETE` (E9), et brouillon rouvert
      **une fois** (comme le SDK C#) ; d'un autre client → `DraftByOtherClient { draft }`, intact
      (l'appelant réessaiera plus tard) ; tout autre refus → **relecture** : révision active
-     changée → `RevisionChanged` (le code d'un `CurrentRevisionID` périmé n'est pas documenté,
-     on ne s'y fie pas), sinon un 409 → `DraftByOtherClient { draft: None }`, sinon
+     changée → `RevisionChanged` (le code d'un `CurrentRevisionID` périmé n'est pas documenté ;
+     constaté au ticket 009 : 409/2511 **sans** `Details` ; on ne s'y fie pas), sinon un 409 → `DraftByOtherClient { draft: None }`, sinon
      `DraftRefused` ; 2501 → `Vanished` ; pas de réponse → `DraftUnknown` ;
   4. blocs, manifeste, xattr et validation **exactement** comme un nouveau fichier
      (`fill_and_commit`, contrôle de chaque bloc contre la clé rendue par `/verification`).
@@ -492,9 +493,18 @@ Calqué sur le SDK (notes 02, 03, 10) :
   jamais le lien (le fichier est actif). Validation perdue → relecture : notre révision active →
   `Ok(ReadBack)` ; l'ancienne toujours active → `CommitUnconfirmed(NotCommitted)`, brouillon
   laissé ; sinon `Unknown`. La révision remplacée devient obsolète et reste dans l'historique ;
-  pdrive ne supprime jamais une révision obsolète. Non vérifié sur le vrai serveur : code
-  et statut d'un `CurrentRevisionID` périmé, lecture `GET …/revisions/{r}` d'un brouillon, forme
-  de `ConflictDraftClientUID` (ticket 009).
+  pdrive ne supprime jamais une révision obsolète. Constaté sur le vrai serveur (ticket 009) :
+  `CurrentRevisionID` périmé → 409/2511 sans `Details`, aucun brouillon ouvert ; un brouillon de
+  révision est lu par `GET …/revisions/{r}` (`State` 0, notre `ClientUID`, signataire vide) ; le
+  2500 d'un brouillon ouvert le nomme avec son `ConflictDraftClientUID` (le nôtre reconnu, supprimé
+  par `DELETE`, puis 2501) ; source en échec au 2ᵉ bloc → brouillon relu puis supprimé.
+- Historique des versions, posé au ticket 009 (`DriveClient::list_revisions(fichier) ->
+  Vec<RevisionSummary { revision_id, state: Draft|Active|Obsolete, size, client_uid }>`,
+  `GET …/files/{l}/revisions`, lecture seule, permise partout comme un listing) : un état inconnu
+  fait échouer toute la liste. Constaté : le brouillon ouvert y figure, avec son `ClientUID` ; une
+  révision validée n'a plus de `ClientUID` (nul), même la nôtre — le `ClientUID` ne sert donc
+  qu'à reconnaître nos **brouillons**. Sert aux essais (un envoi refusé n'a rien créé) ; le moteur
+  pourra s'en servir pour l'historique.
 - Téléchargement, posé au ticket 006 (`drive/download.rs`, `DriveClient::download(fichier,
   dossier parent, destination: impl Write) -> DownloadReport`). **Un téléchargement qui ne
   vérifie pas n'est jamais publié** (les SDK, eux, écrivent avant de vérifier). Dans l'ordre,
@@ -950,6 +960,29 @@ avant le ticket 007 ; essai au ticket 009). Seule la comparaison de forme de `li
 sont émis par le faux serveur ; restent deux écarts de type sans conséquence (`XAttr` nul sur le
 fichier sans attributs et sur le dossier de test créé par pdrive). 0 rafraîchissement, 2,4 s.
 
+Ticket 009 (28/11, `live_transfer.rs` puis `pdrive/tests/live_cli.rs`, une fois chacun) : premier
+envoi et premier téléchargement réels, **réussis du premier coup**. Dans `run-20261128T024649Z/` :
+fichiers de 0 o, 1 o, 4 Mio, 4 Mio + 1 et 20 Mio + 12 345 envoyés, relus **identiques** par le
+téléchargement vérifié (manifeste signé valide, taille et SHA-1 déclarés concordants, signature du
+paquet de clé valide) ; nouvelle révision relue ; second envoi depuis la même révision attendue
+refusé (`RevisionChanged`, rien créé) ; requête brute sur un `CurrentRevisionID` périmé : le
+serveur refuse, **409/2511 sans `Details`** (le faux répondait 409/2500 : corrigé ; pdrive relisait
+déjà le fichier, sans dépendre du code) ; brouillon de révision laissé ouvert exprès : lu par
+`GET …/revisions/{r}` (`State` 0, avec notre `ClientUID`), listé par `GET …/revisions`, reconnu comme
+le nôtre par le 2500 de l'envoi suivant, supprimé (`DELETE`, puis 2501 à la relecture), envoi réussi ;
+sources en échec au 2ᵉ bloc (révision et nouveau fichier) : brouillons supprimés
+(`DraftCleanup::Deleted`), fichier intact, nom libéré. `BareURL` d'envoi et de téléchargement sur
+`zrh-storage.proton.me` (garde `BlockUrl` satisfaite) ; `PageSize` respecté (pages de 2 : `[1,2]`,
+`[3,4]`, `[5,6]`) ; `VerificationCode` de 32 octets. Débits (profil de test **non optimisé**, un
+bloc à la fois) : envoi 1,9–4,3 Mio/s, téléchargement 3,6–8,8 Mio/s ; ~1,1–1,6 s par petit fichier
+(5 à 7 requêtes, rythme du limiteur). 0 rafraîchissement, 0 CAPTCHA, 0 relecture pour latence,
+59 s. `live-session.json` intact (mode 600, champs d'origine + `pdrive_client_uid`). Le binaire
+(`mkdir`, `put`, `get`, `put` refusé sans `--replace`, `put --replace`, `get`, `ls --long`, `rm`) :
+tout passé, 2,4 Mio/s en envoi, 2,7 Mio/s en téléchargement pour 5 Mio. Restent dans
+`proton-drive-linux-tests/a-verifier-par-louis/run-20261128T024649Z/` : `bonjour.txt` (deux
+versions), `image.png`, `aleatoire-10Mio.bin` et son `.sha256`, pour le contrôle dans
+l'application web (`docs/premier-essai.md`).
+
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
 téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
@@ -1022,16 +1055,21 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    condensats, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire). Révisions
    (ticket 008) : états brouillon / active / obsolète (`FakeFile.draft`, `active_revision`,
    `obsolete_revisions`), `POST …/files/{l}/revisions` (`CurrentRevisionID` **exigé** et comparé
-   à la révision active, 409/2500 avec la révision active si périmé — code supposé —, **un seul
+   à la révision active, 409/2511 sans `Details` si périmé — constaté au ticket 009 —, **un seul
    brouillon** par fichier, 409/2500 nommant le brouillon ouvert et son `ClientUID`, refus sur un
    lien brouillon ou à la corbeille), validation qui rend l'ancienne révision obsolète, `DELETE
    …/revisions/{r}` qui supprime un brouillon ou une révision obsolète (comme le vrai serveur :
    c'est aux tests de vérifier que pdrive ne le demande jamais) et refuse l'active et le brouillon
    d'un lien brouillon (2511), `GET …/revisions/{r}` qui sert aussi un brouillon (`State` 0) et une
-   révision obsolète (2) ; la cohérence de format (blocs v1 pour un PKESK v3) vaut pour chaque
+   révision obsolète (2) — avec, constaté au ticket 009, le `ClientUID` et des signataires vides
+   pour un brouillon, les champs obsolètes (`Thumbnail*`, `SignatureAddress`, `IsImported`,
+   `Sdk`, `ThirdParty`) et, par bloc, `EncSignature`, `SignatureEmail` et `URL` remplis —,
+   `GET …/files/{l}/revisions` (ticket 009 : obsolètes, active, brouillon ouvert avec son
+   `ClientUID` ; `ClientUID` nul une fois validée) ; la cohérence de format (blocs v1 pour un PKESK v3) vaut pour chaque
    révision ; `DriveBuilder::draft` ouvre un vrai brouillon (sans `ClientUID`) ;
    `change_drive_before` (l'arbre change juste avant la première requête qui correspond : une
-   révision validée ailleurs entre la relecture et l'écriture). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   révision validée ailleurs entre la relecture et l'écriture). Le `MIMEType` envoyé est gardé
+   (`FakeFile.media_type`). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
 5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
    `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,
@@ -1073,8 +1111,8 @@ Crypto v2 (à porter quand Proton la publiera dans le SDK).
 
 ## 18. Risques et questions ouvertes
 
-- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), et pour les écritures de métadonnées (ticket 005) ; à revérifier pour l'envoi de blocs (ticket 009).
-- **Envoi jamais essayé en réel** (ticket 007, faux serveur seulement) : sémantique du `VerificationCode` de `/verification`, hôte des `BareURL` d'envoi (garde `BlockUrl`), réponse du stockage, `delete_multiple` sur nos brouillons, lisibilité par l'application web d'une clé v4 AEAD + contenu `SEIPDv2` (note 03 § 14) : à observer au ticket 009.
+- **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), pour les écritures de métadonnées (ticket 005), et pour l'envoi et le téléchargement de blocs (ticket 009, ~50 Mio dans chaque sens).
+- **Envoi essayé en réel** (ticket 009) : jetons de vérification acceptés, `BareURL` sur `*-storage.proton.me`, `delete_multiple` et `DELETE` de nos brouillons acceptés, fichiers relus identiques par pdrive. Reste à confirmer par Louis : **lisibilité dans l'application web** d'une clé v4 AEAD + contenu `SEIPDv2` (note 03 § 14), aperçu d'après le `MIMEType`, historique des versions (`docs/premier-essai.md`, dossier `a-verifier-par-louis/`).
 - **Rafraîchissement de la session importée** sous notre identifiant : accepté (§ 14, 28/11).
 - **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
 - **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.

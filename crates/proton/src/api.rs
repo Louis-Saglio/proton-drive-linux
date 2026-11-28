@@ -435,6 +435,14 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::ReadOnly,
         &[QueryName::PageSize, QueryName::FromBlockIndex],
     ),
+    // The version history of a file: its revisions' metadata, no content (note 03 E15), to see
+    // that a refused upload created nothing and what an interrupted one left behind.
+    allowed(
+        Method::Get,
+        "drive/v2/volumes/{id}/files/{id}/revisions",
+        Effect::ReadOnly,
+        &[],
+    ),
     // Metadata writes (note 02 § 9), each sent once and never replayed. There is deliberately no
     // route for permanent deletion (`trash/delete_multiple`, `delete_multiple`, `remove-mine`)
     // nor for emptying the trash: pdrive only ever moves things to the trash.
@@ -1787,7 +1795,6 @@ mod tests {
                 Method::Post,
                 "drive/v2/volumes/v==/files/l==/revisions/small",
             ),
-            (Method::Get, "drive/v2/volumes/v==/files/l==/revisions"),
             (
                 Method::Post,
                 "drive/v2/volumes/v==/files/l==/revisions/r==/restore",
@@ -1817,6 +1824,25 @@ mod tests {
                 Effect::Writes
             )
         );
+    }
+
+    #[test]
+    fn the_version_history_is_read_only_and_restoring_a_revision_is_not_on_the_list() {
+        let route = Route::new(Method::Get, "drive/v2/volumes/v==/files/l==/revisions").unwrap();
+        assert_eq!(route.effect(), Effect::ReadOnly);
+        for (method, path) in [
+            (
+                Method::Get,
+                "drive/v2/volumes/v==/files/l==/revisions?PageSize=1",
+            ),
+            (Method::Delete, "drive/v2/volumes/v==/files/l==/revisions"),
+            (
+                Method::Post,
+                "drive/v2/volumes/v==/files/l==/revisions/r==/restore",
+            ),
+        ] {
+            assert!(Route::new(method, path).is_err(), "{method} {path}");
+        }
     }
 
     #[test]

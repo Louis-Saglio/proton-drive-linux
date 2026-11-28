@@ -242,10 +242,11 @@ fn draft_of_mut<'a>(
 /// [V] `POST drive/v2/volumes/{v}/files/{l}/revisions` (`upload/apiService.ts:149-156`,
 /// `driveTypes.ts:5067-5093, 9740-9775`): a draft revision on an active file, answered
 /// `{ Revision: { ID } }`. [V] One draft at a time: 409, 2500 with the open draft and its
-/// client (line 11, `NewRevisionDraftProvider.cs:83-111`). [V] 409 too when `CurrentRevisionID`
-/// is no longer the active revision; [S] its code is not documented: 2500 with the active
-/// revision and no draft. [S] stricter: `CurrentRevisionID` is required (the JS and C# SDKs
-/// always send it; only the Go clients do not).
+/// client (line 11, `NewRevisionDraftProvider.cs:83-111`; [O] ticket 009: our own open draft
+/// named with our `ClientUID`). [V] 409 too when `CurrentRevisionID` is no longer the active
+/// revision; [O] ticket 009: code 2511, **without** `Details` (nothing names the active
+/// revision: the client must read the file again). [S] stricter: `CurrentRevisionID` is
+/// required (the JS and C# SDKs always send it; only the Go clients do not).
 pub(crate) fn create_revision(
     drive: &mut FakeDrive,
     link_id: &str,
@@ -291,30 +292,29 @@ pub(crate) fn create_revision(
         .active_revision
         .as_ref()
         .map(|revision| revision.revision_id.clone());
-    let conflict = |draft: Option<&FakeDraft>| Reply {
-        status: 409,
-        body: json!({
-            "Code": 2500,
-            "Error": if draft.is_some() {
-                "Draft already exists on this revision"
-            } else {
-                "The submitted revision is no longer up to date"
-            },
-            "Details": {
-                "ConflictLinkID": link_id,
-                "ConflictRevisionID": active,
-                "ConflictDraftRevisionID": draft.map(|draft| draft.revision_id.clone()),
-                "ConflictDraftClientUID": draft.and_then(|draft| draft.client_uid.clone()),
-            },
-        }),
-        raw: None,
-        headers: Vec::new(),
-    };
     if let Some(draft) = &file.draft {
-        return conflict(Some(draft));
+        return Reply {
+            status: 409,
+            body: json!({
+                "Code": 2500,
+                "Error": "Draft already exists on this revision",
+                "Details": {
+                    "ConflictLinkID": link_id,
+                    "ConflictRevisionID": active,
+                    "ConflictDraftRevisionID": draft.revision_id,
+                    "ConflictDraftClientUID": draft.client_uid,
+                },
+            }),
+            raw: None,
+            headers: Vec::new(),
+        };
     }
     if active.as_deref() != Some(expected) {
-        return conflict(None);
+        return Reply::error(
+            409,
+            2511,
+            "The submitted revision is no longer the active one (fake-proton)",
+        );
     }
     let revision_id = realistic_id(&format!("fake-draft-revision-{serial}"));
     file.draft = Some(FakeDraft::opened(revision_id.clone(), client_uid));
@@ -1113,11 +1113,11 @@ mod tests {
         let (link, first) = world.committed(HASH);
         let on = |revision: &str, client: &str| json!({ "CurrentRevisionID": revision, "ClientUID": client, "IntendedUploadSize": null });
 
-        // Stale or missing `CurrentRevisionID`: nothing opened.
+        // Stale or missing `CurrentRevisionID`: nothing opened. Stale: 409/2511 with no details,
+        // as the real server answered (ticket 009).
         let stale = world.new_revision(&link, &on("other-revision", "client-1"));
-        assert_eq!((stale.status, code_of(&stale)), (409, 2500));
-        assert_eq!(stale.body["Details"]["ConflictRevisionID"], first.as_str());
-        assert!(stale.body["Details"]["ConflictDraftRevisionID"].is_null());
+        assert_eq!((stale.status, code_of(&stale)), (409, 2511));
+        assert_eq!(stale.body["Details"], json!({}));
         let missing = world.new_revision(&link, &json!({ "ClientUID": "client-1" }));
         assert_eq!(code_of(&missing), 2001);
         assert_eq!(

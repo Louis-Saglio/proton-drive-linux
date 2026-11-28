@@ -23,6 +23,9 @@ thiserror = "2"
 fake-proton = { path = "../fake-proton" }
 # Dossiers temporaires pour le fichier de session des tests.
 tempfile = "3"
+# Lire le fichier de session de l'essai réel (jetons comparés aux sorties, jamais affichés) ; déjà
+# dans l'arbre par pdrive-proton.
+serde_json = "1"
 
 [lints]
 workspace = true

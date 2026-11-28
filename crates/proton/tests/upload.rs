@@ -248,6 +248,31 @@ fn an_uploaded_file_is_readable_by_an_independent_implementation() {
     );
 }
 
+#[test]
+fn the_media_type_follows_the_extension_so_that_the_web_app_can_preview() {
+    let opened = open(|_| {});
+    let mut sent = Vec::new();
+    for file_name in ["bonjour.txt", "image.PNG", "aleatoire.bin", "README"] {
+        let uploaded = opened.upload(file_name, b"x").unwrap();
+        let drive = opened.fake.drive().unwrap();
+        let link = drive
+            .links
+            .iter()
+            .find(|link| link.link_id == uploaded.link_id.as_str())
+            .unwrap();
+        sent.push(link.file.as_ref().unwrap().media_type.clone());
+    }
+    assert_eq!(
+        sent,
+        [
+            "text/plain",
+            "image/png",
+            "application/octet-stream",
+            "application/octet-stream"
+        ]
+    );
+}
+
 /// "Crypto 1.5" on the wire: the content key packet is a PKESK v6 (RFC 9580 § 5.1), every block a
 /// lone SEIPD packet of version 2 (§ 5.13.2), as the official clients write new files.
 #[test]

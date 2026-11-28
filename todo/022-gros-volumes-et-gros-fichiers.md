@@ -63,3 +63,15 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
   déchiffre qu'un préfixe de 16 octets, à envisager si le temps CPU compte.
 - `XAttr` est limité à 65 535 octets (note 03 § 13) et `BlockSizes` y grandit de ≈ 8 octets par
   bloc : au-delà d'environ 30 Gio, à vérifier (et à refuser proprement avant l'envoi).
+
+## Hérité du ticket 009
+
+- Débits mesurés sur le vrai compte (28/11, profil de test **non optimisé**, un bloc à la fois,
+  stockage `zrh-storage.proton.me`) : envoi 1,9–4,3 Mio/s (20 Mio en 4,7 s), téléchargement
+  3,6–8,8 Mio/s (20 Mio en 2,3 s) ; un petit fichier coûte ~1,1–1,6 s, surtout en requêtes
+  (brouillon, vérification, `drive/blocks`, stockage, validation, puis relecture). Mesurer en
+  `--release` avant de conclure sur le parallélisme ; le gain attendu est surtout sur les petits
+  fichiers nombreux (plusieurs transferts simultanés), le limiteur (10 req/s) devenant alors la
+  borne.
+- Le serveur respecte `PageSize` (pages de 2 essayées : `[1,2]`, `[3,4]`, `[5,6]`) : le listing par
+  pages de 10 est sûr pour les gros fichiers.

@@ -77,6 +77,28 @@ pub fn stop_on_request_error(step: &str, error: &RequestError, refreshes: u32) -
     }
 }
 
+/// `run-20261128T031500Z`, from the server's clock.
+pub fn run_name(client: &AuthenticatedClient) -> String {
+    let seconds = i64::try_from(client.api().server_time().unwrap().unix_seconds()).unwrap();
+    let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Days to civil date (Howard Hinnant's algorithm), for a readable folder name.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "run-{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        second / 3_600,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
 // ----- Shapes of responses: field names and JSON types, never values -----
 
 /// For each path in a JSON document (`Link.Name`, `Links[].File.ActiveRevision`), the JSON types

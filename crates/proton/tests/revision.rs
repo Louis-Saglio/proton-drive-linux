@@ -21,9 +21,9 @@ use pdrive_proton::api::NetworkPolicy;
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
-    DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, Sha1Digest,
-    UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadRevisionError, UploadedRevision,
-    list_folder, open_my_files,
+    DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, RevisionState,
+    Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadRevisionError,
+    UploadedRevision, list_folder, open_my_files,
 };
 use pdrive_proton::ids::{LinkId, RevisionId};
 use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
@@ -334,7 +334,8 @@ fn a_revision_committed_elsewhere_since_the_listing_stops_the_upload() {
 }
 
 /// The same race, in the instant between pdrive's fresh read and its draft: the server's own
-/// check of `CurrentRevisionID` stops it.
+/// check of `CurrentRevisionID` stops it. Its answer, seen on the real server (ticket 009), is
+/// 409/2511 without any detail: pdrive learns the new revision only by reading the file again.
 #[test]
 fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_server() {
     let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
@@ -814,5 +815,71 @@ fn our_draft_that_cannot_be_deleted_is_reported_and_nothing_else_happens() {
             .links
             .iter()
             .any(|link| link.link_id == draft)
+    );
+}
+
+#[test]
+fn the_version_history_lists_every_revision_with_its_state_and_uploader() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let first = opened.node(&file).revision.unwrap();
+    let link_id = LinkId::new(file.clone()).unwrap();
+    let drive = opened.drive();
+    let listed = |drive: &DriveClient<'_>| -> Vec<(RevisionId, RevisionState, Option<String>)> {
+        drive
+            .list_revisions(&link_id)
+            .unwrap()
+            .into_iter()
+            .map(|revision| (revision.revision_id, revision.state, revision.client_uid))
+            .collect()
+    };
+    assert_eq!(
+        listed(&drive),
+        [(first.clone(), RevisionState::Active, None)]
+    );
+
+    let second = opened
+        .upload_revision(&opened.node(&file), b"second")
+        .unwrap();
+    let third = opened
+        .upload_revision(&opened.node(&file), b"third")
+        .unwrap();
+    // A refused upload from a stale revision adds nothing to the history.
+    let stale = opened.upload_revision_with(&drive, &opened.node(&file), &first, b"stale");
+    assert!(matches!(
+        stale,
+        Err(UploadRevisionError::RevisionChanged { .. })
+    ));
+    // Like the real server (ticket 009): no `ClientUID` once committed, even for ours.
+    assert_eq!(
+        listed(&drive),
+        [
+            (first.clone(), RevisionState::Obsolete, None),
+            (second.revision_id.clone(), RevisionState::Obsolete, None),
+            (third.revision_id.clone(), RevisionState::Active, None),
+        ]
+    );
+    let ours = Some(CLIENT_UID.to_owned());
+
+    let draft = realistic_id("left-open");
+    opened
+        .fake
+        .change_drive(|drive| open_draft(drive, &file, &draft, Some(CLIENT_UID)));
+    let history = drive.list_revisions(&link_id).unwrap();
+    assert_eq!(history.len(), 4);
+    let last = history.last().unwrap();
+    assert_eq!(
+        (
+            last.revision_id.as_str(),
+            last.state,
+            last.client_uid.clone()
+        ),
+        (draft.as_str(), RevisionState::Draft, ours)
+    );
+    // The sizes are those of the encrypted blocks: more than the plaintext, never less.
+    assert!(
+        history
+            .iter()
+            .take(3)
+            .all(|revision| revision.size.get() > 0)
     );
 }

@@ -120,6 +120,7 @@ pub(crate) fn revision(
                 revision.signature_email.clone(),
                 revision.xattr.clone(),
                 &revision.thumbnails[..],
+                None,
             )
         })
         .or_else(|| {
@@ -135,6 +136,7 @@ pub(crate) fn revision(
                         None,
                         None,
                         &[][..],
+                        draft.client_uid.clone(),
                     )
                 })
         });
@@ -146,6 +148,7 @@ pub(crate) fn revision(
         signature_email,
         xattr,
         thumbnails,
+        client_uid,
     )) = found
     else {
         return not_exists();
@@ -171,24 +174,40 @@ pub(crate) fn revision(
                 "Hash": block.hash,
                 "BareURL": format!("{base_url}{STORAGE_PATH}"),
                 "Token": token,
-                // [V] deprecated, still sent (`driveTypes.ts:7040-7052`).
-                "EncSignature": null,
-                "SignatureEmail": null,
-                "URL": null,
+                // [V] deprecated, still sent (`driveTypes.ts:7040-7052`); [O] ticket 009: strings
+                // on our own uploads (the `EncSignature` and signer sent, and a full URL).
+                "EncSignature": block.enc_signature,
+                "SignatureEmail": block.enc_signature.as_ref().and(signature_email.clone()),
+                "URL": format!("{base_url}{STORAGE_PATH}"),
             })
         })
         .collect();
+    // [O] ticket 009: a draft revision is read with its uploader's `ClientUID` and empty signer
+    // fields; a committed one with `ClientUID` null.
+    let signer = if state == 0 {
+        Some(String::new())
+    } else {
+        signature_email
+    };
     Reply::ok(json!({
         "Code": 1000,
         "Revision": {
             "ID": found_id,
-            "ClientUID": null,
+            "ClientUID": client_uid,
             "CreateTime": link.create_time,
             // [V] the encrypted size.
             "Size": file.total_encrypted_size,
             "State": state,
             "ManifestSignature": manifest_signature,
-            "SignatureEmail": signature_email,
+            "SignatureEmail": signer,
+            // [O] ticket 009: the deprecated fields are still sent.
+            "SignatureAddress": signer,
+            "Thumbnail": 0,
+            "ThumbnailHash": null,
+            "ThumbnailSize": 0,
+            "IsImported": false,
+            "ThirdParty": false,
+            "Sdk": false,
             "XAttr": xattr,
             "ChecksumVerified": true,
             "Thumbnails": thumbnails.iter().map(|thumbnail| json!({
@@ -200,6 +219,82 @@ pub(crate) fn revision(
             "Blocks": blocks,
             "Photo": null,
         }
+    }))
+}
+
+/// [V] `GET drive/v2/volumes/{v}/files/{l}/revisions` (`ListRevisionsResponseDto`,
+/// `driveTypes.ts:5122-5176`): the file's revisions, without blocks. [O] ticket 009: the open
+/// draft is listed, with its uploader's `ClientUID` (the JS SDK filters drafts out,
+/// `nodes/apiService.ts:600-610`). [S] Order: obsolete ones oldest first, the active one, the
+/// draft (pdrive does not depend on it). [S] The size is that of the revision's encrypted blocks.
+pub(crate) fn revisions(drive: &FakeDrive, link_id: &str) -> Reply {
+    let Some(link) = drive
+        .links
+        .iter()
+        .find(|link| link.link_id == link_id && link.state != 0)
+    else {
+        return not_exists();
+    };
+    let Some(file) = link.file.as_ref() else {
+        return not_exists();
+    };
+    let encrypted_size = |blocks: &[crate::drive::FakeBlock]| -> u64 {
+        blocks
+            .iter()
+            .map(|block| u64::try_from(block.data.len()).unwrap_or(u64::MAX))
+            .sum()
+    };
+    let committed = file
+        .obsolete_revisions
+        .iter()
+        .map(|revision| (2, revision))
+        .chain(file.active_revision.iter().map(|revision| (1, revision)))
+        .map(|(state, revision)| {
+            json!({
+                "ID": revision.revision_id,
+                "ManifestSignature": revision.manifest_signature,
+                "Size": encrypted_size(&revision.blocks),
+                "State": state,
+                "XAttr": revision.xattr,
+                "Thumbnail": 0,
+                "ThumbnailHash": null,
+                "ThumbnailSize": 0,
+                "Thumbnails": [],
+                "ChecksumVerified": false,
+                // [O] ticket 009: null once committed, even for ours.
+                "ClientUID": null,
+                "IsImported": false,
+                "ThirdParty": false,
+                "Sdk": false,
+                "CreateTime": link.create_time,
+                "SignatureEmail": revision.signature_email,
+                "SignatureAddress": revision.signature_email,
+            })
+        });
+    let draft = file.draft.iter().map(|draft| {
+        json!({
+            "ID": draft.revision_id,
+            "ManifestSignature": null,
+            "Size": encrypted_size(&draft.blocks),
+            "State": 0,
+            "XAttr": null,
+            "Thumbnail": 0,
+            "ThumbnailHash": null,
+            "ThumbnailSize": 0,
+            "Thumbnails": [],
+            "ChecksumVerified": false,
+            "ClientUID": draft.client_uid,
+            "IsImported": false,
+            "ThirdParty": false,
+            "Sdk": false,
+            "CreateTime": link.create_time,
+            "SignatureEmail": null,
+            "SignatureAddress": null,
+        })
+    });
+    Reply::ok(json!({
+        "Code": 1000,
+        "Revisions": committed.chain(draft).collect::<Vec<_>>(),
     }))
 }
 

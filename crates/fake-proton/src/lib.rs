@@ -776,6 +776,17 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 _ => not_exists(),
             };
         }
+        if let ("GET", ["drive", "v2", "volumes", volume, "files", link, "revisions"]) =
+            (method, segments.as_slice())
+        {
+            if !query.is_empty() {
+                return Reply::error(400, 2001, "Unknown query parameter (fake-proton)");
+            }
+            return match &state.user.drive {
+                Some(drive) if drive.volume_id == *volume => download::revisions(drive, link),
+                _ => not_exists(),
+            };
+        }
     }
     let emails: Vec<String> = state
         .user

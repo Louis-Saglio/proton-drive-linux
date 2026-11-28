@@ -1418,6 +1418,7 @@ dependencies = [
  "fake-proton",
  "pdrive-proton",
  "rustix",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]

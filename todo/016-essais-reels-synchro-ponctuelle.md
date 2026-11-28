@@ -36,3 +36,22 @@ le même test, pas par d'autres appareils.
 
 `crates/pdrive/tests/live_sync.rs`, `crates/pdrive/src/`, `crates/fake-proton/src/`,
 `docs/premier-essai.md`.
+
+## Hérité du ticket 009
+
+- L'envoi et le téléchargement ont passé l'essai réel (28/11) : formes, codes et hôtes de stockage
+  sont reportés dans le faux serveur (`[O]`). Squelette à reprendre : `crates/proton/tests/live_transfer.rs`
+  (répétition contre le faux serveur d'abord, `Notes` avec formes et « faits » comparés réel/faux,
+  `run-<heure UTC>` remis à la corbeille) et `crates/pdrive/tests/live_cli.rs` (binaire lancé avec
+  `PDRIVE_SESSION_FILE`, aucune sortie ne doit contenir un jeton du fichier de session).
+- `proton-drive-linux-tests/` contient désormais **`a-verifier-par-louis/`** (fichiers laissés
+  exprès pour le contrôle de Louis dans l'application web) : la synchro réelle doit porter sur un
+  sous-dossier `run-…` et ne jamais toucher à ce dossier.
+- Un `CurrentRevisionID` périmé est refusé par le serveur en **409/2511 sans `Details`** : la copie
+  de conflit côté moteur ne peut pas compter sur le serveur pour nommer la révision qui a gagné ;
+  `upload_revision` relit le fichier et rend `RevisionChanged { current }`.
+- `DriveClient::list_revisions` existe (historique, brouillons compris avec leur `ClientUID` ; plus
+  de `ClientUID` une fois validée) : utile pour vérifier qu'une étape n'a créé aucune révision.
+- Rythme mesuré : ~1,1–1,6 s par petit fichier (5 à 7 requêtes au limiteur de production), 2 à
+  4 Mio/s en envoi et 4 à 9 Mio/s en téléchargement (profil de test non optimisé, un bloc à la
+  fois) : prévoir la durée du scénario en conséquence.
