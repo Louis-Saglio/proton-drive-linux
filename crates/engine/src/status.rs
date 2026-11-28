@@ -88,25 +88,6 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-impl Headline {
-    /// The machine-readable name of the state (`pdrive status --json`, the waybar module).
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::NotRunning => "not_running",
-            Self::Starting => "starting",
-            Self::UpToDate => "up_to_date",
-            Self::Syncing(_) => "syncing",
-            Self::Paused => "paused",
-            Self::Offline(_) => "offline",
-            Self::WaitingForConfirmation(_) => "waiting",
-            Self::Incomplete(_) => "incomplete",
-            Self::NeedsAttention(_) => "attention",
-            Self::Error(_) => "error",
-        }
-    }
-}
-
 impl fmt::Display for Headline {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -303,72 +284,75 @@ mod tests {
             (
                 overview(Activity::Running, 0, 0, 0),
                 "Up to date",
-                "up_to_date",
+                Headline::UpToDate,
             ),
             (
                 overview(Activity::Running, 1, 0, 0),
                 "Syncing 1 file",
-                "syncing",
+                Headline::Syncing(1),
             ),
             (
                 overview(Activity::Running, 3, 0, 2),
                 "Syncing 3 files",
-                "syncing",
+                Headline::Syncing(3),
             ),
             (
                 overview(Activity::Running, 0, 0, 2),
                 "Synced, except 2 problems",
-                "incomplete",
+                Headline::Incomplete(2),
             ),
             (
                 overview(Activity::Running, 0, 0, 1),
                 "Synced, except 1 problem",
-                "incomplete",
+                Headline::Incomplete(1),
             ),
             (
                 overview(Activity::Running, 4, 60, 1),
                 "Waiting: 60 deletions need confirmation (pdrive resume --allow-deletions)",
-                "waiting",
+                Headline::WaitingForConfirmation(60),
             ),
             (
                 overview(Activity::Running, 0, 1, 0),
                 "Waiting: 1 deletion needs confirmation (pdrive resume --allow-deletions)",
-                "waiting",
+                Headline::WaitingForConfirmation(1),
             ),
             (
                 overview(Activity::Starting, 0, 0, 0),
                 "Starting...",
-                "starting",
+                Headline::Starting,
             ),
             (
                 overview(Activity::Starting, 2, 0, 0),
                 "Syncing 2 files",
-                "syncing",
+                Headline::Syncing(2),
             ),
-            (overview(Activity::Paused, 5, 60, 1), "Paused", "paused"),
+            (
+                overview(Activity::Paused, 5, 60, 1),
+                "Paused",
+                Headline::Paused,
+            ),
             (
                 overview(Activity::Offline("timed out".to_owned()), 5, 60, 1),
                 "Offline",
-                "offline",
+                Headline::Offline("timed out".to_owned()),
             ),
             (
                 overview(Activity::NeedsAttention("signed out".to_owned()), 5, 0, 0),
                 "Needs attention: signed out",
-                "attention",
+                Headline::NeedsAttention("signed out".to_owned()),
             ),
             (
                 overview(Activity::Error("disk full".to_owned()), 5, 0, 0),
                 "Error: disk full",
-                "error",
+                Headline::Error("disk full".to_owned()),
             ),
         ];
-        for (overview, text, kind) in cases {
+        for (overview, text, expected) in cases {
             let headline = headline(&overview);
             assert_eq!(headline.to_string(), text, "{overview:?}");
-            assert_eq!(headline.kind(), kind, "{overview:?}");
+            assert_eq!(headline, expected, "{overview:?}");
         }
         assert_eq!(Headline::NotRunning.to_string(), "Not running");
-        assert_eq!(Headline::NotRunning.kind(), "not_running");
     }
 
     fn facts(place: Place) -> PathFacts {

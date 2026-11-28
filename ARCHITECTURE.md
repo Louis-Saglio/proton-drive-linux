@@ -1615,19 +1615,38 @@ Posé au ticket 014 :
 
 `pdrive waybar` reste connecté au démon (`subscribe`) et imprime une ligne JSON par changement
 (`{"text": "…", "alt": "up_to_date|syncing|paused|offline|attention|error|stopped", "tooltip": "…",
-"class": "…"}`), sans sondage. Si le démon ne tourne pas, il imprime l'état `stopped` et réessaie
-toutes les 5 s. Configuration à ajouter par Louis :
+"class": […]}`), sans sondage. Si le démon ne tourne pas, il imprime l'état `stopped` et réessaie
+toutes les 5 s. Configuration à ajouter par Louis : `packaging/waybar-module.jsonc` (bloc
+`custom/pdrive` commenté, sans `interval`, `restart-interval: 5`, icônes Unicode, clic gauche :
+`pdrive status` en notification, droit : `pause`, milieu : `resume`).
 
-```jsonc
-"custom/pdrive": {
-  "exec": "pdrive waybar",
-  "return-type": "json",
-  "restart-interval": 5,
-  "format": "{icon} {text}",
-  "format-icons": { "up_to_date": "✓", "syncing": "⟳", "paused": "⏸", "offline": "✗", "attention": "⚠", "error": "⚠", "stopped": "·" },
-  "on-click": "pdrive status | notify-send pdrive -"
-}
-```
+Posé au ticket 021 (`crates/pdrive/src/waybar.rs`) :
+
+- **Ligne** : fonction pure `waybar::line(&Shown) -> String` (`Shown` : vue du démon, `Stopped`,
+  `Unreachable(raison)`), un objet `serde_json::Value` de chaînes affiché par `Display` (une seule
+  ligne, `\n` échappé, infaillible). `text` court pour la barre (`Up to date`, `Syncing 3 files`,
+  `Paused`, `Offline`, `Waiting: 12 deletions`, `Synced, except 2 problems`, `Needs attention`,
+  `Error`, `Not running`) ; `tooltip` = ce qu'imprime `pdrive status` (titre, raison, 10 problèmes
+  au plus). `alt` regroupe : `starting` → `syncing` ; `waiting`, `incomplete`, `attention` →
+  `attention` ; `class` = `[alt]` suivi de l'état précis quand il est plus fin (`["attention",
+  "waiting"]`, `["syncing", "starting"]`, `["error", "unreachable"]`), pour la feuille de style.
+  `text` et `tooltip` sont **échappés pour Pango** (`&`, `<`, `>`, guillemets) : waybar les lit
+  comme du balisage, et un nom de fichier à `&` ou `<` casserait l'étiquette entière.
+- **Boucle** : `Client::connect` → `subscribe` → bloqué sur le socket ; une ligne n'est imprimée
+  que si elle diffère de la précédente. Démon qui raccroche (arrêt, redémarrage) ou réponse qui
+  n'est pas un état → `stopped` tout de suite, puis nouvel essai 5 s plus tard ; socket introuvable
+  pour une autre raison (pas de `XDG_RUNTIME_DIR`, erreur d'E/S) → `error`/`unreachable` avec la
+  raison dans l'infobulle, même rythme. Rien d'autre sur la sortie standard, rien sur la sortie
+  d'erreur.
+- **Waybar parti** : l'attente est un `poll(2)` sur le socket **et** sur la sortie standard du
+  processus (aucun événement demandé : le noyau signale de lui-même `POLLERR` sur un tube dont le
+  lecteur a fermé, `POLLHUP` sur un terminal raccroché, rien sur un fichier ou `/dev/null`). Le
+  module se termine dès que waybar n'est plus là, au lieu d'attendre le prochain changement d'état
+  (qui peut ne jamais venir) en gardant un fil du démon. `Client::has_buffered` évite de dormir sur
+  une ligne déjà lue dans le tampon.
+- **État typé** : `ipc::StatusState` (enum `serde` en `snake_case`, mêmes noms sur le fil) remplace
+  la chaîne de `StatusView.state` et `Headline::kind()` ; la correspondance `waybar` est un `match`
+  exhaustif : un nouvel état du démon ne compile pas sans son icône.
 
 Icône SNI et emblèmes Nautilus : hors première version (§ 16) ; la même requête `filestatus` les
 servira.

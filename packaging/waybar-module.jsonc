@@ -1,0 +1,43 @@
+// pdrive's status in waybar (ARCHITECTURE.md § 12). pdrive is a third-party application, not
+// supported by Proton.
+//
+// Install:
+//   1. paste the "custom/pdrive" block below into ~/.config/waybar/config.jsonc (next to the
+//      other modules' settings);
+//   2. add "custom/pdrive" to one of "modules-left", "modules-center" or "modules-right";
+//   3. reload waybar (`pkill -SIGUSR2 waybar`).
+// The module needs XDG_RUNTIME_DIR, which a systemd user session (Hyprland's) gives waybar.
+//
+// `pdrive waybar` stays connected to the daemon and prints one JSON line whenever the status
+// changes (no `interval`: nothing is polled). While the daemon is not running it shows `stopped`
+// and tries again every 5 s; if it ever exits, waybar starts it again after `restart-interval`.
+//
+// `alt` (the icon) is one of: up_to_date, syncing, paused, offline, attention, error, stopped.
+// The `class` is the same name, followed by the precise state where it is finer, for the style
+// sheet (~/.config/waybar/style.css):
+//   #custom-pdrive.syncing    { }  /* also .starting */
+//   #custom-pdrive.attention  { }  /* also .waiting (deletions to confirm), .incomplete
+//                                     (files that could not be synced) */
+//   #custom-pdrive.offline, #custom-pdrive.error { }  /* error also .unreachable */
+// The tooltip is what `pdrive status` prints. For the icon alone, set "format": "{icon}".
+"custom/pdrive": {
+  // Through a shell: `~` is expanded. Where `cargo install --path crates/pdrive` puts it.
+  "exec": "~/.cargo/bin/pdrive waybar",
+  "return-type": "json",
+  "restart-interval": 5,
+  "format": "{icon} {text}",
+  // Plain Unicode, readable without a Nerd Font; replace with any glyphs.
+  "format-icons": {
+    "up_to_date": "✓",
+    "syncing": "⟳",
+    "paused": "⏸",
+    "offline": "✗",
+    "attention": "⚠",
+    "error": "⚠",
+    "stopped": "·"
+  },
+  // Left click: the full status as a notification; right click: pause, middle click: resume.
+  "on-click": "notify-send pdrive \"$(~/.cargo/bin/pdrive status)\"",
+  "on-click-right": "~/.cargo/bin/pdrive pause",
+  "on-click-middle": "~/.cargo/bin/pdrive resume"
+}

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    self, Client, ConnectError, ExclusionsView, FileView, Reply, Request, StatusView,
+    self, Client, ConnectError, ExclusionsView, FileView, Reply, Request, StatusState, StatusView,
 };
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::state::{OpenStateError, StateDb};
@@ -60,10 +60,10 @@ fn unexpected(reply: &Reply) -> String {
 }
 
 /// `pdrive status` as text: the headline, then why it is offline, then the problems of the last
-/// run, indented.
-fn render_status(view: &StatusView) -> String {
+/// run, indented. Also the waybar module's tooltip.
+pub(crate) fn render_status(view: &StatusView) -> String {
     let mut lines = vec![view.text.clone()];
-    if view.state == "offline"
+    if view.state == StatusState::Offline
         && let Some(reason) = &view.reason
     {
         lines.push(format!("  {reason}"));
@@ -619,9 +619,9 @@ mod tests {
     use super::*;
     use crate::ipc::ProblemView;
 
-    fn view(state: &str, text: &str, reason: Option<&str>, problems: usize) -> StatusView {
+    fn view(state: StatusState, text: &str, reason: Option<&str>, problems: usize) -> StatusView {
         StatusView {
-            state: state.to_owned(),
+            state,
             text: text.to_owned(),
             reason: reason.map(str::to_owned),
             syncing: 0,
@@ -638,22 +638,42 @@ mod tests {
     #[test]
     fn the_status_is_its_headline_then_its_details() {
         assert_eq!(
-            render_status(&view("up_to_date", "Up to date", None, 0)),
+            render_status(&view(StatusState::UpToDate, "Up to date", None, 0)),
             "Up to date"
         );
         assert_eq!(
-            render_status(&view("offline", "Offline", Some("connection refused"), 0)),
+            render_status(&view(
+                StatusState::Offline,
+                "Offline",
+                Some("connection refused"),
+                0
+            )),
             "Offline\n  connection refused"
         );
         assert_eq!(
-            render_status(&view("error", "Error: disk full", Some("disk full"), 0)),
+            render_status(&view(
+                StatusState::Error,
+                "Error: disk full",
+                Some("disk full"),
+                0
+            )),
             "Error: disk full"
         );
         assert_eq!(
-            render_status(&view("incomplete", "Synced, except 2 problems", None, 2)),
+            render_status(&view(
+                StatusState::Incomplete,
+                "Synced, except 2 problems",
+                None,
+                2
+            )),
             "Synced, except 2 problems\n  f0: unsyncable (why)\n  f1: unsyncable (why)"
         );
-        let many = render_status(&view("incomplete", "Synced, except 12 problems", None, 12));
+        let many = render_status(&view(
+            StatusState::Incomplete,
+            "Synced, except 12 problems",
+            None,
+            12,
+        ));
         assert_eq!(many.lines().count(), 12);
         assert!(many.ends_with("  … and 2 more (pdrive status --json lists them all)"));
     }

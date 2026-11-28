@@ -40,6 +40,7 @@ pub mod remote;
 pub mod secret_store;
 pub mod state;
 pub mod sync;
+mod waybar;
 use local::PartFile;
 use local::fs::{DiskFs, OpenDiskFsError};
 use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootProblem};
@@ -271,6 +272,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<ExcludeAction>,
     },
+    /// The status for a waybar custom module (`"return-type": "json"`): one JSON line now, then
+    /// one at each change, until waybar goes away. While the daemon is not running: `stopped`,
+    /// tried again every 5 seconds. See packaging/waybar-module.jsonc.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Waybar,
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
     /// /proton-drive-linux-tests.
@@ -446,6 +452,16 @@ pub fn run(
         Command::Start => cli::start(environment, stdout, stderr),
         Command::Stop => cli::stop(environment, stdout, stderr),
         Command::Reset => cli::reset(environment, stdout, stderr),
+        // The lines go to `stdout`; waybar's leaving is seen on the process's own standard
+        // output, which `stdout` is in the binary.
+        Command::Waybar => {
+            let process_stdout = std::io::stdout();
+            waybar::run(
+                environment,
+                stdout,
+                std::os::fd::AsFd::as_fd(&process_stdout),
+            )
+        }
         Command::Exclude { action } => match action.unwrap_or(ExcludeAction::List) {
             ExcludeAction::List => {
                 cli::exclude(cli::ExcludeCommand::List, &[], environment, stdout, stderr)

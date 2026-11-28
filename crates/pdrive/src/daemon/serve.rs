@@ -24,7 +24,9 @@ use pdrive_engine::status::{
 use pdrive_engine::{LocalPath, NodeName, RESERVED_ROOT_NAME};
 
 use super::{ExclusionChange, Log, Message};
-use crate::ipc::{self, ExclusionsView, FileView, ProblemView, Reply, Request, StatusView};
+use crate::ipc::{
+    self, ExclusionsView, FileView, ProblemView, Reply, Request, StatusState, StatusView,
+};
 use crate::state::StateReader;
 
 /// A problem of the last run, as shown.
@@ -105,7 +107,7 @@ impl Snapshot {
             _ => None,
         };
         StatusView {
-            state: headline.kind().to_owned(),
+            state: StatusState::of(&headline),
             text: headline.to_string(),
             reason,
             syncing: self.pending(),
@@ -575,7 +577,7 @@ mod tests {
         assert!(snapshot.is_pending(Some(&path("b.txt"))));
         assert!(!snapshot.is_pending(Some(&path("c.txt"))));
         snapshot.paused = true;
-        assert_eq!(snapshot.view().state, "paused");
+        assert_eq!(snapshot.view().state, StatusState::Paused);
         assert_eq!(snapshot.view().syncing, 4);
     }
 }

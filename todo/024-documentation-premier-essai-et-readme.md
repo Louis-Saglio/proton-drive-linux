@@ -75,3 +75,15 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
 - Le verrou de session est `~/.local/state/pdrive/session.lock` (vide, 0600). Un fichier vide à cet
   endroit a été créé par erreur par un test le 28/11 (corrigé : les tests du binaire n'ont plus
   accès au vrai `HOME`) ; il est inoffensif et c'est de toute façon celui que pdrive utilisera.
+
+## Hérité du ticket 021
+
+- Le README doit renvoyer à `packaging/waybar-module.jsonc` (bloc `custom/pdrive` à coller dans la
+  configuration de waybar, puis `custom/pdrive` dans une liste `modules-*`, puis `pkill -SIGUSR2
+  waybar`) ; le fichier commente lui-même les classes CSS (`attention` + `waiting`/`incomplete`,
+  etc.). Le ticket 021 l'a laissé faute de README.
+- Étape 4 de `docs/premier-essai.md` : waybar n'était pas trouvé sur la machine de développement
+  (`missing_tools.md`) et Omarchy pourrait avoir une autre barre : à vérifier par Louis. Le module
+  n'a jamais tourné sous un vrai waybar ; sa sortie est testée ligne à ligne. Points à regarder la
+  première fois : `~/.cargo/bin/pdrive` est bien le chemin installé, l'infobulle s'affiche sur
+  plusieurs lignes, les icônes Unicode s'affichent avec la police de la barre.

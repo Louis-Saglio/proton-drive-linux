@@ -48,7 +48,7 @@ use pdrive_proton::drive::{
 };
 use pdrive_proton::session::RequestError;
 
-use crate::ipc::ExclusionsView;
+use crate::ipc::{ExclusionsView, StatusState};
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::local::watch::{self, Coverage, WatchSignal};
 use crate::remote::{EventPage, EventsError, RemoteDrive};
@@ -114,14 +114,14 @@ fn log_status(headline: &Headline) {
 }
 
 /// What a headline is, for the log: its state and its reason, not its count.
-fn headline_key(headline: &Headline) -> (&'static str, Option<String>) {
+fn headline_key(headline: &Headline) -> (StatusState, Option<String>) {
     let reason = match headline {
         Headline::Offline(reason) | Headline::NeedsAttention(reason) | Headline::Error(reason) => {
             Some(reason.clone())
         }
         _ => None,
     };
-    (headline.kind(), reason)
+    (StatusState::of(headline), reason)
 }
 
 /// What `pdrive exclude` changes.
@@ -404,7 +404,7 @@ struct Control {
     /// Raised by the socket for a request that waits for the end of the run in progress.
     hold: Arc<AtomicBool>,
     /// The state and reason of the last status logged.
-    logged: (&'static str, Option<String>),
+    logged: (StatusState, Option<String>),
     /// The problems logged by the last run: a problem is logged when it appears, not at every
     /// run.
     reported: HashSet<String>,

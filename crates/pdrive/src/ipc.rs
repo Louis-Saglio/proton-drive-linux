@@ -16,6 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
+use pdrive_engine::status::Headline;
 use serde::{Deserialize, Serialize};
 
 /// A line longer than this is not one of ours: the connection is closed.
@@ -78,12 +79,46 @@ pub struct ProblemView {
     pub problem: String,
 }
 
+/// The daemon's state, by name: what `pdrive status --json` and the waybar module tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusState {
+    NotRunning,
+    Starting,
+    UpToDate,
+    Syncing,
+    Paused,
+    Offline,
+    /// Deletions held until the user confirms them.
+    Waiting,
+    /// Synced, except what the last run could not sync.
+    Incomplete,
+    Attention,
+    Error,
+}
+
+impl StatusState {
+    #[must_use]
+    pub fn of(headline: &Headline) -> Self {
+        match headline {
+            Headline::NotRunning => Self::NotRunning,
+            Headline::Starting => Self::Starting,
+            Headline::UpToDate => Self::UpToDate,
+            Headline::Syncing(_) => Self::Syncing,
+            Headline::Paused => Self::Paused,
+            Headline::Offline(_) => Self::Offline,
+            Headline::WaitingForConfirmation(_) => Self::Waiting,
+            Headline::Incomplete(_) => Self::Incomplete,
+            Headline::NeedsAttention(_) => Self::Attention,
+            Headline::Error(_) => Self::Error,
+        }
+    }
+}
+
 /// `pdrive status`, and `pdrive status --json` as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusView {
-    /// `up_to_date`, `syncing`, `paused`, `offline`, `waiting`, `incomplete`, `attention`,
-    /// `error`, `starting`, `not_running`.
-    pub state: String,
+    pub state: StatusState,
     /// The headline: `Up to date`, `Syncing 3 files`…
     pub text: String,
     /// Why it is offline, needs attention or failed.
@@ -98,9 +133,9 @@ pub struct StatusView {
 impl StatusView {
     #[must_use]
     pub fn not_running() -> Self {
-        let headline = pdrive_engine::status::Headline::NotRunning;
+        let headline = Headline::NotRunning;
         Self {
-            state: headline.kind().to_owned(),
+            state: StatusState::of(&headline),
             text: headline.to_string(),
             reason: None,
             syncing: 0,
@@ -391,6 +426,20 @@ impl Client {
         self.send(request)?;
         self.receive()
     }
+
+    /// Whether a reply was already read from the socket but not yet received: polling the socket
+    /// would not announce it.
+    #[must_use]
+    pub fn has_buffered(&self) -> bool {
+        !self.reader.buffer().is_empty()
+    }
+}
+
+/// The socket, to wait for the daemon's next line along with something else (`pdrive waybar`).
+impl std::os::fd::AsFd for Client {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.reader.get_ref().as_fd()
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +533,31 @@ mod tests {
         drop(client);
         assert_eq!(remove_socket(&socket).unwrap(), SocketFile::Removed);
         assert_eq!(remove_socket(&socket).unwrap(), SocketFile::Absent);
+    }
+
+    #[test]
+    fn the_states_keep_their_names_on_the_wire() {
+        let named = [
+            (Headline::NotRunning, "not_running"),
+            (Headline::Starting, "starting"),
+            (Headline::UpToDate, "up_to_date"),
+            (Headline::Syncing(3), "syncing"),
+            (Headline::Paused, "paused"),
+            (Headline::Offline("timed out".to_owned()), "offline"),
+            (Headline::WaitingForConfirmation(2), "waiting"),
+            (Headline::Incomplete(1), "incomplete"),
+            (
+                Headline::NeedsAttention("signed out".to_owned()),
+                "attention",
+            ),
+            (Headline::Error("disk full".to_owned()), "error"),
+        ];
+        for (headline, name) in named {
+            let state = StatusState::of(&headline);
+            let quoted = serde_json::to_string(name).unwrap();
+            assert_eq!(serde_json::to_string(&state).unwrap(), quoted);
+            assert_eq!(serde_json::from_str::<StatusState>(&quoted).unwrap(), state);
+        }
     }
 
     #[test]
