@@ -126,8 +126,23 @@ plus tard, `SignedOut` = tout arrêter), `remote/proton.rs` (adaptateur sur `Dri
 `remote/memory.rs` (`MemoryDrive`, double de test aux règles de Proton qui comptent : noms uniques
 parmi les enfants actifs, révision seulement sur l'active, corbeille qui garde, enfants d'un
 dossier à la corbeille restés actifs dessous, toutes les révisions gardées ; pannes
-`fail_next_write`, `lose_next_answer`), `sync/` (orchestrateur, § 9 ; `sync/mirror.rs`, miroir
-pur d'un listing complet, § 7.2), `local_time.rs` (heure locale, § 8.3).
+`fail_next_write`, `lose_next_answer`), `sync/` (orchestrateur, § 9), `local_time.rs` (heure
+locale, § 8.3).
+
+Revu au ticket 015 : le port ne liste plus le dossier synchronisé en entier. Il lit la racine
+(`observe_root`, garde de racine), le flux d'événements du volume (`latest_event`,
+`events_since` → `EventPage::{Events, Refresh}`, erreurs `CursorRefused` 2061 et
+`VolumeUnavailable` 2501), les nœuds par ID, déchiffrés sous la racine synchronisée seulement
+(`read_nodes`), leur place en clair (`read_placements`), les enfants d'un dossier par IDs
+(`list_children`), et dit de combien une relecture peut retarder sur une écriture
+(`read_delay` : 3 s contre Proton, 0 contre le faux serveur, qui n'a pas de réplicas). Les
+décisions sont dans `pdrive-engine` (`remote_decision.rs`, § 6.6) ; leur orchestration dans
+`sync/remote_mirror.rs` (§ 7.2). `MemoryDrive` est devenu un volume : un « Mes fichiers » au-dessus
+de la racine synchronisée, des nœuds ailleurs, le flux d'événements tel que Proton l'écrit (un
+événement par lien, aucun pour les descendants, IDs opaques non ordonnés) et ses pannes (pages
+courtes, répétées, inversées ; curseur oublié, refusé ; flux inaccessible, muet, `More` sans
+avance ; relectures en échec ou en retard, par nombre ou par durée ; changements sans
+événement).
 
 Architecture hexagonale : le moteur est un ensemble de **fonctions pures**
 (`(état synchronisé, observation locale, miroir distant) → plan`). L'orchestrateur de `pdrive`
@@ -559,6 +574,18 @@ Calqué sur le SDK (notes 02, 03, 10) :
   listé après un envoi de révision par ce client, pour qu'une corbeille plus loin dans le plan
   compare la bonne révision) ; `AuthenticatedClient::is_signed_out` (session morte, quel que soit
   le type d'erreur qui l'a portée : l'orchestrateur arrête tout).
+- Posé au ticket 015 : `events.rs` — `latest_event(client, volume) -> EventId` et
+  `events_since(client, volume, curseur) -> EventPage::{Events { events, next, pagination },
+  Refresh { latest }}` (v2 : type et `LinkID` seuls ; `More`/`Refresh` lus en booléens ou en
+  0/1 ; un événement au `LinkID` illisible reste dans la page, sans lien, pour ne jamais faire
+  refuser la page entière — un curseur bloqué pour toujours) ; erreurs `CursorRefused` (2061),
+  `VolumeUnavailable` (2501 hors HTTP 404 ; un 404 nu reste une erreur ordinaire) ; `EventId`
+  (identifiant opaque, jamais comparé que pour l'égalité) ; routes ajoutées à la liste blanche
+  (`GET drive/volumes/{id}/events/latest`, `GET drive/v2/volumes/{id}/events/{id}`, lectures).
+  Dans `drive.rs` : `list_children(client, volume, dossier)` (IDs des enfants, toutes les pages,
+  sans clé ; `list_folder` s'appuie dessus) et `read_nodes(client, compte, my_files, ids,
+  clé_du_parent)` → `NodeRead::{Decoded, Locked(LockedNode { parent, kind, state, revision })}` :
+  déchiffré seulement quand l'appelant donne la clé du parent. `ApiBase::target()`.
 - Événements : § 7.2.
 
 Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
@@ -598,10 +625,16 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
   ligne effacée entre-temps ne peut pas en désigner une autre). Device, inode et tailles (`u64`)
   sont stockés bit pour bit dans des entiers signés.
 - Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
-  `intent_local`, `intent_remote`), `audit` au ticket 013, `retry` au ticket 014
-  (`SCHEMA_VERSION` = 3). Les autres arrivent avec le ticket qui les remplit, en incrémentant
-  `SCHEMA_VERSION` : `remote_dirty` et `folder_scan` (015), `exclusion` (019) — leur forme
-  dépend de décisions de ces tickets.
+  `intent_local`, `intent_remote`), `audit` au ticket 013, `retry` au ticket 014, `remote_dirty`
+  et `folder_scan` au ticket 015 (`SCHEMA_VERSION` = 4). `exclusion` arrive avec le ticket 019.
+- `remote_dirty` (ticket 015) : `link_id`, `reason` (`verify` < `deleted` < `enumerated` <
+  `created` < `updated` : deux marques se fondent dans la plus forte), `first_seen_at` (la
+  patience de 15 min compte d'ici), `not_before` (relance et recul, qu'une nouvelle marque avance),
+  `read_after` (plancher du délai de relecture, qui ne recule jamais), `attempts`, `absent_since`
+  (première relecture qui n'a pas trouvé un nœud connu). Pas d'indices de l'événement (parent,
+  corbeille) : seul l'état relu décide. `mark_dirty` fusionne dans la transaction (fonction
+  `mark` du moteur). `folder_scan` : `link_id`, `depth` (`shallow`/`deep`, le plus profond
+  l'emporte). `prune_gone_mirror_nodes` efface les verdicts qu'aucune ligne `synced` ne nomme.
 - `retry` (ticket 014) : `subject` (clé texte stable d'un cycle à l'autre, le plan n'ayant pas
   d'identité : `synced:<id>` pour une ligne, `local:<chemin>` pour un nœud local pas encore
   synchronisé, `remote:<lien>` pour un nœud distant), `path` (affichage), `attempts`,
@@ -609,7 +642,6 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
   `retry_delay_seconds`), `last_error`. `record_failure` / `clear_failure` (dans la transaction
   du succès) / `load_failures`. Le démon (017) s'en servira pour l'échéance ; `sync --once` ne
   réessaie pas dans la même exécution ce qui a échoué, mais réessaie à l'exécution suivante.
-- `replace_mirror` (ticket 014) : le miroir entier remplacé par ce qu'un listing complet dit.
 - `audit` (ticket 013) : `at` (secondes Unix), `event` (`trashed_locally` avec sa place dans la
   corbeille XDG, `trashed_remotely`, `conflict_copy` avec le chemin de la copie), `subject` (le
   chemin relatif à la racine, en octets : un reste de `.pdrive/tmp/` peut avoir un nom non
@@ -623,9 +655,9 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
 | --- | --- |
 | `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
 | `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). L'identité locale est unique entre dossiers, et un dossier ne partage la sienne avec aucun fichier ; deux fichiers peuvent la partager (les liens d'un fichier à liens multiples, synchronisés par chemin, une ligne chacun : ticket 011) — pas d'index `UNIQUE` sur `(dev, ino)`. |
-| `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `presence` (`active`, ou le verdict qui l'en a sorti : `trashed`, `left_scope`, `confirmed_absent` — la preuve `RemoteGone` du moteur, gardée tant qu'une ligne `synced` nomme le nœud), `name` (le nom déchiffré tel quel, même inapplicable ; `NULL` = indéchiffrable), pour un dossier `listing` (`complete`/`unknown` + raison), pour un fichier `revision_id`, `previous_revision_id`, `size`, `sha1` (absents sans xattr), `seen_generation`, `absent_strikes`. Aucun chemin stocké. `state::remote_observation(racine, miroir)` en fait l'observation du moteur (fonction pure). |
+| `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `presence` (`active` ; `pending` : sous un dossier qui a reçu un verdict, pas encore relu — ni présent ni parti, le moteur le gèle ; ou le verdict qui l'en a sorti : `trashed`, `left_scope`, `confirmed_absent` — la preuve `RemoteGone` du moteur, gardée tant qu'une ligne `synced` nomme le nœud), `name` (le nom déchiffré tel quel, même inapplicable ; `NULL` = indéchiffrable), pour un dossier `listing` (`complete`/`unknown` + raison ; un dossier qui vient d'apparaître est `unknown` tant que ses enfants n'ont pas été listés), pour un fichier `revision_id`, `previous_revision_id`, `size`, `sha1` (absents sans xattr), `seen_generation`. Aucun chemin stocké. Les types (`MirrorNode`…) sont ceux du moteur (`remote_decision`). `state::remote_observation(racine, miroir)` en fait l'observation du moteur (fonction pure). |
 | `volume_state` | curseur d'événements (`NULL` avant l'amorçage), mode (`Bootstrap`/`Steady`/`Resync`, le `RemoteMode` du moteur ; un arrêt est un état du démon, pas du miroir), génération. |
-| `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). Ticket 015. |
+| `remote_dirty`, `folder_scan` | nœuds distants à relire par ID et dossiers à examiner (note 10 § 10.2, ticket 015), écrits dans la même transaction que ce qui les a marqués (curseur compris). |
 | `intent` | journal des effets de bord en cours (§ 9) : la sorte d'action (`upload`, …, `conflict_copy`), les chemins locaux à rescanner (`intent_local`, ordonnés) et les liens distants à relire (`intent_remote`, complétés par `add_intent_link` dès qu'un lien est connu, le brouillon d'un envoi) ; pour un renommage en copie de conflit, le chemin de la copie, l'identité attendue et la ligne mise de côté (pas une clé étrangère : la ligne peut avoir disparu à la reprise). |
 | `exclusion` | dossiers exclus (synchronisation sélective) : `link_id`, chemin, état (`Active`, `RemovingLocal`). |
 | `retry` | échecs par élément : tentatives, prochaine échéance, dernière erreur. |
@@ -839,9 +871,37 @@ Sémantique Dropbox : un dossier exclu reste dans le nuage et quitte le disque.
 
 ### 6.6 Décisions sur les événements distants
 
-Fonction pure `decide(miroir[id], nœud relu, ascendance, opération propre en cours) -> Décision`,
-table complète dans la note 10 § 10.4 (apparu, restauré, déplacé, contenu modifié, corbeille, sortie
-de périmètre, lecture périmée → replanifier, brouillon → replanifier, indéchiffrable → quarantaine).
+Fonction pure `decide(marque, miroir[id], nœud relu, périmètre, maintenant, génération) ->
+Décision`, table de la note 10 § 10.4 (apparu, restauré, déplacé, contenu modifié, corbeille, sortie
+de périmètre, lecture périmée → replanifier, brouillon → replanifier, indéchiffrable → gardé tel
+quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), avec :
+
+- **les types du miroir** (`MirrorNode`, `MirrorKind`, `MirrorPresence` dont `Pending`,
+  `Generation`, `UnixSeconds`), que la base stocke ;
+- `ingest(page)` : une marque par lien nommé (type inconnu compris : relire est toujours sûr) ; un
+  type connu sans lien perd l'attribution (`Attribution::Lost` → `Resync`) ; un type inconnu sans
+  lien est ignoré ;
+- `mark(ligne?, lien, raison, maintenant, read_after)` : fusion idempotente (S6) ; la raison la plus
+  forte, la première absence et la patience gardées ; le recul avancé par toute nouvelle marque ; le
+  plancher `read_after` ne recule jamais (une vérification n'anticipe pas la relecture qu'un
+  événement attend) ;
+- `ancestry(parent, racine, miroir, placements frais)` : remonte les parents, les lectures fraîches
+  d'abord (un ancêtre relu à la corbeille l'emporte sur le miroir), le miroir sinon ; rend
+  `Inside`, `UnderTrash`, `Outside`, `MissingAncestors` (dans le périmètre sous des dossiers que le
+  miroir ne connaît pas : à relire d'abord, pour qu'aucun nœud ne pende sans parent), `Unsettled`
+  (contradiction, cycle, plus de 64 niveaux) ou demande la place d'un ancêtre inconnu ;
+- `decide` : absent et connu → `AbsentOnce` puis, à 30 s au moins, `Gone(ConfirmedAbsent)` ;
+  absent et inconnu → relu pendant 15 min (30 s, puis doublé) si un événement l'annonçait, sinon
+  rien ; brouillon → même patience ; corbeille, sous un dossier à la corbeille ou hors périmètre
+  et connu → `Gone(Trashed | LeftScope)` ; dans le périmètre et nouveau ou revenu d'un verdict →
+  `Upsert` (dossier : contenu `Unknown` jusqu'à son examen `Deep`) ; connu et différent →
+  `Upsert` (révision précédente gardée), sauf la révision d'avant relue (lecture périmée, S9 :
+  relu pendant la patience) ; identique → `Seen` (l'écho, S8 ; un dossier mis à jour par un
+  événement est examiné `Shallow`). Un nom indéchiffrable entre dans le miroir comme tel : le
+  moteur gèle le nœud et le signale (« quarantaine », S12), rien n'est supprimé ;
+- `examine(dossier, IDs listés, miroir)` : nouveaux (à relire), manquants (à vérifier par ID,
+  jamais retirés : S3), vus, sous-dossiers vus (examen `Deep`) ; `descendants` : ce qu'un verdict
+  sur un dossier atteint.
 
 ### 6.7 Garde-fous (purs, testés comme tels)
 
@@ -921,32 +981,67 @@ de périmètre, lecture périmée → replanifier, brouillon → replanifier, in
 
 ### 7.2 Distante
 
-Algorithme de la note 10 § 10 : ingestion des pages d'événements (`events/{cursor}`) toutes les
-30 s ±20 % → marques « à relire » et curseur **dans la même transaction** ; relecture par lots par ID ;
-décision pure (§ 6.6) ; examen de dossier (listing) seulement pour un dossier apparu, restauré ou mis
-à jour, et à l'amorçage. Amorçage : lire `events/latest` **avant** de lister l'arbre. `Refresh` :
-avancer le curseur, revérifier tout le miroir, aucune suppression avant le repos. Aucune suppression
-ne naît d'une absence dans un listing. Panne du flux : on attend et on réessaie (pas de parcours de
-repli).
+Algorithme de la note 10 § 10, mis en œuvre au ticket 015 (`crates/pdrive/src/sync/remote_mirror.rs`,
+appelé au début de chaque cycle, après la garde de racine) :
 
-**Avant les événements (ticket 014, `sync --once`)** : à chaque cycle, un **listing complet** du
-dossier synchronisé (tout ou rien : un dossier en échec fait échouer l'observation, jamais un
-listing partiel ; dossier dont la clé ne s'ouvre pas → `Unknown`, nœud indéchiffrable ou à clé
-illisible → `Undecryptable`, brouillons ignorés), l'état de la racine relu par ID (garde de
-racine), puis chaque nœud de `synced` absent du listing **relu par ID**, avec ses parents en
-remontant tant que la chaîne ne revient pas dans l'arbre listé (`sync/mirror.rs`, pur) : à la
-corbeille, ou sous un nœud à la corbeille (sur Proton les enfants d'un dossier mis à la corbeille
-restent actifs sous lui) → verdict `Trashed`, gardé dans le miroir ; tout le reste (sorti du
-périmètre, absent de la relecture, revenu dans l'arbre listé entre-temps, brouillon) → aucun
-verdict : le moteur gèle le nœud, et les événements (015) trancheront. Le miroir est remplacé
-entier (`replace_mirror`) et le mode enregistré `Steady` : un listing complet avec relecture de
-chaque absence est la vue la plus sûre possible sans événements, d'où des suppressions locales
-permises (vers la corbeille XDG).
+1. **Amorçage** : sans curseur, `events/latest` est lu et enregistré (mode `Bootstrap`, génération
+   + 1) avec un examen `Deep` de la racine, **avant** tout listing (S2).
+2. **Ingestion** : chaque page d'événements devient des marques `remote_dirty`, **dans la même
+   transaction** que le curseur qui la suit (S1), avance à vide comprise. `More` avec un curseur
+   inchangé arrête la lecture (pas de boucle). `Refresh` (ou un curseur refusé en 2061, après
+   relecture de `events/latest`) : curseur au dernier événement, mode `Resync`, génération + 1,
+   examen `Deep` de la racine ; **le miroir n'est jamais vidé** (S13). Une panne (délai, 429, 5xx,
+   réponse illisible) arrête l'exécution sans rien écrire ; `2501` arrête tout
+   (`SyncError::VolumeUnavailable`), sans effet local (S5).
+3. **Travail**, par tours : chaque dossier à examiner (enfants par IDs ; nouveaux à relire,
+   manquants à vérifier, vus marqués vus — et relus aussi pendant un renouvellement, leurs
+   événements étant perdus) puis chaque marque due, relue par lots de 100, les ancêtres inconnus
+   placés en clair ; `decide` pour chacune, dans l'ordre, contre le miroir tel que les décisions
+   précédentes l'ont laissé ; une transaction par lot. Un verdict sur un dossier passe ses
+   descendants en `Pending` avec une marque `Verify` : chacun n'est retiré qu'après sa propre
+   relecture (un nœud sorti du dossier avant la corbeille n'est pas parti). Pendant un
+   renouvellement, un dossier mis à jour (déplacé) est examiné `Deep` lui aussi. Un nœud n'est
+   pas décidé tant qu'un de ses ancêtres a une marque pas encore due (sa place relue pourrait
+   retarder sur le changement de cet ancêtre) ; un nœud au nom indéchiffrable est placé sur les
+   seules lectures fraîches, jamais sur le miroir (un ancêtre peut avoir quitté le dossier).
+4. **Repos** : plus rien à examiner ni de marque due sur un nœud que le miroir suit (actif ou
+   `Pending`) ; un miroir en renouvellement vérifie alors par ID chaque nœud non vu dans la
+   génération, puis passe `Steady`. Les marques de liens que le miroir ne suit pas (création
+   annoncée pas encore lisible, événement ailleurs sur le volume) sont relues pendant la patience
+   et ne retiennent rien. Tant que le mode n'est pas `Steady`, aucune suppression locale n'est
+   exécutée (`hold_deletions`). Les verdicts qu'aucune ligne `synced` ne nomme sont effacés.
 
-L'écho de nos propres écritures est absorbé par comparaison d'état : chaque opération propre est
-inscrite (`intent`) avec le `link_id` dès qu'il est connu, la relecture d'un nœud est différée tant
-qu'une opération le concerne, et le résultat est écrit dans le miroir et dans `synced` dans la même
-transaction que la clôture de l'intention.
+**Délai de relecture** (trouvé par le test de modèle) : une relecture par ID peut retarder sur une
+écriture que le flux décrit déjà (réplicas, note 10 § 8.2, I6) ; une lecture périmée identique au
+miroir cacherait le changement pour toujours. Une marque d'événement n'est donc pas relue avant
+`read_delay` (3 s contre Proton) ; pendant un renouvellement, **rien** n'est relu avant ce délai
+compté depuis la mise en place du curseur (aucun événement ne corrigerait une lecture périmée d'un
+changement antérieur). `sync --once` attend ces quelques secondes (`Clock::wait_until`) plutôt que
+de les laisser à l'exécution suivante ; les relances plus longues (absence à confirmer, patience)
+restent pour la suivante, et la sortie le dit (`N change(s) in Proton Drive are still being
+checked`, issue `Incomplete`).
+
+**Écho** de nos propres écritures : chaque écriture distante enregistre son résultat dans le miroir
+dans la transaction qui clôt son intention (envoi, révision, dossier créé, déplacement ; une mise à
+la corbeille retire du miroir tout le sous-arbre) ; son événement relu donne `Seen`. Un seul
+écrivain (`sync --once` est séquentiel : l'ingestion n'a jamais lieu pendant un effet) : la table
+`own_op` de la note n'est pas nécessaire, l'intention suffit. Un effet replanifié ou en échec marque
+ses liens à relire, et le lien qui tient un nom refusé en 2500 aussi : le cycle suivant relit au lieu
+de se fier au miroir. L'arrêt brutal pendant une création de dossier (l'événement arrive avant la
+réponse) se résout par fusion création/création (§ 6.3) : adoption, pas de doublon.
+
+**Adaptateur Proton** : il garde chaque nœud déchiffré (clé de dossier comprise) ; un nœud relu dont
+le parent n'est pas encore déverrouillé fait remonter sa chaîne de parents **en clair** jusqu'à un
+dossier connu : s'il atteint la racine synchronisée, la chaîne est déchiffrée vers le bas ; sinon
+(nœud ailleurs sur le volume) rien n'est déchiffré, seuls sa place et son état servent. Une écriture
+sur un nœud que ce processus n'a pas encore lu le relit et le déchiffre à la demande.
+
+**Limites connues** : la vérification périodique facultative de la note (§ 10.6) n'est pas faite ;
+la garde d'identité du volume au démarrage est celle de la racine (§ 6.7), sans état `Stopped`
+persisté (un arrêt est un état du démon, ticket 017) ; une page bloquée (`More` sans avance) remet
+la lecture des événements à l'exécution suivante, et les marques laissées par une exécution
+précédente sont alors relues sans le délai de relecture (une lecture périmée est corrigée par ces
+événements à l'exécution suivante).
 
 ---
 
@@ -1121,8 +1216,10 @@ Posé au ticket 014 (`crates/pdrive/src/sync/mod.rs`) :
   transaction) restait un « nouveau fichier » au SHA-1 inconnu, que le moteur ne pouvait pas
   reconnaître comme le contenu distant (§ 6.2, appariement par place et contenu) : il en faisait
   une copie de conflit, la version distante se retrouvait deux fois. Puis `prune_audit`.
-- Les relectures « par ID » de la reprise sont celles de chaque cycle (§ 7.2) : tant que le miroir
-  est un listing complet, rien d'autre à relire.
+- Ticket 015 : les liens distants des intentions restantes sont marqués à relire par ID
+  (`remote_dirty`, `verify`) dans la transaction qui les clôt ; le miroir les tranche au premier
+  cycle. Les transactions du miroir ont leurs propres frontières de crash
+  (`Boundary::BeforeMirrorWrite`, `AfterMirrorWrite`), que l'injection de crash parcourt aussi.
 
 ---
 
@@ -1323,6 +1420,16 @@ vers la corbeille XDG (relecture par ID d'un nœud à la corbeille), suppression
 corbeille Proton. 37 s, aucun écart, aucun CAPTCHA. L'essai complet avec événements reste le
 ticket 016.
 
+Ticket 015 (28/11, même test, une fois) : le même scénario, la synchronisation passant désormais
+par le flux d'événements, **réussi** dans `sync-20261128T080556Z/` (remis à la corbeille) :
+`events/latest` et `drive/v2/volumes/{id}/events/{id}` acceptés avec notre `x-pm-appversion`
+(incertitude 11 de la note 10 levée), amorçage puis examen de la racine, écho de nos quatre envois
+absorbé (la deuxième exécution ne fait rien, 4,4 s), révision envoyée par un autre client et mise
+à la corbeille vues **dès la première exécution** qui a suivi (12,5 s, délais de relecture de 3 s
+compris : les événements étaient déjà dans le flux), suppression locale vers la corbeille
+Proton. 69,6 s en tout (première exécution 19 s), aucun écart, aucun CAPTCHA, aucun jeton dans
+une sortie.
+
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
 téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
@@ -1469,7 +1576,24 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    puis confirmées. Les changements « d'ailleurs » passent par les commandes de diagnostic du
    binaire ; l'arbre distant est relu **sans pdrive**, en déchiffrant l'état du faux serveur avec
    `proton-rpgp` seul (`inspect_node`, `inspect_file`). Aucune sortie ne contient un jeton.
-7. **Essais réels** (§ 14), hors gate.
+7. **Événements distants** (ticket 015) : `crates/engine/tests/remote_decision.rs` (la table de
+   décision ligne à ligne, ingestion, fusion des marques, ascendance, examen) ;
+   `crates/proton/tests/events.rs` (flux du faux serveur : formes, pages, `Refresh`, 2061, 2501,
+   404 nu, doublons, désordre, relecture déchiffrée seulement sous les dossiers donnés) ;
+   `crates/pdrive/tests/remote_events.rs` (les scénarios T1–T24 de la note 10 § 10.11 sur
+   `MemoryDrive`, la vraie base et `sync_once`) ; `crates/pdrive/tests/remote_events_model.rs`
+   (test de modèle : historiques distants aléatoires — créer, éditer, renommer, déplacer dedans,
+   dehors, vers l'intérieur, corbeille, restauration, suppression définitive, changements sans
+   événement — sous pannes aléatoires — pages répétées, inversées, courtes, flux en échec, curseur
+   refusé ou oublié, avance à vide, relectures en échec ou en retard jusqu'à 3 s, crash aux
+   transactions du miroir — ; au repos : S7 (miroir = arbre du serveur restreint au périmètre, et
+   les deux côtés égaux), rien dans la corbeille locale qui n'ait été retiré à distance, S6 (rejeu
+   depuis un ancien curseur sans effet), aucune marque sur un nœud suivi, mode `Steady`). La gate
+   en passe 40 graines ; `PDRIVE_EVENTS_CASES`/`PDRIVE_EVENTS_SEED` règlent une campagne (8 000
+   graines passées au ticket 015, après neuf défauts de l'orchestration trouvés et corrigés). Faux serveur : journal
+   d'événements calculé par différence d'état autour de chaque requête ou changement de test
+   (`fake-proton/src/events.rs`).
+8. **Essais réels** (§ 14), hors gate.
 
 `./gate.sh` : `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`
 (lints du workspace : `pedantic`, interdiction de `unwrap`/`expect`/`panic`/indexation en code de

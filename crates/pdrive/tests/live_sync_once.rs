@@ -20,6 +20,12 @@
 //! exit code and time; every output is checked to hold no token.
 //!
 //! The same scenario runs against the fake server in the gate (`rehearsal_…`) first.
+//!
+//! Since ticket 015 the remote side is read through the volume's event stream: a change made
+//! "elsewhere" reaches pdrive once its event is in the stream, which on the real server may take
+//! a few seconds (note 10 § 5: about 9 s seen by osirison). A sync that must see such a change
+//! is run again (three times at most, 10 s apart) until it does, and the report says after how
+//! long.
 
 #![cfg(test)]
 
@@ -139,6 +145,29 @@ fn succeed(target: &Target<'_>, report: &mut Vec<String>, args: &[&str]) -> Stri
     stdout
 }
 
+/// `sync --once` until its outputs, together, hold every `expected` line: the events of a
+/// change made elsewhere may reach the stream a few seconds after the change. Every run must
+/// succeed.
+fn sync_until(target: &Target<'_>, report: &mut Vec<String>, expected: &[&str]) -> String {
+    let started = Instant::now();
+    let mut printed = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+        printed.push_str(&succeed(target, report, &["sync", "--once"]));
+        if expected.iter().all(|line| printed.contains(line)) {
+            report.push(format!(
+                "  (seen after {} run(s), {:.1} s)",
+                attempt + 1,
+                started.elapsed().as_secs_f64()
+            ));
+            return printed;
+        }
+    }
+    printed
+}
+
 /// The scenario, in the temporary home of `target`. Returns the report.
 fn scenario(target: &Target<'_>) -> Vec<String> {
     let mut report = Vec::new();
@@ -192,13 +221,14 @@ fn scenario(target: &Target<'_>) -> Vec<String> {
         &mut report,
         &["rm", &format!("{folder}/docs/b.txt")],
     );
-    let third = succeed(target, &mut report, &["sync", "--once"]);
-    for expected in [
+    let expected = [
         "Uploaded a new version of a.txt",
         "Downloaded a new version of docs/c.txt",
         "Moved to the trash: docs/b.txt (deleted in Proton Drive)",
         "Up to date",
-    ] {
+    ];
+    let third = sync_until(target, &mut report, &expected);
+    for expected in expected {
         assert!(third.contains(expected), "STOP (third sync): {third}");
     }
     assert_eq!(

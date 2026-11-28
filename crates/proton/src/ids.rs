@@ -81,6 +81,11 @@ opaque_id!(
     /// One revision of a file's content.
     RevisionId
 );
+opaque_id!(
+    /// A position in a volume's event stream. Opaque and unordered (note 10 § 1.2): two event IDs
+    /// are never compared for anything but equality.
+    EventId
+);
 
 #[cfg(test)]
 mod tests {

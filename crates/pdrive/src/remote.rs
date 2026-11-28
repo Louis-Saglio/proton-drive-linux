@@ -11,6 +11,10 @@
 //! - **errors say what to do**: `Changed` / `NameTaken` / `RevisionChanged` mean "the plan is
 //!   stale, replan from a new observation", `Busy` and `Failed` "try again later", `SignedOut`
 //!   "stop everything".
+//!
+//! What the port reads (ticket 015): the remote side is observed through the volume's event
+//! stream and reads by ID (note 10 § 10), never through a listing whose gaps would read as
+//! deletions — a folder's children listing only says what to read again.
 
 pub mod memory;
 pub mod proton;
@@ -19,44 +23,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use pdrive_engine::guards::RemoteRootObservation;
+use pdrive_engine::remote_decision::{DelaySeconds, Placement, ReadNode, RemoteEvent};
 use pdrive_engine::{FileSize, LinkId, ModificationTime, NodeName, RevisionId, Sha1Digest};
 
-use crate::state::{MirrorKind, MirrorName};
-
-/// A node of the synced folder, as a complete listing shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteEntry {
-    pub link: LinkId,
-    /// The synced root's link for a node directly under it.
-    pub parent: LinkId,
-    pub name: MirrorName,
-    /// A folder is `Complete` when its children are in the same listing.
-    pub kind: MirrorKind,
-}
-
-/// The synced folder, entirely: every active node below the root, nothing else.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteListing {
-    pub root: RemoteRootObservation,
-    pub entries: Vec<RemoteEntry>,
-}
-
-/// Whether a node is in its folder for the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteState {
-    Active,
-    Trashed,
-    /// A file whose first revision was never committed.
-    Draft,
-}
-
-/// A node read by ID: where it is now, whether it is active.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteLinkState {
-    /// `None` for the root of "My files".
-    pub parent: Option<LinkId>,
-    pub state: RemoteState,
-}
+use crate::state::EventCursor;
 
 /// A place in the remote tree: a folder and a name in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +56,30 @@ pub struct Downloaded {
     pub sha1: Sha1Digest,
 }
 
+/// Whether the server has more events after a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pagination {
+    More,
+    Last,
+}
+
+/// One page of the volume's event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventPage {
+    /// The events after the cursor asked from, and the cursor to ask from next (which moves on
+    /// even when `events` is empty).
+    Events {
+        events: Vec<RemoteEvent>,
+        next: EventCursor,
+        pagination: Pagination,
+    },
+    /// The cursor is no longer known to the server: everything is to be checked again, from
+    /// `latest` on.
+    Refresh { latest: EventCursor },
+}
+
 #[derive(Debug, thiserror::Error)]
-pub enum ListError {
+pub enum ObserveRootError {
     #[error("signed out")]
     SignedOut,
     #[error("{0}")]
@@ -95,7 +87,50 @@ pub enum ListError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ReadStatesError {
+pub enum LatestEventError {
+    /// The volume's events are no longer accessible (code 2501): nothing is to be done.
+    #[error("the events of the Proton Drive volume are no longer accessible")]
+    VolumeUnavailable,
+    #[error("signed out")]
+    SignedOut,
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EventsError {
+    /// The server cannot read the cursor (code 2061): as a `Refresh`, from the latest event.
+    #[error("Proton does not recognize the event cursor")]
+    CursorRefused,
+    #[error("the events of the Proton Drive volume are no longer accessible")]
+    VolumeUnavailable,
+    #[error("signed out")]
+    SignedOut,
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadNodesError {
+    #[error("signed out")]
+    SignedOut,
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadPlacementsError {
+    #[error("signed out")]
+    SignedOut,
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ListChildrenError {
+    /// The folder does not exist, or is not an active folder: its own read by ID says more.
+    #[error("the folder is not in Proton Drive any more")]
+    NotFound,
     #[error("signed out")]
     SignedOut,
     #[error("{0}")]
@@ -191,18 +226,36 @@ pub enum TrashError {
     Failed(String),
 }
 
-/// The remote side of the sync, as the orchestrator acts on it. Every write checks, just before
-/// it is sent, that what it acts on is still as the last listing showed it.
+/// The remote side of the sync, as the orchestrator reads and acts on it. Every write checks,
+/// just before it is sent, that what it acts on is still as the mirror showed it.
 pub trait RemoteDrive {
-    /// The whole synced folder as it is now (and the state of the folder itself, for the root
-    /// guard). All or nothing: never a partial listing, whose gaps would read as deletions.
-    fn list(&mut self) -> Result<RemoteListing, ListError>;
+    /// How long a read by ID may lag behind a write the stream already describes: a node an
+    /// event marks is not read sooner.
+    fn read_delay(&self) -> DelaySeconds;
 
-    /// Where each of `links` is now, by ID; a node absent from the answer no longer exists.
-    fn read_states(
+    /// The synced folder itself, read by ID now: for the root guard.
+    fn observe_root(&mut self) -> Result<RemoteRootObservation, ObserveRootError>;
+
+    /// The latest event of the volume: the cursor to keep **before** anything is listed.
+    fn latest_event(&mut self) -> Result<EventCursor, LatestEventError>;
+
+    /// One page of the events after `cursor`.
+    fn events_since(&mut self, cursor: &EventCursor) -> Result<EventPage, EventsError>;
+
+    /// Each of `links` as it is now, by ID, decrypted when it is below the synced folder; a node
+    /// absent from the answer does not exist (any more) or is no longer visible.
+    fn read_nodes(&mut self, links: &[LinkId])
+    -> Result<HashMap<LinkId, ReadNode>, ReadNodesError>;
+
+    /// Where each of `links` is now, by ID, nothing decrypted: to place a node among the
+    /// ancestors of the synced folder.
+    fn read_placements(
         &mut self,
         links: &[LinkId],
-    ) -> Result<HashMap<LinkId, RemoteLinkState>, ReadStatesError>;
+    ) -> Result<HashMap<LinkId, Placement>, ReadPlacementsError>;
+
+    /// The links of every child of `folder` (all or nothing).
+    fn list_children(&mut self, folder: &LinkId) -> Result<Vec<LinkId>, ListChildrenError>;
 
     fn create_folder(&mut self, at: &RemotePlace) -> Result<LinkId, CreateFolderError>;
 

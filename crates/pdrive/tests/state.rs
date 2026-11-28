@@ -11,12 +11,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use pdrive::state::{
-    AUDIT_RETENTION_SECONDS, AbsentStrikes, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent,
-    DATABASE_FILE, EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName,
-    MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, RetrySubject, SCHEMA_VERSION,
-    Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
+    AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, DATABASE_FILE,
+    EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
+    MirrorPresence, OpenStateError, RecordAuditError, RetrySubject, SCHEMA_VERSION, Settings,
+    StateDb, UnixSeconds, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
+use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, InvalidName, LinkId, LocalFileBinding,
     LocalFileState, LocalIdentity, LocalPath, ModificationTime, NodeName, RemoteFile, RemoteGone,
@@ -97,7 +98,6 @@ fn mirror() -> Vec<MirrorNode> {
         kind,
         presence,
         seen_generation: Generation(7),
-        absent_strikes: AbsentStrikes(0),
     };
     vec![
         node(
@@ -175,16 +175,20 @@ fn mirror() -> Vec<MirrorNode> {
             }),
             MirrorPresence::Gone(RemoteGone::LeftScope),
         ),
-        MirrorNode {
-            absent_strikes: AbsentStrikes(2),
-            ..node(
-                "i-absent",
-                "root",
-                MirrorName::Decrypted("vanished".to_owned()),
-                MirrorKind::Folder(Completeness::Complete),
-                MirrorPresence::Gone(RemoteGone::ConfirmedAbsent),
-            )
-        },
+        node(
+            "i-absent",
+            "root",
+            MirrorName::Decrypted("vanished".to_owned()),
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Gone(RemoteGone::ConfirmedAbsent),
+        ),
+        node(
+            "j-pending",
+            "root",
+            MirrorName::Decrypted("unsure".to_owned()),
+            MirrorKind::Folder(Completeness::Complete),
+            MirrorPresence::Pending,
+        ),
     ]
 }
 
@@ -438,7 +442,7 @@ fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
     let transaction = state.begin().unwrap();
     transaction.save_mirror_node(&node).unwrap();
     node.presence = MirrorPresence::Gone(RemoteGone::Trashed);
-    node.absent_strikes = AbsentStrikes(1);
+    node.seen_generation = Generation(8);
     transaction.save_mirror_node(&node).unwrap();
     transaction.commit().unwrap();
     assert_eq!(state.load_mirror().unwrap(), [node.clone()]);
@@ -941,19 +945,116 @@ fn failed_actions_count_up_wait_longer_and_are_forgotten_on_success() {
 }
 
 #[test]
-fn the_mirror_is_replaced_as_a_whole() {
+fn marks_and_examinations_round_trip_merge_and_are_done_one_by_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = StateDb::open(directory.path()).unwrap();
+    let now = UnixSeconds(1_000);
+    let line = DirtyLine {
+        link: link("a"),
+        reason: DirtyReason::Created,
+        first_seen: now,
+        not_before: UnixSeconds(1_030),
+        read_after: UnixSeconds(1_003),
+        attempts: 2,
+        absent_since: Some(UnixSeconds(999)),
+    };
+    let transaction = db.begin().unwrap();
+    transaction.save_dirty(&line).unwrap();
+    transaction
+        .mark_dirty(&link("b"), DirtyReason::Verify, now)
+        .unwrap();
+    // Merged with the line it has: the first absence and the read delay are kept, the backoff
+    // is cut short.
+    transaction
+        .mark_dirty(&link("a"), DirtyReason::Verify, UnixSeconds(1_001))
+        .unwrap();
+    transaction.save_scan(&link("f"), ScanDepth::Deep).unwrap();
+    transaction
+        .save_scan(&link("f"), ScanDepth::Shallow)
+        .unwrap();
+    transaction
+        .save_scan(&link("g"), ScanDepth::Shallow)
+        .unwrap();
+    transaction.commit().unwrap();
+    drop(db);
+
+    let mut db = StateDb::open(directory.path()).unwrap();
+    assert_eq!(
+        db.load_dirty().unwrap(),
+        vec![
+            DirtyLine {
+                not_before: UnixSeconds(1_001),
+                ..line
+            },
+            DirtyLine {
+                link: link("b"),
+                reason: DirtyReason::Verify,
+                first_seen: now,
+                not_before: now,
+                read_after: now,
+                attempts: 0,
+                absent_since: None,
+            },
+        ]
+    );
+    assert_eq!(
+        db.load_scans().unwrap(),
+        vec![
+            (link("f"), ScanDepth::Deep),
+            (link("g"), ScanDepth::Shallow)
+        ]
+    );
+    let transaction = db.begin().unwrap();
+    transaction.delete_dirty(&link("a")).unwrap();
+    transaction.delete_dirty(&link("never-marked")).unwrap();
+    transaction.delete_scan(&link("f")).unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(db.load_dirty().unwrap().len(), 1);
+    assert_eq!(
+        db.load_scans().unwrap(),
+        vec![(link("g"), ScanDepth::Shallow)]
+    );
+}
+
+#[test]
+fn verdicts_no_synced_row_names_are_pruned_and_the_others_kept() {
     let directory = tempfile::tempdir().unwrap();
     let mut db = StateDb::open(directory.path()).unwrap();
     let transaction = db.begin().unwrap();
     for node in mirror() {
         transaction.save_mirror_node(&node).unwrap();
     }
+    transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("kept"),
+            &link("h-left"),
+            &SyncedKind::Folder {
+                local: LocalIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            },
+        )
+        .unwrap();
+    let pruned = transaction.prune_gone_mirror_nodes().unwrap();
     transaction.commit().unwrap();
-    let kept: Vec<MirrorNode> = mirror().into_iter().take(1).collect();
-
-    let transaction = db.begin().unwrap();
-    transaction.replace_mirror(&kept).unwrap();
-    transaction.commit().unwrap();
-
-    assert_eq!(db.load_mirror().unwrap(), kept);
+    let left: Vec<(String, MirrorPresence)> = db
+        .load_mirror()
+        .unwrap()
+        .into_iter()
+        .map(|node| (node.link.0, node.presence))
+        .collect();
+    let gone = mirror()
+        .iter()
+        .filter(|node| matches!(node.presence, MirrorPresence::Gone(_)))
+        .count();
+    assert_eq!(pruned, gone - 1);
+    let kept = link("h-left").0;
+    assert!(
+        left.iter().all(|(link, presence)| *link == kept
+            || matches!(presence, MirrorPresence::Active | MirrorPresence::Pending)),
+        "{left:?}"
+    );
+    assert!(left.iter().any(|(link, _)| *link == kept));
 }

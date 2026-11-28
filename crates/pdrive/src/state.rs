@@ -25,6 +25,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
+use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth, mark};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, InvalidRemoteObservation, LinkId,
     LocalFileBinding, LocalFileState, LocalIdentity, LocalPath, ModificationTime, NodeName,
@@ -38,7 +39,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -98,7 +99,7 @@ CREATE TABLE remote_node (
     parent_link_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
     presence TEXT NOT NULL
-        CHECK (presence IN ('active', 'trashed', 'left_scope', 'confirmed_absent')),
+        CHECK (presence IN ('active', 'pending', 'trashed', 'left_scope', 'confirmed_absent')),
     name TEXT,
     listing TEXT CHECK (listing IN ('complete', 'unknown')),
     listing_unknown_reason TEXT,
@@ -107,7 +108,6 @@ CREATE TABLE remote_node (
     size INTEGER,
     sha1 BLOB CHECK (length(sha1) = 20),
     seen_generation INTEGER NOT NULL CHECK (seen_generation >= 0),
-    absent_strikes INTEGER NOT NULL CHECK (absent_strikes >= 0),
     CHECK (
         (kind = 'folder' AND listing IS NOT NULL
             AND (listing = 'unknown') = (listing_unknown_reason IS NOT NULL)
@@ -124,6 +124,26 @@ CREATE TABLE volume_state (
     mode TEXT NOT NULL CHECK (mode IN ('bootstrap', 'steady', 'resync')),
     generation INTEGER NOT NULL CHECK (generation >= 0)
 ) STRICT;
+
+-- Remote nodes to read again by ID (ticket 015, note 10 § 10.2): marked by an event, a folder's
+-- listing, a verdict on a parent, a Refresh or an interrupted run, in the same transaction as
+-- what marked them.
+CREATE TABLE remote_dirty (
+    link_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL
+        CHECK (reason IN ('verify', 'deleted', 'enumerated', 'created', 'updated')),
+    first_seen_at INTEGER NOT NULL,
+    not_before INTEGER NOT NULL,
+    read_after INTEGER NOT NULL,
+    attempts INTEGER NOT NULL CHECK (attempts >= 0),
+    absent_since INTEGER
+) STRICT, WITHOUT ROWID;
+
+-- Remote folders whose children are to be listed (note 10 § 10.5).
+CREATE TABLE folder_scan (
+    link_id TEXT PRIMARY KEY,
+    depth TEXT NOT NULL CHECK (depth IN ('shallow', 'deep'))
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE intent (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1112,66 +1132,14 @@ impl StateDb {
 // remote_node: the remote mirror
 // =============================================================================================
 
-/// A decrypted remote name, kept as the server gave it even when Linux cannot hold it (to
-/// report it), or the fact that it could not be decrypted (never treated as absent).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MirrorName {
-    Decrypted(String),
-    Undecryptable,
-}
-
-/// Whether the node is in the synced folder, or the verdict that says why it is not anymore.
-/// A gone node stays in the mirror while a `synced` row names it: its verdict is the engine's
-/// proof of a remote deletion (ARCHITECTURE § 6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MirrorPresence {
-    Active,
-    Gone(RemoteGone),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MirrorFile {
-    pub revision: RevisionId,
-    /// The active revision before the last one pdrive saw, to recognize the echo of its own
-    /// revisions (note 10 § 10.7).
-    pub previous_revision: Option<RevisionId>,
-    /// Declared in the revision's extended attributes; unknown without them.
-    pub size: Option<FileSize>,
-    pub sha1: Option<Sha1Digest>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MirrorKind {
-    /// Whether the mirror knows every child of the folder.
-    Folder(Completeness),
-    File(MirrorFile),
-}
-
-/// How many times the mirror's view was renewed (note 10 § 10.2): a node not seen in the
-/// current generation is to be verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Generation(pub u64);
-
-/// How many reads by ID in a row did not find the node (two make `ConfirmedAbsent`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AbsentStrikes(pub u32);
-
-/// One node of the remote mirror. No path: the parent link is the reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MirrorNode {
-    pub link: LinkId,
-    /// The synced root's link for a node directly under it.
-    pub parent: LinkId,
-    pub name: MirrorName,
-    pub kind: MirrorKind,
-    pub presence: MirrorPresence,
-    pub seen_generation: Generation,
-    pub absent_strikes: AbsentStrikes,
-}
+pub use pdrive_engine::remote_decision::{
+    Generation, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence, UnixSeconds,
+};
 
 fn stored_presence(presence: MirrorPresence) -> &'static str {
     match presence {
         MirrorPresence::Active => "active",
+        MirrorPresence::Pending => "pending",
         MirrorPresence::Gone(RemoteGone::Trashed) => "trashed",
         MirrorPresence::Gone(RemoteGone::LeftScope) => "left_scope",
         MirrorPresence::Gone(RemoteGone::ConfirmedAbsent) => "confirmed_absent",
@@ -1210,8 +1178,8 @@ impl StateTransaction<'_> {
             .execute(
                 "INSERT OR REPLACE INTO remote_node (link_id, parent_link_id, kind, presence, name,
                      listing, listing_unknown_reason, revision_id, previous_revision_id, size,
-                     sha1, seen_generation, absent_strikes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     sha1, seen_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     node.link.0,
                     node.parent.0,
@@ -1227,7 +1195,6 @@ impl StateTransaction<'_> {
                         .map(|size| stored_u64(size.0)),
                     file.and_then(|file| file.sha1).map(|sha1| sha1.0),
                     generation,
-                    node.absent_strikes.0,
                 ],
             )
             .map(|_| ())
@@ -1309,7 +1276,6 @@ struct StoredMirror {
     size: Option<i64>,
     sha1: Option<Vec<u8>>,
     generation: i64,
-    absent_strikes: u32,
 }
 
 fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
@@ -1347,6 +1313,7 @@ fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
     };
     let presence = match stored.presence.as_str() {
         "active" => MirrorPresence::Active,
+        "pending" => MirrorPresence::Pending,
         "trashed" => MirrorPresence::Gone(RemoteGone::Trashed),
         "left_scope" => MirrorPresence::Gone(RemoteGone::LeftScope),
         "confirmed_absent" => MirrorPresence::Gone(RemoteGone::ConfirmedAbsent),
@@ -1364,7 +1331,6 @@ fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
             u64::try_from(stored.generation)
                 .map_err(|_| InvalidMirrorRow::Generation(stored.generation))?,
         ),
-        absent_strikes: AbsentStrikes(stored.absent_strikes),
     })
 }
 
@@ -1376,7 +1342,7 @@ impl StateDb {
             .prepare(
                 "SELECT link_id, parent_link_id, kind, presence, name, listing,
                      listing_unknown_reason, revision_id, previous_revision_id, size, sha1,
-                     seen_generation, absent_strikes
+                     seen_generation
                  FROM remote_node ORDER BY link_id",
             )
             .map_err(LoadMirrorError::Read)?;
@@ -1395,7 +1361,6 @@ impl StateDb {
                     size: row.get(9)?,
                     sha1: row.get(10)?,
                     generation: row.get(11)?,
-                    absent_strikes: row.get(12)?,
                 })
             })
             .map_err(LoadMirrorError::Read)?;
@@ -1427,6 +1392,8 @@ pub fn remote_observation(
             MirrorPresence::Gone(verdict) => {
                 gone.insert(node.link.clone(), verdict);
             }
+            // Neither present nor proven gone: the engine freezes what a synced row says of it.
+            MirrorPresence::Pending => {}
             MirrorPresence::Active => nodes.push(RemoteNode {
                 link: node.link.clone(),
                 parent: node.parent.clone(),
@@ -1540,6 +1507,339 @@ impl StateDb {
                     .map_err(|_| LoadVolumeStateError::Generation(generation))?,
             ),
         }))
+    }
+}
+
+// =============================================================================================
+// remote_dirty and folder_scan: what the mirror has yet to read (note 10 § 10.2)
+// =============================================================================================
+
+fn stored_reason(reason: DirtyReason) -> &'static str {
+    match reason {
+        DirtyReason::Verify => "verify",
+        DirtyReason::Deleted => "deleted",
+        DirtyReason::Enumerated => "enumerated",
+        DirtyReason::Created => "created",
+        DirtyReason::Updated => "updated",
+    }
+}
+
+fn stored_depth(depth: ScanDepth) -> &'static str {
+    match depth {
+        ScanDepth::Shallow => "shallow",
+        ScanDepth::Deep => "deep",
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot save the mark of remote node {}: {source}", .link.0)]
+pub struct SaveDirtyError {
+    link: LinkId,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl SaveDirtyError {
+    fn into_source(self) -> rusqlite::Error {
+        self.source
+    }
+}
+
+impl StateTransaction<'_> {
+    /// Inserts the line, or rewrites it entirely.
+    pub fn save_dirty(&self, line: &DirtyLine) -> Result<(), SaveDirtyError> {
+        self.transaction
+            .execute(
+                "INSERT OR REPLACE INTO remote_dirty (link_id, reason, first_seen_at, not_before,
+                     read_after, attempts, absent_since)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    line.link.0,
+                    stored_reason(line.reason),
+                    line.first_seen.0,
+                    line.not_before.0,
+                    line.read_after.0,
+                    line.attempts,
+                    line.absent_since.map(|since| since.0),
+                ],
+            )
+            .map(|_| ())
+            .map_err(|source| SaveDirtyError {
+                link: line.link.clone(),
+                source,
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot mark remote node {} to read again: {source}", .link.0)]
+pub struct MarkDirtyError {
+    link: LinkId,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl StateTransaction<'_> {
+    /// Marks `link` to read again, merged with the line it may have (the engine's [`mark`]: a
+    /// pending absence keeps its first read).
+    pub fn mark_dirty(
+        &self,
+        link: &LinkId,
+        reason: DirtyReason,
+        now: UnixSeconds,
+    ) -> Result<(), MarkDirtyError> {
+        let failed = |source| MarkDirtyError {
+            link: link.clone(),
+            source,
+        };
+        let existing = self
+            .transaction
+            .query_row(
+                "SELECT reason, first_seen_at, not_before, read_after, attempts, absent_since
+                 FROM remote_dirty WHERE link_id = ?1",
+                params![link.0],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, u32>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(failed)?
+            .map(
+                |(stored, first_seen, not_before, read_after, attempts, absent_since)| DirtyLine {
+                    link: link.clone(),
+                    reason: loaded_reason(&stored).unwrap_or(DirtyReason::Verify),
+                    first_seen: UnixSeconds(first_seen),
+                    not_before: UnixSeconds(not_before),
+                    read_after: UnixSeconds(read_after),
+                    attempts,
+                    absent_since: absent_since.map(UnixSeconds),
+                },
+            );
+        let merged = mark(existing.as_ref(), link, reason, now, now);
+        self.save_dirty(&merged)
+            .map_err(|error| failed(error.into_source()))
+    }
+}
+
+fn loaded_reason(stored: &str) -> Option<DirtyReason> {
+    Some(match stored {
+        "verify" => DirtyReason::Verify,
+        "deleted" => DirtyReason::Deleted,
+        "enumerated" => DirtyReason::Enumerated,
+        "created" => DirtyReason::Created,
+        "updated" => DirtyReason::Updated,
+        _ => return None,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot delete the mark of remote node {}: {source}", .link.0)]
+pub struct DeleteDirtyError {
+    link: LinkId,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl StateTransaction<'_> {
+    /// Deletes the line of `link`, if it has one.
+    pub fn delete_dirty(&self, link: &LinkId) -> Result<(), DeleteDirtyError> {
+        self.transaction
+            .execute(
+                "DELETE FROM remote_dirty WHERE link_id = ?1",
+                params![link.0],
+            )
+            .map(|_| ())
+            .map_err(|source| DeleteDirtyError {
+                link: link.clone(),
+                source,
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidDirtyRow {
+    #[error(transparent)]
+    Id(ids::InvalidId),
+    #[error("unknown reason `{0}`")]
+    Reason(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadDirtyError {
+    #[error("cannot read the remote nodes to read again: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("the mark of remote node {link} is invalid: {problem}")]
+    Row {
+        link: String,
+        #[source]
+        problem: InvalidDirtyRow,
+    },
+}
+
+impl StateDb {
+    /// Every node to read again, by link.
+    pub fn load_dirty(&self) -> Result<Vec<DirtyLine>, LoadDirtyError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT link_id, reason, first_seen_at, not_before, read_after, attempts,
+                     absent_since
+                 FROM remote_dirty ORDER BY link_id",
+            )
+            .map_err(LoadDirtyError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(LoadDirtyError::Read)?;
+        let mut lines = Vec::new();
+        for row in rows {
+            let (link, reason, first_seen, not_before, read_after, attempts, absent_since) =
+                row.map_err(LoadDirtyError::Read)?;
+            let invalid = |problem| LoadDirtyError::Row {
+                link: link.clone(),
+                problem,
+            };
+            let Some(reason) = loaded_reason(&reason) else {
+                return Err(invalid(InvalidDirtyRow::Reason(reason)));
+            };
+            lines.push(DirtyLine {
+                link: loaded_link(link.clone())
+                    .map_err(|error| invalid(InvalidDirtyRow::Id(error)))?,
+                reason,
+                first_seen: UnixSeconds(first_seen),
+                not_before: UnixSeconds(not_before),
+                read_after: UnixSeconds(read_after),
+                attempts,
+                absent_since: absent_since.map(UnixSeconds),
+            });
+        }
+        Ok(lines)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot save the examination of remote folder {}: {source}", .link.0)]
+pub struct SaveScanError {
+    link: LinkId,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl StateTransaction<'_> {
+    /// Asks for the examination of `folder`; asked twice, the deeper one stands.
+    pub fn save_scan(&self, folder: &LinkId, depth: ScanDepth) -> Result<(), SaveScanError> {
+        self.transaction
+            .execute(
+                "INSERT INTO folder_scan (link_id, depth) VALUES (?1, ?2)
+                 ON CONFLICT (link_id) DO UPDATE SET depth =
+                     CASE WHEN folder_scan.depth = 'deep' THEN 'deep' ELSE excluded.depth END",
+                params![folder.0, stored_depth(depth)],
+            )
+            .map(|_| ())
+            .map_err(|source| SaveScanError {
+                link: folder.clone(),
+                source,
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot delete the examination of remote folder {}: {source}", .link.0)]
+pub struct DeleteScanError {
+    link: LinkId,
+    #[source]
+    source: rusqlite::Error,
+}
+
+impl StateTransaction<'_> {
+    pub fn delete_scan(&self, folder: &LinkId) -> Result<(), DeleteScanError> {
+        self.transaction
+            .execute(
+                "DELETE FROM folder_scan WHERE link_id = ?1",
+                params![folder.0],
+            )
+            .map(|_| ())
+            .map_err(|source| DeleteScanError {
+                link: folder.clone(),
+                source,
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadScansError {
+    #[error("cannot read the remote folders to examine: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("the examination of remote folder {link} is invalid: {problem}")]
+    Row {
+        link: String,
+        #[source]
+        problem: ids::InvalidId,
+    },
+    #[error("unknown examination depth `{0}`")]
+    Depth(String),
+}
+
+impl StateDb {
+    /// Every folder to examine, by link.
+    pub fn load_scans(&self) -> Result<Vec<(LinkId, ScanDepth)>, LoadScansError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT link_id, depth FROM folder_scan ORDER BY link_id")
+            .map_err(LoadScansError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(LoadScansError::Read)?;
+        let mut scans = Vec::new();
+        for row in rows {
+            let (link, depth) = row.map_err(LoadScansError::Read)?;
+            let depth = match depth.as_str() {
+                "shallow" => ScanDepth::Shallow,
+                "deep" => ScanDepth::Deep,
+                _ => return Err(LoadScansError::Depth(depth)),
+            };
+            let link = loaded_link(link.clone())
+                .map_err(|problem| LoadScansError::Row { link, problem })?;
+            scans.push((link, depth));
+        }
+        Ok(scans)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot prune the remote mirror: {0}")]
+pub struct PruneMirrorError(#[source] rusqlite::Error);
+
+impl StateTransaction<'_> {
+    /// Deletes the verdicts no `synced` row names any more: they were kept as the engine's proof
+    /// of a remote deletion, and nothing needs that proof now. Returns how many.
+    pub fn prune_gone_mirror_nodes(&self) -> Result<usize, PruneMirrorError> {
+        self.transaction
+            .execute(
+                "DELETE FROM remote_node
+                 WHERE presence IN ('trashed', 'left_scope', 'confirmed_absent')
+                     AND link_id NOT IN (SELECT link_id FROM synced)",
+                [],
+            )
+            .map_err(PruneMirrorError)
     }
 }
 
@@ -1885,10 +2185,6 @@ impl StateDb {
 /// How long audit lines are kept: 90 days.
 pub const AUDIT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 
-/// Seconds since the Unix epoch (UTC), as the audit dates its lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UnixSeconds(pub i64);
-
 /// What happened to the subject of an audit line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditEvent {
@@ -2078,28 +2374,6 @@ impl StateDb {
 // =============================================================================================
 // The mirror as a whole
 // =============================================================================================
-
-#[derive(Debug, thiserror::Error)]
-pub enum ReplaceMirrorError {
-    #[error("cannot clear the remote mirror: {0}")]
-    Clear(#[source] rusqlite::Error),
-    #[error(transparent)]
-    Save(#[from] SaveMirrorNodeError),
-}
-
-impl StateTransaction<'_> {
-    /// Replaces the whole mirror by `nodes`: what a complete listing of the synced folder (and
-    /// the verdicts of the reads by ID) says now (ticket 014).
-    pub fn replace_mirror(&self, nodes: &[MirrorNode]) -> Result<(), ReplaceMirrorError> {
-        self.transaction
-            .execute("DELETE FROM remote_node", [])
-            .map_err(ReplaceMirrorError::Clear)?;
-        for node in nodes {
-            self.save_mirror_node(node)?;
-        }
-        Ok(())
-    }
-}
 
 // =============================================================================================
 // retry: actions that failed (ticket 014)

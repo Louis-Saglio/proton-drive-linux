@@ -1043,23 +1043,36 @@ pub enum ListFolderError {
     Link(UnexpectedLink),
 }
 
-/// Every child of `folder`, decrypted, in the order of the listing (which the API does not
-/// define). All or nothing: if any page or batch fails, so does the listing.
-pub fn list_folder(
+#[derive(Debug, thiserror::Error)]
+pub enum ListChildrenError {
+    #[error(transparent)]
+    Request(RequestError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Query(QueryRefused),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from folders/{{id}}/children (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("the listing of folder {folder} came back to a page already seen; incomplete")]
+    PaginationLoop { folder: LinkId },
+    #[error("the listing of folder {folder} announced more pages without saying where; incomplete")]
+    PaginationWithoutAnchor { folder: LinkId },
+}
+
+/// The IDs of every child of `folder` (`GET …/folders/{id}/children`, every page), in the order
+/// of the listing, nothing decrypted: what examining a folder needs (note 10 § 10.5). All or
+/// nothing: a page that fails fails the listing. Needs no key.
+pub fn list_children(
     client: &AuthenticatedClient,
-    account: &AccountKeys,
-    my_files: &MyFiles,
-    folder: &UnlockedFolder,
-) -> Result<Vec<ListedNode>, ListFolderError> {
-    let volume = &my_files.volume;
+    volume: &VolumeId,
+    folder: &LinkId,
+) -> Result<Vec<LinkId>, ListChildrenError> {
     let children = Route::new(
         Method::Get,
-        &format!(
-            "drive/v2/volumes/{volume}/folders/{}/children",
-            folder.link_id
-        ),
+        &format!("drive/v2/volumes/{volume}/folders/{folder}/children"),
     )
-    .map_err(ListFolderError::Route)?;
+    .map_err(ListChildrenError::Route)?;
     let mut ids: Vec<LinkId> = Vec::new();
     let mut seen: HashSet<LinkId> = HashSet::new();
     let mut anchors: HashSet<LinkId> = HashSet::new();
@@ -1070,14 +1083,13 @@ pub fn list_folder(
             Some(anchor) => children
                 .clone()
                 .with_query(QueryName::AnchorId, anchor.as_str())
-                .map_err(ListFolderError::Query)?,
+                .map_err(ListChildrenError::Query)?,
         };
         let body = client
             .request(&route, None)
-            .map_err(ListFolderError::Request)?;
+            .map_err(ListChildrenError::Request)?;
         let page: ChildrenPage =
-            serde_json::from_slice(&body).map_err(|error| ListFolderError::Unexpected {
-                route: "folders/{id}/children",
+            serde_json::from_slice(&body).map_err(|error| ListChildrenError::Unexpected {
                 line: error.line(),
                 column: error.column(),
             })?;
@@ -1087,22 +1099,47 @@ pub fn list_folder(
             }
         }
         match (page.more, page.anchor_id) {
-            (false, _) => break,
+            (false, _) => return Ok(ids),
             (true, None) => {
-                return Err(ListFolderError::PaginationWithoutAnchor {
-                    folder: folder.link_id.clone(),
+                return Err(ListChildrenError::PaginationWithoutAnchor {
+                    folder: folder.clone(),
                 });
             }
             (true, Some(next)) => {
                 if !anchors.insert(next.clone()) {
-                    return Err(ListFolderError::PaginationLoop {
-                        folder: folder.link_id.clone(),
+                    return Err(ListChildrenError::PaginationLoop {
+                        folder: folder.clone(),
                     });
                 }
                 anchor = Some(next);
             }
         }
     }
+}
+
+/// Every child of `folder`, decrypted, in the order of the listing (which the API does not
+/// define). All or nothing: if any page or batch fails, so does the listing.
+pub fn list_folder(
+    client: &AuthenticatedClient,
+    account: &AccountKeys,
+    my_files: &MyFiles,
+    folder: &UnlockedFolder,
+) -> Result<Vec<ListedNode>, ListFolderError> {
+    let volume = &my_files.volume;
+    let ids = list_children(client, volume, &folder.link_id).map_err(|error| match error {
+        ListChildrenError::Request(error) => ListFolderError::Request(error),
+        ListChildrenError::Route(error) => ListFolderError::Route(error),
+        ListChildrenError::Query(error) => ListFolderError::Query(error),
+        ListChildrenError::Unexpected { line, column } => ListFolderError::Unexpected {
+            route: "folders/{id}/children",
+            line,
+            column,
+        },
+        ListChildrenError::PaginationLoop { folder } => ListFolderError::PaginationLoop { folder },
+        ListChildrenError::PaginationWithoutAnchor { folder } => {
+            ListFolderError::PaginationWithoutAnchor { folder }
+        }
+    })?;
     let now = client
         .api()
         .server_time()
@@ -1448,33 +1485,7 @@ pub fn read_link_states(
     let raw = read_links(client, &my_files.volume, ids).map_err(ReadLinkStatesError::Read)?;
     raw.into_iter()
         .map(|(link_id, raw)| {
-            let kind = match (raw.link.kind, &raw.folder, &raw.file) {
-                (1, Some(_), _) => NodeKind::Folder,
-                (2, _, Some(_)) => NodeKind::File,
-                (kind, ..) => {
-                    return Err(ReadLinkStatesError::Link(UnexpectedLink::Kind {
-                        link_id: raw.link.link_id,
-                        kind,
-                    }));
-                }
-            };
-            let has_revision = raw
-                .file
-                .as_ref()
-                .is_some_and(|file| file.active_revision.is_some());
-            // The same rule as the listing: a file without an active revision is a draft.
-            let state = match raw.link.state {
-                _ if kind == NodeKind::File && !has_revision => NodeState::Draft,
-                0 => NodeState::Draft,
-                1 => NodeState::Active,
-                2 => NodeState::Trashed,
-                state => {
-                    return Err(ReadLinkStatesError::Link(UnexpectedLink::State {
-                        link_id: raw.link.link_id,
-                        state,
-                    }));
-                }
-            };
+            let (_, state) = clear_state(&raw).map_err(ReadLinkStatesError::Link)?;
             Ok((
                 link_id,
                 LinkState {
@@ -1482,6 +1493,107 @@ pub fn read_link_states(
                     state,
                 },
             ))
+        })
+        .collect()
+}
+
+/// Kind and state of a link as the server sends them in clear, with the rule of the listing:
+/// a file without an active revision is a draft whatever its state says.
+fn clear_state(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), UnexpectedLink> {
+    let kind = match (raw.link.kind, &raw.folder, &raw.file) {
+        (1, Some(_), _) => NodeKind::Folder,
+        (2, _, Some(_)) => NodeKind::File,
+        (kind, ..) => {
+            return Err(UnexpectedLink::Kind {
+                link_id: raw.link.link_id.clone(),
+                kind,
+            });
+        }
+    };
+    let has_revision = raw
+        .file
+        .as_ref()
+        .is_some_and(|file| file.active_revision.is_some());
+    let state = match raw.link.state {
+        _ if kind == NodeKind::File && !has_revision => NodeState::Draft,
+        0 => NodeState::Draft,
+        1 => NodeState::Active,
+        2 => NodeState::Trashed,
+        state => {
+            return Err(UnexpectedLink::State {
+                link_id: raw.link.link_id.clone(),
+                state,
+            });
+        }
+    };
+    Ok((kind, state))
+}
+
+/// What the server sends in clear about a node whose parent's key was not at hand: where it is
+/// and what it is, not its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedNode {
+    /// `None` for the root of a share.
+    pub parent: Option<LinkId>,
+    pub kind: NodeKind,
+    pub state: NodeState,
+    /// Active revision of a file.
+    pub revision: Option<RevisionId>,
+}
+
+/// A node read by ID.
+#[derive(Debug)]
+pub enum NodeRead {
+    /// Decrypted with its parent's key, each failure recorded in the node.
+    Decoded(Box<ListedNode>),
+    /// Its parent's key was not given: nothing decrypted.
+    Locked(LockedNode),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadNodesError {
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
+    NoServerTime,
+    #[error(transparent)]
+    Link(UnexpectedLink),
+}
+
+/// Each of `ids` as the server has it now (`POST …/links`, by batches), decrypted when
+/// `parent_folder` gives the unlocked key of its parent, otherwise only read: the caller decides
+/// which folders it decrypts under (pdrive: the synced folder alone). A node the server leaves
+/// out does not exist (any more) or is no longer visible: it is absent from the map.
+pub fn read_nodes<'k>(
+    client: &AuthenticatedClient,
+    account: &AccountKeys,
+    my_files: &MyFiles,
+    ids: &[LinkId],
+    parent_folder: &dyn Fn(&LinkId) -> Option<&'k UnlockedFolder>,
+) -> Result<HashMap<LinkId, NodeRead>, ReadNodesError> {
+    let raw = read_links(client, &my_files.volume, ids).map_err(ReadNodesError::Read)?;
+    let now = client
+        .api()
+        .server_time()
+        .ok_or(ReadNodesError::NoServerTime)?;
+    raw.into_iter()
+        .map(|(link_id, raw)| {
+            let (kind, state) = clear_state(&raw).map_err(ReadNodesError::Link)?;
+            let read = match raw.link.parent_link_id.as_ref().and_then(parent_folder) {
+                Some(folder) => NodeRead::Decoded(Box::new(
+                    decode_node(raw, &folder.key, account, now).map_err(ReadNodesError::Link)?,
+                )),
+                None => NodeRead::Locked(LockedNode {
+                    parent: raw.link.parent_link_id,
+                    kind,
+                    state,
+                    revision: raw
+                        .file
+                        .and_then(|file| file.active_revision)
+                        .map(|revision| revision.revision_id),
+                }),
+            };
+            Ok((link_id, read))
         })
         .collect()
 }

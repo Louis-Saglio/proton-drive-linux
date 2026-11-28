@@ -14,20 +14,20 @@
 //! recorded in `retry` and not tried again in the same run; its dependents are skipped, the rest
 //! goes on.
 //!
-//! The remote mirror of this ticket is a complete listing of the synced folder at every cycle,
-//! plus a read by ID of every synced node it lacks ([`mirror`]): in the trash (or below a node
-//! in the trash) is the only remote proof of a deletion here; anything else freezes the node
-//! until the remote events (ticket 015) settle it.
+//! The remote side is the mirror kept by the volume's event stream ([`remote_mirror`], ticket
+//! 015): refreshed at the start of every cycle (events ingested, marked nodes read by ID), it is
+//! the engine's remote observation; a remote deletion is proven only by a verdict read by ID, and
+//! no local deletion is carried out until the mirror is `Steady` (bootstrap and `Refresh` hold
+//! them).
 
-pub mod mirror;
+pub mod remote_mirror;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
 use pdrive_engine::guards::{
-    DeletionAllowance, LocalRootState, MassDeletion, RemoteMode, RootProblem, check_roots,
-    hold_deletions,
+    DeletionAllowance, LocalRootState, MassDeletion, RootProblem, check_roots, hold_deletions,
 };
 use pdrive_engine::{
     Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, HashRequest, LinkId,
@@ -42,12 +42,13 @@ use crate::local::{
     CreateDirError, LocalFs, MoveError, OpenSourceError, PreviousVersion, PublishNewError,
     RenameToConflictCopyError, ReplaceError, TrashError, TrashExpectation,
 };
-use crate::remote::{self, RemoteDrive, RemoteLinkState};
+use crate::remote::{self, ObserveRootError, RemoteDrive};
 use crate::state::{
-    AUDIT_RETENTION_SECONDS, AbsentStrikes, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent,
-    Generation, Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
-    MirrorPresence, RetrySubject, Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
+    AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, Generation,
+    Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
+    RetrySubject, Settings, StateDb, UnixSeconds, remote_observation,
 };
+use pdrive_engine::remote_decision::{DirtyReason, descendants};
 
 /// Cycles of one run at most: a run converges in a few (hashes asked, conflict copies sent,
 /// parked names resolved); one that does not settle stops and says so.
@@ -66,6 +67,9 @@ pub struct Now {
 
 pub trait Clock {
     fn now(&mut self) -> Now;
+
+    /// Returns at `at` or later (a real clock sleeps; a test's clock moves on).
+    fn wait_until(&mut self, at: UnixSeconds);
 }
 
 /// The points of an action where a crash leaves a distinct state (ARCHITECTURE § 9, § 15.3).
@@ -75,6 +79,9 @@ pub enum Boundary {
     BeforeEffect,
     AfterEffect,
     AfterTransaction,
+    /// Around each transaction of the remote mirror's refresh (ingestion, examinations, reads).
+    BeforeMirrorWrite,
+    AfterMirrorWrite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +232,9 @@ pub enum Problem {
     },
     LocalKeptChanging(String),
     NotSettled,
+    /// Remote changes not settled yet (an absence to confirm, a read that lags): the next run
+    /// reads them again.
+    RemoteStillChecking(usize),
 }
 
 fn reason_text(reason: UnsyncableReason) -> String {
@@ -286,6 +296,11 @@ impl fmt::Display for Problem {
                 formatter,
                 "the sync did not settle in {MAX_CYCLES} cycles; run it again"
             ),
+            Self::RemoteStillChecking(count) => write!(
+                formatter,
+                "{count} change(s) in Proton Drive are still being checked; run the sync again \
+                 in a minute"
+            ),
         }
     }
 }
@@ -316,6 +331,12 @@ pub enum SyncError {
     Interrupted,
     #[error("signed out")]
     SignedOut,
+    /// The volume's events are no longer accessible (code 2501): nothing was done.
+    #[error(
+        "the events of the Proton Drive volume are no longer accessible; nothing was synced \
+         (the volume was deleted or is no longer shared with this account)"
+    )]
+    VolumeUnavailable,
     #[error("state database: {0}")]
     State(String),
     #[error("local folder: {0}")]
@@ -328,6 +349,7 @@ pub enum SyncError {
 enum Halt {
     Interrupted,
     SignedOut,
+    VolumeUnavailable,
     State(String),
     Local(String),
     Remote(String),
@@ -338,6 +360,7 @@ impl From<Halt> for SyncError {
         match halt {
             Halt::Interrupted => Self::Interrupted,
             Halt::SignedOut => Self::SignedOut,
+            Halt::VolumeUnavailable => Self::VolumeUnavailable,
             Halt::State(message) => Self::State(message),
             Halt::Local(message) => Self::Local(message),
             Halt::Remote(message) => Self::Remote(message),
@@ -358,6 +381,19 @@ enum Settled {
     Failed(String),
     /// A report, no effect.
     Reported,
+}
+
+/// Why an effect did not happen.
+enum Effecting {
+    Replan(String),
+    /// Something holds the name: replan, and read again the link that holds it, when the server
+    /// names it (a node the mirror does not show yet).
+    Taken {
+        reason: String,
+        conflict: Option<LinkId>,
+    },
+    Failed(String),
+    SignedOut,
 }
 
 /// The paths of an observation's entries, parents first.
@@ -615,15 +651,27 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             id
         };
         self.boundary(Boundary::BeforeEffect)?;
+        let mut reread: Vec<LinkId> = intent.remote.clone();
         let outcome = match effect(self) {
             Ok(done) => return Ok(Ok((id, done))),
             Err(Effecting::SignedOut) => return Err(Halt::SignedOut),
             Err(Effecting::Replan(reason)) => Settled::Replan(reason),
+            Err(Effecting::Taken { reason, conflict }) => {
+                reread.extend(conflict);
+                Settled::Replan(reason)
+            }
             Err(Effecting::Failed(error)) => Settled::Failed(error),
         };
         self.boundary(Boundary::AfterEffect)?;
         let transaction = self.db.begin().map_err(state)?;
         transaction.close_intent(id).map_err(state)?;
+        // What the effect found otherwise than the mirror said (or may have done, its answer
+        // lost) is read again by ID at the next refresh.
+        for link in &reread {
+            transaction
+                .mark_dirty(link, DirtyReason::Verify, now.unix)
+                .map_err(state)?;
+        }
         if let Settled::Failed(error) = &outcome {
             transaction
                 .record_failure(subject, path, error, now.unix)
@@ -644,13 +692,16 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         writes: Writes,
     ) -> Result<Option<SyncedId>, Halt> {
         self.boundary(Boundary::AfterEffect)?;
-        let forgotten_links: Vec<LinkId> = writes
+        let mut forgotten_links: Vec<LinkId> = writes
             .forgets
             .iter()
             .filter_map(|id| self.rows.get(id))
             .map(|row| row.remote.clone())
+            .chain(writes.unmirrors.iter().cloned())
             .filter(|link| self.mirror.contains_key(link))
             .collect();
+        forgotten_links.sort();
+        forgotten_links.dedup();
         let transaction = self.db.begin().map_err(state)?;
         let written = match &writes.row {
             None => None,
@@ -747,7 +798,6 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             kind,
             presence: MirrorPresence::Active,
             seen_generation: generation,
-            absent_strikes: AbsentStrikes(0),
         }
     }
 
@@ -837,8 +887,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                     expected.signature.modified,
                                 )
                                 .map_err(|error| match error {
-                                    remote::UploadError::NameTaken { .. }
-                                    | remote::UploadError::Changed
+                                    remote::UploadError::NameTaken { conflict } => {
+                                        Effecting::Taken {
+                                            reason: "the name is taken".to_owned(),
+                                            conflict,
+                                        }
+                                    }
+                                    remote::UploadError::Changed
                                     | remote::UploadError::SourceChanged => {
                                         Effecting::Replan(error.to_string())
                                     }
@@ -1180,8 +1235,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                             .remote
                             .create_folder(&at)
                             .map_err(|error| match error {
-                                remote::CreateFolderError::NameTaken { .. }
-                                | remote::CreateFolderError::Changed => {
+                                remote::CreateFolderError::NameTaken { conflict } => {
+                                    Effecting::Taken {
+                                        reason: "the name is taken".to_owned(),
+                                        conflict,
+                                    }
+                                }
+                                remote::CreateFolderError::Changed => {
                                     Effecting::Replan(error.to_string())
                                 }
                                 remote::CreateFolderError::SignedOut => Effecting::SignedOut,
@@ -1295,9 +1355,11 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         .remote
                         .move_node(link, &from, &to)
                         .map_err(|error| match error {
-                            remote::MoveError::NameTaken { .. } | remote::MoveError::Changed => {
-                                Effecting::Replan(error.to_string())
-                            }
+                            remote::MoveError::NameTaken { conflict } => Effecting::Taken {
+                                reason: "the name is taken".to_owned(),
+                                conflict,
+                            },
+                            remote::MoveError::Changed => Effecting::Replan(error.to_string()),
                             remote::MoveError::SignedOut => Effecting::SignedOut,
                             remote::MoveError::Failed(_) => Effecting::Failed(error.to_string()),
                         })
@@ -1430,6 +1492,10 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 if !forgets.contains(node) {
                     forgets.push(*node);
                 }
+                // Proton's trash took the whole subtree: what the mirror knew below it too,
+                // synced or not; the echo of the trash then finds nothing to change.
+                let mut unmirrors = descendants(link, &self.mirror);
+                unmirrors.push(link.clone());
                 self.commit_result(
                     Some(intent),
                     Some(&subject),
@@ -1441,6 +1507,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                             event: AuditEvent::TrashedRemotely,
                             cause: AuditCause::DeletedLocally,
                         }),
+                        unmirrors,
                         ..Writes::default()
                     },
                 )?;
@@ -1625,35 +1692,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }
     }
 
-    /// The remote side now: a complete listing, then the synced nodes it lacks read by ID,
-    /// with their parents up the chain, until each chain ends (ticket 014, [`mirror`]).
-    fn observe_remote(
-        &mut self,
-        synced: &SyncedTree,
-    ) -> Result<(remote::RemoteListing, HashMap<LinkId, RemoteLinkState>), Halt> {
-        let listing = self.remote.list().map_err(|error| match error {
-            remote::ListError::SignedOut => Halt::SignedOut,
-            remote::ListError::Failed(message) => Halt::Remote(message),
-        })?;
-        let mut states: HashMap<LinkId, RemoteLinkState> = HashMap::new();
-        let mut asked: HashSet<LinkId> = HashSet::new();
-        let mut wanted = mirror::missing_from_listing(&listing.entries, synced);
-        for _ in 0..mirror::MAX_PARENT_CHAIN {
-            if wanted.is_empty() {
-                break;
-            }
-            asked.extend(wanted.iter().cloned());
-            let read = self
-                .remote
-                .read_states(&wanted)
-                .map_err(|error| match error {
-                    remote::ReadStatesError::SignedOut => Halt::SignedOut,
-                    remote::ReadStatesError::Failed(message) => Halt::Remote(message),
-                })?;
-            states.extend(read);
-            wanted = mirror::parents_to_read(&listing.entries, self.root_link(), &states, &asked);
-        }
-        Ok((listing, states))
+    /// The synced folder as Proton has it now, for the root guard.
+    fn observe_root(&mut self) -> Result<pdrive_engine::guards::RemoteRootObservation, Halt> {
+        self.remote.observe_root().map_err(|error| match error {
+            ObserveRootError::SignedOut => Halt::SignedOut,
+            ObserveRootError::Failed(message) => Halt::Remote(message),
+        })
     }
 
     /// The path an action is about, for its problems.
@@ -1759,53 +1803,32 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             let Some(mut observed) = self.scan(&synced, &requests, verify)? else {
                 return Ok(Outcome::Incomplete);
             };
-            let (listing, states) = self.observe_remote(&synced)?;
-            let generation = self
-                .db
-                .load_volume_state()
-                .map_err(state)?
-                .map_or(Generation(1), |volume| Generation(volume.generation.0 + 1));
-            let mirror_nodes = mirror::build(
-                &listing.entries,
-                self.root_link(),
-                &synced,
-                &states,
-                generation,
-            );
-            {
-                let transaction = self.db.begin().map_err(state)?;
-                transaction.replace_mirror(&mirror_nodes).map_err(state)?;
-                // A complete listing with a read by ID of every absence: the mirror is as
-                // trustworthy as it gets without events (ticket 015 brings them).
-                transaction
-                    .save_volume_state(&VolumeState {
-                        cursor: None,
-                        mode: RemoteMode::Steady,
-                        generation,
-                    })
-                    .map_err(state)?;
-                transaction.commit().map_err(state)?;
-            }
-            let remote_view =
-                remote_observation(self.root_link().clone(), &mirror_nodes).map_err(state)?;
-            self.mirror = mirror_nodes
-                .into_iter()
-                .map(|node| (node.link.clone(), node))
-                .collect();
+            let remote_root = self.observe_root()?;
             let check = |observed: &Observed| {
                 check_roots(
                     &self.settings.local_root_record,
                     &observed.root,
                     &observed.observation,
                     &self.settings.remote_root,
-                    &listing.root,
+                    &remote_root,
                     &synced,
                 )
             };
+            // Before the mirror is touched: a root that changed stops everything (S11, S15).
             if let Err(problem) = check(&observed) {
                 return Ok(Outcome::Stopped(problem));
             }
+            let root = self.root_link().clone();
+            let refreshed =
+                remote_mirror::refresh(self.db, self.remote, &root, self.interrupt, clock)?;
             let now = clock.now();
+            let generation = refreshed.generation;
+            let mirror_nodes = self.db.load_mirror().map_err(state)?;
+            let remote_view = remote_observation(root, &mirror_nodes).map_err(state)?;
+            self.mirror = mirror_nodes
+                .into_iter()
+                .map(|node| (node.link.clone(), node))
+                .collect();
             let label = ConflictLabel {
                 device: self.settings.device.clone(),
                 time: now.local,
@@ -1831,7 +1854,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 });
             }
             requests.clone_from(&plan.hash_requests);
-            let guarded = hold_deletions(plan, &synced, RemoteMode::Steady, options.deletions);
+            let guarded = hold_deletions(plan, &synced, refreshed.mode, options.deletions);
             let mut cycle = Cycle {
                 observation: &observed.observation,
                 paths,
@@ -1842,6 +1865,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             };
             let (progress, blocked) = self.execute(&guarded.plan.actions, &mut cycle)?;
             if !progress && requests.is_empty() {
+                if refreshed.pending > 0 {
+                    self.problem(Problem::RemoteStillChecking(refreshed.pending));
+                    return Ok(match guarded.mass_deletion {
+                        Some(mass) => Outcome::WaitingForConfirmation(mass),
+                        None => Outcome::Incomplete,
+                    });
+                }
                 return Ok(match guarded.mass_deletion {
                     Some(mass) => Outcome::WaitingForConfirmation(mass),
                     None if blocked > 0 || !guarded.held.is_empty() => Outcome::Incomplete,
@@ -1889,13 +1919,6 @@ pub fn sync_once<L: LocalFs, R: RemoteDrive>(
         .map_err(SyncError::from)
 }
 
-/// Why an effect did not happen.
-enum Effecting {
-    Replan(String),
-    Failed(String),
-    SignedOut,
-}
-
 /// A row an action writes.
 enum RowWrite {
     New {
@@ -1915,6 +1938,9 @@ struct Writes {
     forgets: Vec<SyncedId>,
     audit: Option<AuditEntry>,
     mirror: Option<MirrorNode>,
+    /// Links that leave the mirror (with the rows forgotten): what pdrive moved to Proton's
+    /// trash, everything below it included.
+    unmirrors: Vec<LinkId>,
 }
 
 /// The reason given when an action needs a folder an earlier action did not create.
@@ -2054,7 +2080,13 @@ pub fn recover<L: LocalFs>(
             })
             .map_err(|error| failed(&error))?;
     }
+    // What an interrupted effect touched remotely is read again by ID before it is trusted.
     for recorded in &intents {
+        for link in &recorded.intent.remote {
+            transaction
+                .mark_dirty(link, DirtyReason::Verify, now.unix)
+                .map_err(|error| failed(&error))?;
+        }
         transaction
             .close_intent(recorded.id)
             .map_err(|error| failed(&error))?;

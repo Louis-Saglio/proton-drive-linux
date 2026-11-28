@@ -75,3 +75,14 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
   borne.
 - Le serveur respecte `PageSize` (pages de 2 essayées : `[1,2]`, `[3,4]`, `[5,6]`) : le listing par
   pages de 10 est sûr pour les gros fichiers.
+
+## Hérité du ticket 015
+
+- Le rafraîchissement du miroir (`sync/remote_mirror.rs`) tient le miroir et toutes les marques
+  en mémoire (`HashMap`), recharge `folder_scan` à chaque tour, et `descendants`/`examine`
+  parcourent le miroir entier (O(n) par verdict sur un dossier, par dossier examiné) : à mesurer
+  sur 50 000 nœuds, à l'amorçage (un examen par dossier, relectures par lots de 100) comme après
+  un `Refresh` (chaque nœud relu par ID). Un index des enfants par parent peut s'imposer.
+- Un amorçage s'arrête au bout de `MAX_ROUNDS` (1 000) tours : sans dommage (le mode reste
+  `Bootstrap`, aucune suppression locale ; la suite au prochain cycle), mais à vérifier sur une
+  arborescence profonde.

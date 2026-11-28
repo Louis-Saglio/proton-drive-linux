@@ -71,3 +71,27 @@ le même test, pas par d'autres appareils.
   sable comprise).
 - Le nom d'hôte de la machine apparaît dans les copies de conflit créées sur le vrai compte
   (`… (conflicted copy <hôte> <date>).txt`) : c'est voulu, c'est ce que Louis verra.
+
+## Hérité du ticket 015
+
+- `sync --once` observe désormais le distant par le flux d'événements (ARCHITECTURE § 7.2) :
+  premier lancement = amorçage (`events/latest` puis examen complet), ensuite seulement les
+  pages d'événements et les relectures par ID. L'essai du ticket 015 (`live_sync_once.rs`) a
+  passé sur le vrai compte : routes d'événements acceptées, écho absorbé, changements d'ailleurs
+  vus dès l'exécution suivante. Le scénario relance `sync --once` (3 fois au plus, 10 s d'écart)
+  tant qu'un changement d'ailleurs n'est pas vu : garder ce motif (le flux peut retarder de
+  quelques secondes sur l'écriture) et mesurer cette latence (« seen after N run(s) »).
+- Contre Proton, une marque d'événement n'est pas relue avant 3 s (`PROTON_READ_DELAY`,
+  `remote/proton.rs`) : chaque exécution qui ingère des événements attend ces secondes. Mesurer
+  si 3 s suffisent (une relecture périmée identique au miroir cacherait un changement) ; le délai
+  est une hypothèse `[S]` de la note 10.
+- Une exécution qui laisse une vérification en attente (absence à confirmer à 30 s, relecture
+  périmée) finit en `Incomplete` avec « N change(s) in Proton Drive are still being checked » :
+  pour une suppression définitive (`Delete`, type 0), il faut deux exécutions à 30 s au moins.
+  La corbeille (type 3 + état relu `Trashed`) suffit en une.
+- À capturer : la forme réelle d'un événement de restauration (type 2 ou 3 ?), d'un déplacement
+  entre dossiers, d'une suppression définitive (incertitudes 2 à 4 de la note 10) ; le faux
+  serveur les dérive aujourd'hui de la différence d'état (`fake-proton/src/events.rs` :
+  création 1, corbeille 3, restauration 2, révision 2, renommage/déplacement 3, suppression 0).
+- Ne jamais vider la corbeille ni supprimer définitivement en essai réel : le type 0 reste testé
+  hors ligne seulement.

@@ -43,7 +43,7 @@ pub struct ApiBase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
+pub enum Target {
     Production,
     /// The fake server of the tests; never the network.
     Loopback,
@@ -89,6 +89,11 @@ impl ApiBase {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.url
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Target {
+        self.target
     }
 }
 
@@ -443,6 +448,20 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::ReadOnly,
         &[],
     ),
+    // The event stream of a volume (note 10 § 1.1): its latest event, and the light (v2) events
+    // after a given one. Reads only: the cursor is the client's, nothing changes on the server.
+    allowed(
+        Method::Get,
+        "drive/volumes/{id}/events/latest",
+        Effect::ReadOnly,
+        &[],
+    ),
+    allowed(
+        Method::Get,
+        "drive/v2/volumes/{id}/events/{id}",
+        Effect::ReadOnly,
+        &[],
+    ),
     // Metadata writes (note 02 § 9), each sent once and never replayed. There is deliberately no
     // route for permanent deletion (`trash/delete_multiple`, `delete_multiple`, `remove-mine`)
     // nor for emptying the trash: pdrive only ever moves things to the trash.
@@ -773,6 +792,9 @@ pub enum ApiCode {
     /// 2028: blocked, also seen for "this version of the app is no longer supported".
     Blocked,
     TemporarilyDisabled,
+    /// 2061: an identifier the server cannot read (an event cursor it does not know the shape
+    /// of, note 10 § 1.4).
+    InvalidId,
     AppVersionNameInvalid,
     AlreadyExists,
     NotExists,
@@ -803,6 +825,7 @@ impl ApiCode {
             2011 => Self::NotEnoughPermissions,
             2028 => Self::Blocked,
             2032 => Self::TemporarilyDisabled,
+            2061 => Self::InvalidId,
             2064 => Self::AppVersionNameInvalid,
             2500 => Self::AlreadyExists,
             2501 => Self::NotExists,
@@ -832,6 +855,7 @@ impl ApiCode {
             Self::NotEnoughPermissions => 2011,
             Self::Blocked => 2028,
             Self::TemporarilyDisabled => 2032,
+            Self::InvalidId => 2061,
             Self::AppVersionNameInvalid => 2064,
             Self::AlreadyExists => 2500,
             Self::NotExists => 2501,

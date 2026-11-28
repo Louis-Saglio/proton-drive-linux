@@ -10,7 +10,8 @@
 //! - [`delta`]: pairing of the three states and per-side deltas (§ 6.2);
 //! - [`reconcile`]: the plan (§ 6.3, § 6.4);
 //! - [`conflict_name`]: names of conflict copies;
-//! - [`guards`]: root checks and held deletions (§ 6.7).
+//! - [`guards`]: root checks and held deletions (§ 6.7);
+//! - [`remote_decision`]: the remote mirror and what the remote events make of it (§ 6.6).
 //!
 //! See `ARCHITECTURE.md` at the repository root.
 
@@ -19,6 +20,7 @@ pub mod delta;
 pub mod guards;
 pub mod model;
 pub mod reconcile;
+pub mod remote_decision;
 
 pub use conflict_name::{ConflictLabel, ConflictTime, DeviceName, conflict_copy_name};
 pub use delta::{DeletionProof, Delta, Pairing, UnknownCause, pair};

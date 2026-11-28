@@ -37,6 +37,9 @@ impl Clock for FixedClock {
             local: ConflictTime::new(2027, 1, 15, 8, 0, 0).unwrap(),
         }
     }
+
+    // The memory drive has no read delay: nothing is ever waited for.
+    fn wait_until(&mut self, _at: UnixSeconds) {}
 }
 
 /// Crashes at the `at`-th boundary (counting from 1).

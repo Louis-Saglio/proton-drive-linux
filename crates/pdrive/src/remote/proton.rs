@@ -1,33 +1,58 @@
 //! [`RemoteDrive`] on Proton Drive, through `pdrive-proton`'s [`DriveClient`].
 //!
-//! The client acts on the nodes as it listed them: every write takes the node and its parent
-//! folder (with its unlocked key) from the last [`RemoteDrive::list`], and `DriveClient`
-//! re-reads them by ID before writing. A node that is not in the last listing (created by an
-//! upload earlier in the same plan, for instance) cannot be acted on: `Changed`, and the next
-//! cycle lists it.
+//! Every write takes the node and its parent folder (with its unlocked key) as pdrive last read
+//! them, and `DriveClient` re-reads them by ID before writing. The adapter keeps every node it
+//! decrypted; a node a write needs and that was not read in this process is read (and its chain
+//! of parents unlocked) on demand.
+//!
+//! **Only what is below the synced folder is decrypted**: a node read by ID is decrypted with
+//! its parent's key when that parent is the synced root or a folder below it; anything else on
+//! the volume (the stream gives events for all of it, note 10 § 8.2, I1) is only read in clear —
+//! where it is, whether it is active — never its name.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use pdrive_engine::guards::{RemoteRootObservation, RemoteRootStatus};
+use pdrive_engine::remote_decision::{
+    DelaySeconds, EventKind, MirrorFile, MirrorKind, MirrorName, Placement, PlacementState,
+    ReadNode, ReadState, RemoteEvent,
+};
 use pdrive_engine::{
     Completeness, FileSize, LinkId, ModificationTime, RevisionId, Sha1Digest, UnknownReason,
     VolumeId,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount};
+use pdrive_proton::api::{ApiCode, SendError, Target};
 use pdrive_proton::drive::{
     self as proton_drive, AbortCause, BatchOutcome, DriveClient, ListedNode, MyFiles, NewName,
-    NodeKind, NodeState, Resolved, UnlockedFolder, list_folder, read_link_states,
+    NodeKind, NodeRead, NodeState, Resolved, UnlockedFolder, read_link_states,
 };
+use pdrive_proton::events::{self as proton_events, EventsSinceError};
 use pdrive_proton::ids;
-use pdrive_proton::session::AuthenticatedClient;
+use pdrive_proton::session::{AuthenticatedClient, RequestError};
 
 use super::{
-    CreateFolderError, DownloadError, Downloaded, ListError, MoveError, ReadStatesError,
-    RemoteDrive, RemoteEntry, RemoteLinkState, RemoteListing, RemotePlace, RemoteState, TrashError,
-    UploadError, UploadRevisionError, UploadedFile, UploadedRevision,
+    CreateFolderError, DownloadError, Downloaded, EventPage, EventsError, LatestEventError,
+    ListChildrenError, MoveError, ObserveRootError, Pagination, ReadNodesError,
+    ReadPlacementsError, RemoteDrive, RemotePlace, TrashError, UploadError, UploadRevisionError,
+    UploadedFile, UploadedRevision,
 };
-use crate::state::{MirrorFile, MirrorKind, MirrorName};
+use crate::state::EventCursor;
+
+/// How long a read by ID may lag behind a write on Proton (note 10 § 8.2, I6: the web client
+/// waits 500 ms after its own writes, its search indexer 5 s; [S] 3 s, the note's choice). The
+/// fake server of the tests has no replicas.
+const PROTON_READ_DELAY: DelaySeconds = DelaySeconds(3);
+
+/// Longest chain of folders not yet unlocked that is unlocked to decrypt one node.
+const MAX_UNLOCK_DEPTH: usize = 64;
+
+/// Why a node could not be made ready for a write.
+enum Fetch {
+    SignedOut,
+    Failed(String),
+}
 
 /// The synced folder of "My files", on Proton.
 pub struct ProtonDrive<'a> {
@@ -37,7 +62,7 @@ pub struct ProtonDrive<'a> {
     drive: DriveClient<'a>,
     /// The synced folder, as `pdrive sync` resolved it from the path recorded at init.
     root: Resolved<'a>,
-    /// Every node of the last listing, folders with their unlocked key.
+    /// Every node decrypted so far (all below the synced folder), folders with their key.
     listed: HashMap<ids::LinkId, ListedNode>,
 }
 
@@ -93,14 +118,139 @@ impl<'a> ProtonDrive<'a> {
         &self.root.node().link_id
     }
 
-    /// A folder of the last listing (or the synced root), ready to be written in.
+    /// A folder decrypted so far (or the synced root), ready to be written in.
     fn folder(&self, link: &LinkId) -> Option<&UnlockedFolder> {
-        if link.0 == self.root_link().as_str() {
+        self.folder_key(&proton_link(link)?)
+    }
+
+    fn folder_key(&self, link: &ids::LinkId) -> Option<&UnlockedFolder> {
+        if link == self.root_link() {
             return self.root.folder();
         }
-        self.listed
-            .get(&proton_link(link)?)
-            .and_then(ListedNode::folder)
+        self.listed.get(link).and_then(ListedNode::folder)
+    }
+
+    fn fetch_failure(&self, message: String) -> Fetch {
+        if self.client.is_signed_out() {
+            Fetch::SignedOut
+        } else {
+            Fetch::Failed(message)
+        }
+    }
+
+    /// Each of `ids` read by ID, decrypted when its parent's key is at hand.
+    fn read_raw(&self, ids: &[ids::LinkId]) -> Result<HashMap<ids::LinkId, NodeRead>, Fetch> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        proton_drive::read_nodes(self.client, self.account, self.my_files, ids, &|parent| {
+            self.folder_key(parent)
+        })
+        .map_err(|error| self.fetch_failure(format!("cannot read nodes by ID: {error}")))
+    }
+
+    /// Makes the key of `folder` available if it is below the synced root: reads its chain of
+    /// parents up to a folder already unlocked, then decrypts it downwards. `false`: not below
+    /// the synced root (or gone, or not a folder whose key opens). `outside` remembers, for one
+    /// read, the folders found not to be below it.
+    fn unlock(
+        &mut self,
+        folder: &ids::LinkId,
+        outside: &mut HashSet<ids::LinkId>,
+    ) -> Result<bool, Fetch> {
+        let mut chain: Vec<ids::LinkId> = Vec::new();
+        let mut current = folder.clone();
+        let mut reached = false;
+        for _ in 0..MAX_UNLOCK_DEPTH {
+            if self.folder_key(&current).is_some() {
+                reached = true;
+                break;
+            }
+            if outside.contains(&current) {
+                break;
+            }
+            chain.push(current.clone());
+            let placement =
+                read_link_states(self.client, self.my_files, std::slice::from_ref(&current))
+                    .map_err(|error| {
+                        self.fetch_failure(format!("cannot read nodes by ID: {error}"))
+                    })?;
+            match placement
+                .get(&current)
+                .and_then(|state| state.parent.clone())
+            {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        if !reached {
+            outside.extend(chain);
+            return Ok(false);
+        }
+        for link in chain.iter().rev() {
+            let mut read = self.read_raw(std::slice::from_ref(link))?;
+            match read.remove(link) {
+                Some(NodeRead::Decoded(listed)) if listed.folder().is_some() => {
+                    self.listed.insert(link.clone(), *listed);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The node `link`, read and decrypted now if this process has not read it yet.
+    fn ensure_node(&mut self, link: &LinkId) -> Result<bool, Fetch> {
+        let Some(id) = proton_link(link) else {
+            return Ok(false);
+        };
+        if self.listed.contains_key(&id) {
+            return Ok(true);
+        }
+        self.read_decoded(std::slice::from_ref(&id))?;
+        Ok(self.listed.contains_key(&id))
+    }
+
+    /// The folder `link` (the synced root or below), unlocked now if it is not yet.
+    fn ensure_folder(&mut self, link: &LinkId) -> Result<bool, Fetch> {
+        let Some(id) = proton_link(link) else {
+            return Ok(false);
+        };
+        self.unlock(&id, &mut HashSet::new())
+    }
+
+    /// Reads `ids`, unlocking the parents of those below the synced root, and keeps every node
+    /// decrypted.
+    fn read_decoded(
+        &mut self,
+        ids: &[ids::LinkId],
+    ) -> Result<HashMap<ids::LinkId, ReadNode>, Fetch> {
+        let mut reads = self.read_raw(ids)?;
+        let mut outside: HashSet<ids::LinkId> = HashSet::new();
+        let mut again: Vec<ids::LinkId> = Vec::new();
+        let locked: Vec<(ids::LinkId, ids::LinkId)> = reads
+            .iter()
+            .filter_map(|(id, read)| match read {
+                NodeRead::Locked(locked) => {
+                    locked.parent.clone().map(|parent| (id.clone(), parent))
+                }
+                NodeRead::Decoded(_) => None,
+            })
+            .collect();
+        for (id, parent) in locked {
+            if self.unlock(&parent, &mut outside)? {
+                again.push(id);
+            }
+        }
+        reads.extend(self.read_raw(&again)?);
+        let mut answer = HashMap::with_capacity(reads.len());
+        for (id, read) in reads {
+            answer.insert(id.clone(), engine_read(&read));
+            if let NodeRead::Decoded(listed) = read {
+                self.listed.insert(id, *listed);
+            }
+        }
+        Ok(answer)
     }
 
     fn node(&self, link: &LinkId) -> Option<&ListedNode> {
@@ -117,121 +267,142 @@ impl<'a> ProtonDrive<'a> {
                 .is_ok_and(|name| name.as_str() == place.name.as_str())
     }
 
+    /// The node `link` and its parent folder, ready for a write on the node's content.
+    fn ensure_node_and_parent(&mut self, link: &LinkId) -> Result<bool, Fetch> {
+        if !self.ensure_node(link)? {
+            return Ok(false);
+        }
+        let parent = self
+            .node(link)
+            .and_then(|listed| listed.node().parent.as_ref())
+            .map(engine_link);
+        match parent {
+            Some(parent) => self.ensure_folder(&parent),
+            None => Ok(false),
+        }
+    }
+
     fn new_name(place: &RemotePlace) -> Result<NewName, String> {
         NewName::new(place.name.as_str().to_owned()).map_err(|error| error.to_string())
     }
 }
 
 impl RemoteDrive for ProtonDrive<'_> {
-    fn list(&mut self) -> Result<RemoteListing, ListError> {
-        let failed = |client: &AuthenticatedClient, message: String| {
-            if client.is_signed_out() {
-                ListError::SignedOut
-            } else {
-                ListError::Failed(message)
-            }
-        };
+    fn read_delay(&self) -> DelaySeconds {
+        match self.client.api().base().target() {
+            Target::Production => PROTON_READ_DELAY,
+            Target::Loopback => DelaySeconds(0),
+        }
+    }
+
+    fn observe_root(&mut self) -> Result<RemoteRootObservation, ObserveRootError> {
         let root_link = self.root_link().clone();
-        let root_state =
-            read_link_states(self.client, self.my_files, std::slice::from_ref(&root_link))
-                .map_err(|error| {
-                    failed(
-                        self.client,
-                        format!("cannot read the synced folder: {error}"),
-                    )
-                })?;
-        let status = match root_state.get(&root_link).map(|state| state.state) {
+        let state = read_link_states(self.client, self.my_files, std::slice::from_ref(&root_link))
+            .map_err(|error| {
+                if self.client.is_signed_out() {
+                    ObserveRootError::SignedOut
+                } else {
+                    ObserveRootError::Failed(format!("cannot read the synced folder: {error}"))
+                }
+            })?;
+        let status = match state.get(&root_link).map(|state| state.state) {
             Some(NodeState::Active) => RemoteRootStatus::Active,
             Some(NodeState::Trashed) => RemoteRootStatus::Trashed,
             Some(NodeState::Draft) | None => RemoteRootStatus::Missing,
         };
-        let root = RemoteRootObservation {
+        Ok(RemoteRootObservation {
             volume: VolumeId(self.my_files.volume().as_str().to_owned()),
             link: engine_link(&root_link),
             status,
-        };
-        self.listed.clear();
-        let mut entries = Vec::new();
-        if status != RemoteRootStatus::Active {
-            return Ok(RemoteListing { root, entries });
-        }
-        let mut pending: VecDeque<ids::LinkId> = VecDeque::from([root_link.clone()]);
-        while let Some(folder_link) = pending.pop_front() {
-            let children = {
-                let folder = if folder_link == root_link {
-                    self.root.folder()
-                } else {
-                    self.listed.get(&folder_link).and_then(ListedNode::folder)
-                };
-                let Some(folder) = folder else {
-                    continue;
-                };
-                list_folder(self.client, self.account, self.my_files, folder).map_err(|error| {
-                    failed(
-                        self.client,
-                        format!("cannot list the remote folder: {error}"),
-                    )
-                })?
-            };
-            for child in children {
-                let node = child.node();
-                // Trashed children are not in the folder for the user; a draft has no content
-                // yet (an upload in progress, ours or another client's).
-                if node.state != NodeState::Active {
-                    continue;
-                }
-                let name = match (&node.name, &node.node_key) {
-                    (Ok(name), Ok(())) => MirrorName::Decrypted(name.as_str().to_owned()),
-                    _ => MirrorName::Undecryptable,
-                };
-                let kind = match node.kind {
-                    NodeKind::Folder if child.folder().is_some() => {
-                        pending.push_back(node.link_id.clone());
-                        MirrorKind::Folder(Completeness::Complete)
-                    }
-                    NodeKind::Folder => MirrorKind::Folder(Completeness::Unknown(UnknownReason(
-                        "its key cannot be unlocked".to_owned(),
-                    ))),
-                    NodeKind::File => {
-                        let Some(revision) = &node.revision else {
-                            continue;
-                        };
-                        let attributes = node.attributes.as_ref().ok();
-                        MirrorKind::File(MirrorFile {
-                            revision: engine_revision(revision),
-                            previous_revision: None,
-                            size: attributes
-                                .and_then(|attributes| attributes.size)
-                                .map(|size| FileSize(size.get())),
-                            sha1: attributes
-                                .and_then(|attributes| attributes.sha1)
-                                .map(engine_sha1),
-                        })
-                    }
-                };
-                entries.push(RemoteEntry {
-                    link: engine_link(&node.link_id),
-                    parent: engine_link(&folder_link),
-                    name,
-                    kind,
-                });
-                self.listed.insert(node.link_id.clone(), child);
-            }
-        }
-        Ok(RemoteListing { root, entries })
+        })
     }
 
-    fn read_states(
+    fn latest_event(&mut self) -> Result<EventCursor, LatestEventError> {
+        match proton_events::latest_event(self.client, self.my_files.volume()) {
+            Ok(latest) => Ok(EventCursor(latest.as_str().to_owned())),
+            Err(proton_events::LatestEventError::VolumeUnavailable) => {
+                Err(LatestEventError::VolumeUnavailable)
+            }
+            Err(_) if self.client.is_signed_out() => Err(LatestEventError::SignedOut),
+            Err(error) => Err(LatestEventError::Failed(format!(
+                "cannot read the latest event of the volume: {error}"
+            ))),
+        }
+    }
+
+    fn events_since(&mut self, cursor: &EventCursor) -> Result<EventPage, EventsError> {
+        let Ok(cursor) = ids::EventId::new(cursor.0.clone()) else {
+            // A cursor pdrive cannot even send: as a cursor the server refuses.
+            return Err(EventsError::CursorRefused);
+        };
+        let page = match proton_events::events_since(self.client, self.my_files.volume(), &cursor) {
+            Ok(page) => page,
+            Err(EventsSinceError::CursorRefused) => return Err(EventsError::CursorRefused),
+            Err(EventsSinceError::VolumeUnavailable) => return Err(EventsError::VolumeUnavailable),
+            Err(_) if self.client.is_signed_out() => return Err(EventsError::SignedOut),
+            Err(error) => {
+                return Err(EventsError::Failed(format!(
+                    "cannot read the events of the volume: {error}"
+                )));
+            }
+        };
+        Ok(match page {
+            proton_events::EventPage::Refresh { latest } => EventPage::Refresh {
+                latest: EventCursor(latest.as_str().to_owned()),
+            },
+            proton_events::EventPage::Events {
+                events,
+                next,
+                pagination,
+            } => EventPage::Events {
+                events: events
+                    .into_iter()
+                    .map(|event| RemoteEvent {
+                        kind: match event.kind {
+                            proton_events::EventKind::Delete => EventKind::Delete,
+                            proton_events::EventKind::Create => EventKind::Create,
+                            proton_events::EventKind::Update => EventKind::Update,
+                            proton_events::EventKind::UpdateMetadata => EventKind::UpdateMetadata,
+                            proton_events::EventKind::Unknown(_) => EventKind::Unknown,
+                        },
+                        link: event.link.as_ref().map(engine_link),
+                    })
+                    .collect(),
+                next: EventCursor(next.as_str().to_owned()),
+                pagination: match pagination {
+                    proton_events::Pagination::More => Pagination::More,
+                    proton_events::Pagination::Last => Pagination::Last,
+                },
+            },
+        })
+    }
+
+    fn read_nodes(
         &mut self,
         links: &[LinkId],
-    ) -> Result<HashMap<LinkId, RemoteLinkState>, ReadStatesError> {
+    ) -> Result<HashMap<LinkId, ReadNode>, ReadNodesError> {
         // A stored link is always valid (the database checks it); skip one that is not.
-        let asked: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
-        let states = read_link_states(self.client, self.my_files, &asked).map_err(|error| {
+        let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
+        let reads = self.read_decoded(&ids).map_err(|failure| match failure {
+            Fetch::SignedOut => ReadNodesError::SignedOut,
+            Fetch::Failed(message) => ReadNodesError::Failed(message),
+        })?;
+        Ok(reads
+            .into_iter()
+            .map(|(id, read)| (engine_link(&id), read))
+            .collect())
+    }
+
+    fn read_placements(
+        &mut self,
+        links: &[LinkId],
+    ) -> Result<HashMap<LinkId, Placement>, ReadPlacementsError> {
+        let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
+        let states = read_link_states(self.client, self.my_files, &ids).map_err(|error| {
             if self.client.is_signed_out() {
-                ReadStatesError::SignedOut
+                ReadPlacementsError::SignedOut
             } else {
-                ReadStatesError::Failed(format!("cannot read nodes by ID: {error}"))
+                ReadPlacementsError::Failed(format!("cannot read nodes by ID: {error}"))
             }
         })?;
         Ok(states
@@ -239,21 +410,40 @@ impl RemoteDrive for ProtonDrive<'_> {
             .map(|(link, state)| {
                 (
                     engine_link(&link),
-                    RemoteLinkState {
+                    Placement {
                         parent: state.parent.as_ref().map(engine_link),
-                        state: match state.state {
-                            NodeState::Active => RemoteState::Active,
-                            NodeState::Trashed => RemoteState::Trashed,
-                            NodeState::Draft => RemoteState::Draft,
-                        },
+                        state: placement_state(state.state),
                     },
                 )
             })
             .collect())
     }
 
+    fn list_children(&mut self, folder: &LinkId) -> Result<Vec<LinkId>, ListChildrenError> {
+        let Some(folder) = proton_link(folder) else {
+            return Err(ListChildrenError::NotFound);
+        };
+        match proton_drive::list_children(self.client, self.my_files.volume(), &folder) {
+            Ok(children) => Ok(children.iter().map(engine_link).collect()),
+            Err(proton_drive::ListChildrenError::Request(RequestError::Send(SendError::Api {
+                failure,
+                ..
+            }))) if failure.code == Some(ApiCode::NotExists) => Err(ListChildrenError::NotFound),
+            Err(_) if self.client.is_signed_out() => Err(ListChildrenError::SignedOut),
+            Err(error) => Err(ListChildrenError::Failed(format!(
+                "cannot list the remote folder: {error}"
+            ))),
+        }
+    }
+
     fn create_folder(&mut self, at: &RemotePlace) -> Result<LinkId, CreateFolderError> {
         let name = Self::new_name(at).map_err(CreateFolderError::Failed)?;
+        match self.ensure_folder(&at.parent) {
+            Ok(true) => {}
+            Ok(false) => return Err(CreateFolderError::Changed),
+            Err(Fetch::SignedOut) => return Err(CreateFolderError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(CreateFolderError::Failed(message)),
+        }
         let Some(parent) = self.folder(&at.parent) else {
             return Err(CreateFolderError::Changed);
         };
@@ -282,6 +472,12 @@ impl RemoteDrive for ProtonDrive<'_> {
         modified: ModificationTime,
     ) -> Result<UploadedFile, UploadError> {
         let name = Self::new_name(at).map_err(UploadError::Failed)?;
+        match self.ensure_folder(&at.parent) {
+            Ok(true) => {}
+            Ok(false) => return Err(UploadError::Changed),
+            Err(Fetch::SignedOut) => return Err(UploadError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(UploadError::Failed(message)),
+        }
         let Some(parent) = self.folder(&at.parent) else {
             return Err(UploadError::Changed);
         };
@@ -328,6 +524,12 @@ impl RemoteDrive for ProtonDrive<'_> {
                 "the synced revision is not a valid identifier".to_owned(),
             ));
         };
+        match self.ensure_node_and_parent(link) {
+            Ok(true) => {}
+            Ok(false) => return Err(UploadRevisionError::Changed),
+            Err(Fetch::SignedOut) => return Err(UploadRevisionError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(UploadRevisionError::Failed(message)),
+        }
         let Some(listed) = self.node(link) else {
             return Err(UploadRevisionError::Changed);
         };
@@ -388,6 +590,12 @@ impl RemoteDrive for ProtonDrive<'_> {
         revision: &RevisionId,
         mut destination: &mut dyn Write,
     ) -> Result<Downloaded, DownloadError> {
+        match self.ensure_node_and_parent(link) {
+            Ok(true) => {}
+            Ok(false) => return Err(DownloadError::Changed),
+            Err(Fetch::SignedOut) => return Err(DownloadError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(DownloadError::Failed(message)),
+        }
         let Some(listed) = self.node(link) else {
             return Err(DownloadError::Changed);
         };
@@ -430,6 +638,15 @@ impl RemoteDrive for ProtonDrive<'_> {
         to: &RemotePlace,
     ) -> Result<(), MoveError> {
         let name = Self::new_name(to).map_err(MoveError::Failed)?;
+        let ready = self.ensure_node(link).and_then(|node| {
+            Ok(node && self.ensure_folder(&from.parent)? && self.ensure_folder(&to.parent)?)
+        });
+        match ready {
+            Ok(true) => {}
+            Ok(false) => return Err(MoveError::Changed),
+            Err(Fetch::SignedOut) => return Err(MoveError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(MoveError::Failed(message)),
+        }
         let Some(listed) = self.node(link) else {
             return Err(MoveError::Changed);
         };
@@ -487,6 +704,12 @@ impl RemoteDrive for ProtonDrive<'_> {
         expected: &RemotePlace,
         expected_revision: Option<&RevisionId>,
     ) -> Result<(), TrashError> {
+        match self.ensure_node(link) {
+            Ok(true) => {}
+            Ok(false) => return Err(TrashError::Changed),
+            Err(Fetch::SignedOut) => return Err(TrashError::SignedOut),
+            Err(Fetch::Failed(message)) => return Err(TrashError::Failed(message)),
+        }
         let Some(listed) = self.node(link) else {
             return Err(TrashError::Changed);
         };
@@ -521,5 +744,83 @@ impl RemoteDrive for ProtonDrive<'_> {
                 "no answer for it from Proton".to_owned(),
             )),
         }
+    }
+}
+
+fn placement_state(state: NodeState) -> PlacementState {
+    match state {
+        NodeState::Active => PlacementState::Active,
+        NodeState::Trashed => PlacementState::Trashed,
+        NodeState::Draft => PlacementState::Draft,
+    }
+}
+
+/// What the engine needs of a node read by ID.
+fn engine_read(read: &NodeRead) -> ReadNode {
+    match read {
+        NodeRead::Decoded(listed) => {
+            let node = listed.node();
+            let parent = node.parent.as_ref().map(engine_link);
+            let state = match (node.state, node.kind, &node.revision) {
+                (NodeState::Trashed, ..) => ReadState::Trashed,
+                (NodeState::Draft, ..) | (NodeState::Active, NodeKind::File, None) => {
+                    ReadState::Draft
+                }
+                (NodeState::Active, kind, revision) => ReadState::Active {
+                    name: match (&node.name, &node.node_key) {
+                        (Ok(name), Ok(())) => MirrorName::Decrypted(name.as_str().to_owned()),
+                        _ => MirrorName::Undecryptable,
+                    },
+                    kind: match (kind, revision) {
+                        (NodeKind::Folder, _) if listed.folder().is_some() => {
+                            MirrorKind::Folder(Completeness::Complete)
+                        }
+                        (NodeKind::Folder, _) | (NodeKind::File, None) => {
+                            MirrorKind::Folder(Completeness::Unknown(UnknownReason(
+                                "its key cannot be unlocked".to_owned(),
+                            )))
+                        }
+                        (NodeKind::File, Some(revision)) => {
+                            let attributes = node.attributes.as_ref().ok();
+                            MirrorKind::File(MirrorFile {
+                                revision: engine_revision(revision),
+                                previous_revision: None,
+                                size: attributes
+                                    .and_then(|attributes| attributes.size)
+                                    .map(|size| FileSize(size.get())),
+                                sha1: attributes
+                                    .and_then(|attributes| attributes.sha1)
+                                    .map(engine_sha1),
+                            })
+                        }
+                    },
+                },
+            };
+            ReadNode { parent, state }
+        }
+        NodeRead::Locked(locked) => ReadNode {
+            parent: locked.parent.as_ref().map(engine_link),
+            state: match (locked.state, locked.kind, &locked.revision) {
+                (NodeState::Trashed, ..) => ReadState::Trashed,
+                (NodeState::Draft, ..) | (NodeState::Active, NodeKind::File, None) => {
+                    ReadState::Draft
+                }
+                (NodeState::Active, NodeKind::Folder, _) => ReadState::Active {
+                    name: MirrorName::Undecryptable,
+                    kind: MirrorKind::Folder(Completeness::Unknown(UnknownReason(
+                        "it is not below the synced folder".to_owned(),
+                    ))),
+                },
+                (NodeState::Active, NodeKind::File, Some(revision)) => ReadState::Active {
+                    name: MirrorName::Undecryptable,
+                    kind: MirrorKind::File(MirrorFile {
+                        revision: engine_revision(revision),
+                        previous_revision: None,
+                        size: None,
+                        sha1: None,
+                    }),
+                },
+            },
+        },
     }
 }

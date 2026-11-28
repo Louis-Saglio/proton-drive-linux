@@ -31,8 +31,10 @@ pub use drive::{
 };
 mod upload;
 pub use upload::packet_version;
+mod events;
 mod keys;
 mod writes;
+pub use events::{DEFAULT_EVENTS_PAGE_SIZE, FakeEvent};
 pub use keys::{
     FakeAddress, FakeAddressKey, FakeOtherUser, FakeUserKey, KeyFactoryError, KeyMaterial,
     address_key, legacy_address_key, other_user, user_key,
@@ -190,6 +192,11 @@ struct State {
     /// Keep only the hash of uploaded blocks, not their bytes: for the memory measure of an
     /// upload, which must not count the fake's own copy of the file.
     discard_uploaded_content: bool,
+    /// The volume's event stream, derived from every change of the Drive.
+    journal: events::Journal,
+    /// `volumes/{id}/links` answers from this older Drive for so many more batches: a read that
+    /// lags behind the writes ([R] note 10 § 8.2, I6).
+    stale_links: Option<(u32, FakeDrive)>,
 }
 
 type DriveChange = Box<dyn FnOnce(&mut FakeDrive) + Send>;
@@ -263,6 +270,8 @@ impl FakeProton {
                 change_before: Vec::new(),
                 upload_tokens: HashMap::new(),
                 discard_uploaded_content: false,
+                journal: events::Journal::new(),
+                stale_links: None,
             }),
             hook: Mutex::new(None),
         });
@@ -431,9 +440,81 @@ impl FakeProton {
     /// Runs `change` on the Drive the fake serves, between two requests: a test alters a block,
     /// a signature, a revision, as the server (or someone else) might.
     pub fn change_drive(&self, change: impl FnOnce(&mut FakeDrive)) {
-        if let Some(drive) = self.shared.state().user.drive.as_mut() {
+        let mut state = self.shared.state();
+        let before = events::snapshot(state.user.drive.as_ref());
+        if let Some(drive) = state.user.drive.as_mut() {
             change(drive);
         }
+        let State { journal, user, .. } = &mut *state;
+        journal.record(&before, user.drive.as_ref());
+    }
+
+    /// Events per page of `events/{id}` from now on.
+    pub fn set_events_page_size(&self, size: usize) {
+        self.shared.state().journal.page_size = size.max(1);
+    }
+
+    /// Every event cursor handed out so far is forgotten: asking from one gets `Refresh`.
+    pub fn forget_event_cursors(&self) {
+        self.shared.state().journal.forget_cursors();
+    }
+
+    /// The cursor moves on with no event for the user (note 10 § 4, « avance à vide »).
+    pub fn advance_events_silently(&self) {
+        self.shared.state().journal.advance_silently();
+    }
+
+    /// From now on, every event of a page comes twice.
+    pub fn duplicate_events(&self) {
+        let journal = &mut self.shared.state().journal;
+        journal.delivery = match journal.delivery {
+            events::Delivery::AsRecorded | events::Delivery::Duplicated => {
+                events::Delivery::Duplicated
+            }
+            events::Delivery::Reversed | events::Delivery::Both => events::Delivery::Both,
+        };
+    }
+
+    /// From now on, the events of a page come in reverse order.
+    pub fn reverse_event_pages(&self) {
+        let journal = &mut self.shared.state().journal;
+        journal.delivery = match journal.delivery {
+            events::Delivery::AsRecorded | events::Delivery::Reversed => events::Delivery::Reversed,
+            events::Delivery::Duplicated | events::Delivery::Both => events::Delivery::Both,
+        };
+    }
+
+    /// From now on, `events/{id}` refuses every cursor with code 2061.
+    pub fn refuse_event_cursors(&self) {
+        self.shared.state().journal.service = events::Service::RefusingCursors;
+    }
+
+    /// From now on, both event routes answer as they should.
+    pub fn serve_events_normally(&self) {
+        self.shared.state().journal.service = events::Service::Normal;
+    }
+
+    /// From now on, both event routes answer code 2501: the volume's events are gone.
+    pub fn make_events_unavailable(&self) {
+        self.shared.state().journal.service = events::Service::Unavailable;
+    }
+
+    /// An event of the test's own making (an unknown type, an event without `Link`).
+    pub fn push_event(&self, event: FakeEvent) {
+        self.shared.state().journal.push_event(event);
+    }
+
+    /// Every event the stream recorded, oldest first.
+    #[must_use]
+    pub fn events(&self) -> Vec<FakeEvent> {
+        self.shared.state().journal.events()
+    }
+
+    /// The next `batches` reads of `volumes/{id}/links` answer from the Drive as it is now,
+    /// whatever changes in between: a read that lags behind the writes.
+    pub fn serve_stale_links(&self, batches: u32) {
+        let mut state = self.shared.state();
+        state.stale_links = state.user.drive.clone().map(|drive| (batches, drive));
     }
 
     /// The Drive as the fake holds it now (after the client's writes), to inspect with
@@ -538,9 +619,12 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
             .position(|(matches, _)| matches(&recorded))
         {
             let (_, change) = state.change_before.remove(position);
+            let before = events::snapshot(state.user.drive.as_ref());
             if let Some(drive) = state.user.drive.as_mut() {
                 change(drive);
             }
+            let State { journal, user, .. } = &mut *state;
+            journal.record(&before, user.drive.as_ref());
         }
         let persistent = state
             .persistent_faults
@@ -580,19 +664,19 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
             let shared = Arc::clone(shared);
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
-                let reply = route(&mut shared.state(), &recorded);
+                let reply = route_recorded(&mut shared.state(), &recorded);
                 respond(request, reply);
             });
         }
         Some(Fault::AnswerLate(delay)) => {
-            let reply = route(&mut shared.state(), &recorded);
+            let reply = route_recorded(&mut shared.state(), &recorded);
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
                 respond(request, reply);
             });
         }
         None => {
-            let reply = route(&mut shared.state(), &recorded);
+            let reply = route_recorded(&mut shared.state(), &recorded);
             respond(request, reply);
         }
     }
@@ -637,6 +721,15 @@ fn is_well_formed_app_version(value: &str) -> bool {
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
     name_ok && semver_ok && matches!(channel, "stable" | "beta" | "alpha")
+}
+
+/// [`route`], and the events of whatever it changed.
+fn route_recorded(state: &mut State, request: &RecordedRequest) -> Reply {
+    let before = events::snapshot(state.user.drive.as_ref());
+    let reply = route(state, request);
+    let State { journal, user, .. } = state;
+    journal.record(&before, user.drive.as_ref());
+    reply
 }
 
 fn route(state: &mut State, request: &RecordedRequest) -> Reply {
@@ -788,6 +881,38 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
             };
         }
     }
+    {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let segments: Vec<&str> = path.split('/').collect();
+        let answer = match (method, segments.as_slice()) {
+            ("GET", ["drive", "volumes", volume, "events", "latest"]) => {
+                Some((*volume, state.journal.latest_reply()))
+            }
+            ("GET", ["drive", "v2", "volumes", volume, "events", cursor]) => {
+                Some((*volume, state.journal.page_reply(cursor)))
+            }
+            _ => None,
+        };
+        if let Some((volume, answer)) = answer {
+            if !query.is_empty() {
+                return Reply::error(400, 2001, "Unexpected query string (fake-proton)");
+            }
+            return match (&state.user.drive, answer) {
+                (Some(drive), Ok(body)) if drive.volume_id == volume => Reply::ok(body),
+                (Some(drive), Err((status, code))) if drive.volume_id == volume => {
+                    Reply::error(status, code, "Injected event stream failure (fake-proton)")
+                }
+                _ => not_exists(),
+            };
+        }
+    }
+    let stale_links = match &mut state.stale_links {
+        Some((remaining, drive)) if *remaining > 0 && target.ends_with("/links") => {
+            *remaining -= 1;
+            Some(drive.clone())
+        }
+        _ => None,
+    };
     let emails: Vec<String> = state
         .user
         .addresses
@@ -917,7 +1042,11 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
             if *volume != drive.volume_id {
                 return not_exists();
             }
-            links(drive, body, &missing_from_batches)
+            links(
+                stale_links.as_ref().unwrap_or(drive),
+                body,
+                &missing_from_batches,
+            )
         }
         (
             "GET",

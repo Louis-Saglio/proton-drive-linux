@@ -710,3 +710,164 @@ fn sync_needs_init_and_init_refuses_outside_the_test_folder() {
     let without_once = world.run(&["sync"]);
     assert_eq!(without_once.status.code(), Some(2));
 }
+
+// =============================================================================================
+// The remote side through the event stream (ticket 015), on the real adapter
+// =============================================================================================
+
+#[test]
+fn a_folder_moved_out_of_the_synced_folder_and_back_in_follows_on_the_disk() {
+    let world = World::new();
+    world.write("docs/a.txt", b"a");
+    world.write("docs/sub/b.txt", b"b");
+    world.write("keep.txt", b"keep");
+    world.init();
+    world.synced();
+
+    // Out of the synced folder, but still in the test folder: gone from here, not deleted.
+    world.ok(&[
+        "mv",
+        &format!("{REMOTE}/docs"),
+        "/proton-drive-linux-tests/elsewhere",
+    ]);
+    let printed = world.synced();
+    assert!(
+        printed.contains("Moved to the trash: docs (deleted in Proton Drive)\n"),
+        "{printed}"
+    );
+    assert_eq!(world.local_tree(), tree(&[("keep.txt", Some(b"keep"))]));
+    assert!(world.remote_trash().is_empty());
+
+    // Back in, under another name: listed again, its whole content downloaded.
+    world.ok(&[
+        "mv",
+        "/proton-drive-linux-tests/elsewhere",
+        &format!("{REMOTE}/back"),
+    ]);
+    world.synced();
+    let expected = tree(&[
+        ("back", None),
+        ("back/a.txt", Some(b"a")),
+        ("back/sub", None),
+        ("back/sub/b.txt", Some(b"b")),
+        ("keep.txt", Some(b"keep")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+}
+
+#[test]
+fn a_file_restored_from_protons_trash_comes_back() {
+    let world = World::new();
+    world.write("b.txt", b"b");
+    world.init();
+    world.synced();
+    world.remote_rm("b.txt");
+    world.synced();
+    assert_eq!(world.local_tree(), Tree::new());
+
+    // Restored, as the web client would: one event for the link.
+    world.fake.change_drive(|drive| {
+        for link in &mut drive.links {
+            if link.state == 2 {
+                link.state = 1;
+            }
+        }
+    });
+    let printed = world.synced();
+    assert!(printed.contains("Downloaded b.txt\n"), "{printed}");
+    assert_eq!(world.local_tree(), tree(&[("b.txt", Some(b"b"))]));
+}
+
+#[test]
+fn changes_whose_events_were_forgotten_are_found_by_examining_the_tree_again() {
+    let world = World::new();
+    world.write("docs/a.txt", b"a");
+    world.write("b.txt", b"b");
+    world.init();
+    world.synced();
+
+    world.remote_mv("b.txt", "docs/b-renamed.txt");
+    world.put("docs/a.txt", b"a, second version", true);
+    world.put("new.txt", b"new", false);
+    // The server no longer knows pdrive's cursor: `Refresh`.
+    world.fake.forget_event_cursors();
+    let printed = world.synced();
+    assert!(
+        printed.contains("Moved b.txt to docs/b-renamed.txt\n"),
+        "{printed}"
+    );
+    let expected = tree(&[
+        ("docs", None),
+        ("docs/a.txt", Some(b"a, second version")),
+        ("docs/b-renamed.txt", Some(b"b")),
+        ("new.txt", Some(b"new")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+}
+
+#[test]
+fn duplicated_reversed_and_paged_events_change_nothing_more() {
+    let world = World::new();
+    world.write("a.txt", b"a");
+    world.init();
+    world.synced();
+    world.fake.set_events_page_size(1);
+    world.fake.duplicate_events();
+    world.fake.reverse_event_pages();
+    world.put("b.txt", b"b", false);
+    world.remote_mkdir("folder");
+    world.put("folder/c.txt", b"c", false);
+    world.remote_mv("a.txt", "folder/a.txt");
+    world.synced();
+    let expected = tree(&[
+        ("b.txt", Some(b"b")),
+        ("folder", None),
+        ("folder/a.txt", Some(b"a")),
+        ("folder/c.txt", Some(b"c")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.synced(), "Up to date\n");
+}
+
+#[test]
+fn an_inaccessible_event_stream_stops_the_sync_with_nothing_done() {
+    let world = World::new();
+    world.write("a.txt", b"a");
+    world.init();
+    world.synced();
+    world.remote_rm("a.txt");
+    world.fake.make_events_unavailable();
+    let output = world.sync();
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("no longer accessible"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(world.local_tree(), tree(&[("a.txt", Some(b"a"))]));
+    assert!(world.local_trash().is_empty());
+}
+
+#[test]
+fn events_elsewhere_on_the_volume_change_nothing() {
+    let world = World::new();
+    world.write("a.txt", b"a");
+    world.init();
+    world.synced();
+    world.ok(&["mkdir", "/proton-drive-linux-tests/elsewhere"]);
+    let scratch = world.home.path().join("scratch-elsewhere");
+    std::fs::write(&scratch, b"other").unwrap();
+    for index in 0..5 {
+        let destination = format!("/proton-drive-linux-tests/elsewhere/f{index}");
+        let output = world.pdrive(&[
+            OsStr::new("put"),
+            scratch.as_os_str(),
+            OsStr::new(&destination),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+    assert_eq!(world.synced(), "Up to date\n");
+    assert_eq!(world.local_tree(), tree(&[("a.txt", Some(b"a"))]));
+}

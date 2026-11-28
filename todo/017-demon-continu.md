@@ -78,3 +78,23 @@ reprise propre après coupure réseau, veille, arrêt et redémarrage ; lancé p
   publié. `SyncError::SignedOut` → `NeedsAttention` (session).
 - Les transferts sont faits dans le fil du cycle, un à la fois ; les travailleurs (§ 10) sont à
   introduire ici ou au ticket 022.
+
+## Hérité du ticket 015
+
+- Le rafraîchissement du miroir (`sync/remote_mirror.rs::refresh`) est appelé au début de chaque
+  cycle ; il lit toutes les pages disponibles puis tout ce qui est dû. Le démon l'appellera sur
+  sa minuterie d'événements (30 s ±20 %, note 10 § 10.7 ; tirage immédiat au réveil ou au retour
+  du réseau) au lieu de la seule entrée de cycle, et reprendra les marques dont l'échéance arrive
+  (`DirtyLine::due_at`, absences à confirmer à 30 s, patience de 15 min) sans attendre un
+  événement.
+- `Clock::wait_until` : `sync --once` attend le délai de relecture (3 s contre Proton) dans le
+  rafraîchissement. Le démon ne doit pas bloquer son fil de contrôle : programmer une minuterie
+  à `due_at` à la place.
+- Une panne du flux (délai, 429, 5xx) ou d'une relecture arrête aujourd'hui l'exécution
+  (`SyncError::Remote`), rien n'étant écrit : le démon en fera un état `Offline` avec le recul du
+  § 10 (× {1, 1, 2, 3, 5, 8, 13}, `Retry-After`), sans resynchronisation sur simple silence.
+  `SyncError::VolumeUnavailable` (2501) → `NeedsAttention`, rien supprimé.
+- Une page `More` qui ne fait pas avancer le curseur arrête la lecture des pages pour ce cycle
+  (pas de boucle) : le démon réessaie au tirage suivant.
+- `Problem::RemoteStillChecking(n)` dit qu'il reste des changements distants à confirmer : à
+  publier dans `status` (« Syncing » plutôt que « Up to date »).

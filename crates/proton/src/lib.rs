@@ -10,6 +10,7 @@ pub mod account;
 pub mod api;
 pub mod crypto;
 pub mod drive;
+pub mod events;
 pub mod ids;
 pub mod sandbox;
 pub mod session;

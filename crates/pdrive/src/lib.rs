@@ -1322,6 +1322,13 @@ impl Clock for SystemClock {
             local: self.zone.local_time(unix).unwrap_or_else(epoch),
         }
     }
+
+    fn wait_until(&mut self, at: UnixSeconds) {
+        let now = self.now().unix;
+        // Bounded: the refresh only waits for a read delay of a few seconds.
+        let seconds = at.0.saturating_sub(now.0).clamp(0, 60);
+        std::thread::sleep(std::time::Duration::from_secs(seconds.unsigned_abs()));
+    }
 }
 
 fn sync(
