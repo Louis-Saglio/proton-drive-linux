@@ -29,8 +29,14 @@ clap = { version = "4", features = ["derive"] }
 # a folder's descriptor. `process`: `getuid`, for the XDG trash of another file system
 # (`$topdir/.Trash-$uid`). Already in the tree through `tempfile`, same version. Also inotify
 # (`fs::inotify`, ticket 017: the watcher of the synced folder, instead of the `inotify` crate)
-# and `event`: `poll(2)` on the inotify descriptor, with a timeout.
-rustix = { version = "1", features = ["fs", "process", "event"] }
+# and `event`: `poll(2)` on the inotify descriptor, with a timeout. `net` (ticket 018):
+# `SO_PEERCRED` on the control socket, so that only a process of the same user talks to the
+# daemon (the standard library's `UnixStream::peer_cred` is not stable).
+rustix = { version = "1", features = ["fs", "process", "event", "net"] }
+# The control socket's protocol (ARCHITECTURE § 11): one JSON object per line, typed on both
+# ends, and `pdrive status --json`. Already in the tree through pdrive-proton, same versions.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # A type of error per fallible function without writing `Display` by hand.
 thiserror = "2"
 # `SIGTERM` for the daemon's clean stop (STOPPING=1, the action in progress finished or its
@@ -48,9 +54,6 @@ tempfile = "3"
 # Allocateur global de test qui mesure le pic du tas (scan de 50 000 fichiers, `scan_large.rs`),
 # comme pour les transferts de pdrive-proton ; déjà dans l'arbre.
 peak_alloc = "0.3"
-# Lire le fichier de session de l'essai réel (jetons comparés aux sorties, jamais affichés) ; déjà
-# dans l'arbre par pdrive-proton.
-serde_json = "1"
 
 [lints]
 workspace = true

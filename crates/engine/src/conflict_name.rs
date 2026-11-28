@@ -252,6 +252,51 @@ fn swap_candidate(original: &NodeName, attempt: usize) -> String {
     )
 }
 
+/// Whether `name` has the marker [`conflict_copy_name`] puts in a conflict copy's name
+/// (` (conflicted copy <device> YYYY-MM-DD HHMMSS[ N])`), whatever the device: `pdrive
+/// filestatus` shows such a file as `conflict`, so that the user knows to look at it. Copies made
+/// by another device running pdrive count too; what Dropbox names `(… conflicted copy …)` does not
+/// have the time and is not taken for one.
+#[must_use]
+pub fn is_conflict_copy_name(name: &NodeName) -> bool {
+    const MARKER: &str = " (conflicted copy ";
+    let text = name.as_str();
+    text.match_indices(MARKER).any(|(start, _)| {
+        let Some(rest) = text.get(start + MARKER.len()..) else {
+            return false;
+        };
+        let Some(close) = rest.find(')') else {
+            return false;
+        };
+        let Some(inside) = rest.get(..close) else {
+            return false;
+        };
+        // `<device> <date> <time>[ <number>]`: the device itself may hold spaces, so the stamp
+        // is read from the end.
+        let mut words: Vec<&str> = inside.rsplit(' ').collect();
+        if words.first().is_some_and(|word| {
+            !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()) && word.len() < 6
+        }) {
+            words.remove(0);
+        }
+        let shape = |word: &str, pattern: &str| {
+            word.len() == pattern.len()
+                && word.bytes().zip(pattern.bytes()).all(|(byte, expected)| {
+                    if expected == b'9' {
+                        byte.is_ascii_digit()
+                    } else {
+                        byte == expected
+                    }
+                })
+        };
+        matches!(
+            words.as_slice(),
+            [time, date, device, ..]
+                if shape(time, "999999") && shape(date, "9999-99-99") && !device.is_empty()
+        )
+    })
+}
+
 /// Whether `candidate` is one of the names [`swap_name`] gives `original`: a node parked there
 /// is already out of the way, and needs no other parking name.
 #[must_use]

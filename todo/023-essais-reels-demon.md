@@ -62,3 +62,12 @@ rafraîchissement / réponse inattendue, cadence d'événements ≥ 30 s.
 - Le test `it_runs_as_a_notify_unit_under_systemd_run` (`crates/pdrive/tests/daemon.rs`,
   `#[ignore]`) lance le démon en unité transitoire `Type=notify` contre le faux serveur : voir les
   notes du ticket 017 pour son résultat sur cette machine.
+
+## Hérité du ticket 018
+
+- `status`/`filestatus` passent par le socket (`XDG_RUNTIME_DIR` à fournir au test). Aucun appel à
+  Proton de plus : seul `reset` change le comportement distant (fusion de première synchronisation,
+  déjà essayée en réel au ticket 016).
+- À faire ici : distinguer, dans les erreurs du port distant (`EventsError`, `ObserveRootError`,
+  `ReadNodesError`…), « sans réponse » (transport, 5xx → `Offline`) d'un refus durable (4xx
+  inattendu → `Error: …`). Aujourd'hui toute panne distante qui arrête une exécution est `Offline`.

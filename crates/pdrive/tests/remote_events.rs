@@ -213,7 +213,7 @@ impl Run {
             .iter()
             .filter_map(|report| match report {
                 Report::Done(effect) => Some(effect),
-                Report::Problem(_) => None,
+                Report::Problem(_) | Report::Pending(_) => None,
             })
             .collect()
     }
@@ -223,7 +223,7 @@ impl Run {
             .iter()
             .filter_map(|report| match report {
                 Report::Problem(problem) => Some(problem),
-                Report::Done(_) => None,
+                Report::Done(_) | Report::Pending(_) => None,
             })
             .collect()
     }

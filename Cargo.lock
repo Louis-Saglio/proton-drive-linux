@@ -1451,6 +1451,7 @@ dependencies = [
  "peak_alloc",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
  "sha1",
  "signal-hook",

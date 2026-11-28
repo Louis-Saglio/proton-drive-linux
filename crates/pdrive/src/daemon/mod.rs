@@ -1,11 +1,17 @@
 //! `pdrive daemon` (ARCHITECTURE § 10, ticket 017): the sync, continuously, until `SIGTERM`.
 //!
-//! One **control** thread is the only one to touch the state database and the ports: it waits
-//! for a message or for the next moment something is due ([`schedule`]), then runs the sync
+//! One **control** thread is the only one to write the state database and to use the ports: it
+//! waits for a message or for the next moment something is due ([`schedule`]), then runs the sync
 //! (`sync_once`: local scan, remote refresh, plan, actions) or polls the event stream. Two
 //! threads feed it through one `mpsc` channel: the **inotify** watcher (`local::watch`), which
 //! drains the kernel's queue even while a transfer runs, and the **signals** thread (`SIGTERM`,
 //! `SIGINT`). Transfers run in the control thread, one at a time (workers: ticket 022).
+//!
+//! The **control socket** ([`serve`], ticket 018) has threads of its own: `pdrive status` and
+//! `filestatus` are answered from the [`serve::Snapshot`] the control thread keeps up to date
+//! (and, for `filestatus`, a read-only look at the synced state); `pause`, `resume` and `reset`
+//! reach the control thread through the same channel, with a `hold` flag that stops the run in
+//! progress at its next boundary.
 //!
 //! Nothing is ever concluded from a failure: Proton not answering is `Offline`, polled with a
 //! backoff, and the next run starts from what the database recorded. A stop leaves the intent of
@@ -17,6 +23,7 @@
 //! the status, and the errors of the ports, which carry no token.
 
 pub mod schedule;
+pub mod serve;
 pub mod systemd;
 
 use std::collections::HashSet;
@@ -29,7 +36,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use pdrive_engine::guards::DeletionAllowance;
-use pdrive_engine::{LocalPath, NodeName};
+use pdrive_engine::status::{Activity, Headline};
+use pdrive_engine::{LocalPath, NodeName, RESERVED_ROOT_NAME};
 use pdrive_proton::account::{
     FetchUserInfoError, UnlockAccountKeysError, UnlockKeyChainError, fetch_user_info,
     unlock_account_keys,
@@ -45,8 +53,8 @@ use crate::local::watch::{self, Coverage, WatchSignal};
 use crate::remote::{EventPage, EventsError, RemoteDrive};
 use crate::state::{Settings, StateDb, UnixSeconds};
 use crate::sync::{
-    self, Boundary, Clock, Interrupt, Now, Outcome, Problem, Proceed, Recovery, Report, Retries,
-    SyncError, SyncOptions,
+    self, Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Recovery, Report,
+    Retries, SyncError, SyncOptions,
 };
 use crate::{
     Environment, Exit, NO_TEST_FOLDER, Remote, SIGNED_OUT, connect_with, epoch, find_test_folder,
@@ -83,44 +91,48 @@ impl Log {
     }
 }
 
-/// What the daemon shows of itself (`pdrive status` will read it, ticket 018).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Status {
-    Starting,
-    UpToDate,
-    /// Something is left for a moment: files still being written, remote changes to confirm,
-    /// failed actions waiting for their retry.
-    Syncing,
-    Incomplete(usize),
-    WaitingForConfirmation(usize),
-    Offline(String),
-    NeedsAttention(String),
-    Error(String),
-}
-
-impl Status {
-    fn show(&self) -> String {
-        match self {
-            Self::Starting => "Starting".to_owned(),
-            Self::UpToDate => "Up to date".to_owned(),
-            Self::Syncing => "Syncing".to_owned(),
-            Self::Incomplete(problems) => {
-                format!("Synced, except {}", crate::plural(*problems, "problem"))
-            }
-            Self::WaitingForConfirmation(deletions) => format!(
-                "Waiting: {} need confirmation, nothing was deleted",
-                crate::plural(*deletions, "deletion")
-            ),
-            Self::Offline(reason) => format!("Offline ({reason})"),
-            Self::NeedsAttention(reason) => format!("Needs attention: {reason}"),
-            Self::Error(reason) => format!("Error: {reason}"),
-        }
+/// The status as the log says it: once per change of state or reason, not at every file.
+fn log_status(headline: &Headline) {
+    let line = match headline {
+        Headline::Offline(reason) => format!("Status: Offline ({reason})"),
+        headline => format!("Status: {headline}"),
+    };
+    match headline {
+        Headline::Error(_) => Log::error(&line),
+        Headline::Offline(_)
+        | Headline::NeedsAttention(_)
+        | Headline::Incomplete(_)
+        | Headline::WaitingForConfirmation(_) => Log::warn(&line),
+        Headline::NotRunning
+        | Headline::Starting
+        | Headline::UpToDate
+        | Headline::Syncing(_)
+        | Headline::Paused => Log::info(&line),
     }
 }
 
-enum Message {
+/// What a headline is, for the log: its state and its reason, not its count.
+fn headline_key(headline: &Headline) -> (&'static str, Option<String>) {
+    let reason = match headline {
+        Headline::Offline(reason) | Headline::NeedsAttention(reason) | Headline::Error(reason) => {
+            Some(reason.clone())
+        }
+        _ => None,
+    };
+    (headline.kind(), reason)
+}
+
+pub enum Message {
     Watch(WatchSignal),
     Stop,
+    /// `pdrive pause`: no run, no poll, until resumed.
+    Pause,
+    /// `pdrive resume`; `--allow-deletions` with deletions held confirms them for the next run.
+    Resume {
+        confirm_deletions: bool,
+    },
+    /// `pdrive reset`, carried out between two runs; the reply is the message for the user.
+    Reset(Sender<Result<String, String>>),
 }
 
 /// The machine's clock, in its own time zone. It never sleeps: what the refresh would wait for
@@ -149,16 +161,20 @@ impl Clock for DaemonClock {
     fn wait_until(&mut self, _at: UnixSeconds) {}
 }
 
-/// A stop asked: the run ends before its next action (or its next write of the mirror), as a
-/// crash would, its journal consistent. An action that already started is let finish, so that
-/// what it did is recorded.
-struct StopRequested(Arc<AtomicBool>);
+/// A stop asked, or a request that waits for the end of the run (pause, reset): the run ends
+/// before its next action (or its next write of the mirror), as a crash would, its journal
+/// consistent — every intent before that boundary is closed, so the next run starts as any run
+/// does. An action that already started is let finish, so that what it did is recorded.
+struct StopRequested {
+    stop: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
+}
 
 impl Interrupt for StopRequested {
     fn at(&mut self, boundary: Boundary) -> Proceed {
         match boundary {
             Boundary::BeforeIntent | Boundary::BeforeMirrorWrite
-                if self.0.load(Ordering::SeqCst) =>
+                if self.stop.load(Ordering::SeqCst) || self.hold.load(Ordering::SeqCst) =>
             {
                 Proceed::Crash
             }
@@ -269,6 +285,39 @@ fn engine_path(path: &Path) -> Option<LocalPath> {
     LocalPath::new(components?)
 }
 
+/// A path as a problem or an effect names it (`docs/a.txt`); `None` for `(unknown path)`.
+fn reported_path(text: &str) -> Option<LocalPath> {
+    let components: Option<Vec<NodeName>> = text
+        .split('/')
+        .map(|name| NodeName::new(name.to_owned()).ok())
+        .collect();
+    LocalPath::new(components?)
+}
+
+/// The local paths an effect is done with. The original of a conflict copy is not: its new
+/// version is the next action's.
+fn effect_paths(effect: &Effect) -> Vec<LocalPath> {
+    match effect {
+        Effect::Uploaded(path)
+        | Effect::UploadedRevision(path)
+        | Effect::Downloaded(path)
+        | Effect::DownloadedRevision(path)
+        | Effect::CreatedLocalFolder(path)
+        | Effect::CreatedRemoteFolder(path)
+        | Effect::TrashedLocally { path, .. }
+        | Effect::EditTrashed { path, .. } => vec![path.clone()],
+        Effect::MovedLocally { from, to } => vec![from.clone(), to.clone()],
+        Effect::EditKeptAsConflictCopy { path, copy } => vec![path.clone(), copy.clone()],
+        Effect::ConflictCopy { copy, .. } => vec![copy.clone()],
+        Effect::MovedRemotely { from, to } => [from, to]
+            .iter()
+            .filter_map(|path| reported_path(path))
+            .collect(),
+        Effect::TrashedRemotely(path) => reported_path(path).into_iter().collect(),
+        Effect::LeftoverTrashed { .. } => Vec::new(),
+    }
+}
+
 /// What the session file is now, to notice when it is replaced.
 fn file_stamp(path: &Path) -> Option<(u64, i64, i64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -303,38 +352,94 @@ struct Control {
     wall_started: SystemTime,
     /// The two clocks at the last look, to notice a suspension.
     last_look: (Duration, Option<Duration>),
-    status: Status,
+    /// What the control socket serves.
+    shared: Arc<serve::Shared>,
+    /// Raised by the socket for a request that waits for the end of the run in progress.
+    hold: Arc<AtomicBool>,
+    /// The state and reason of the last status logged.
+    logged: (&'static str, Option<String>),
     /// The problems logged by the last run: a problem is logged when it appears, not at every
     /// run.
     reported: HashSet<String>,
     /// What the startup left for the first run that goes through.
     recovery: Option<Recovery>,
+    /// `pdrive resume --allow-deletions`: the next run carries out the deletions held.
+    confirm_deletions: bool,
+    /// A request asked to look at everything again now: the wait in progress ends.
+    wake: bool,
 }
 
 /// Why a wait ended early.
 struct Stopping;
+
+/// How long the control thread waits for the request that raised `hold` to reach its channel
+/// (the socket's thread raises the flag, then sends: a moment).
+const HELD_REQUEST_PATIENCE: Duration = Duration::from_secs(2);
 
 impl Control {
     fn now(&self) -> Elapsed {
         Elapsed(self.started.elapsed())
     }
 
-    fn set_status(&mut self, status: Status) {
-        if status != self.status {
-            let line = format!("Status: {}", status.show());
-            match &status {
-                Status::Error(_) => Log::error(&line),
-                Status::Offline(_) | Status::NeedsAttention(_) | Status::Incomplete(_) => {
-                    Log::warn(&line);
-                }
-                Status::WaitingForConfirmation(_) => Log::warn(&format!(
-                    "{line} (run `pdrive sync --once --allow-deletions` with the daemon stopped \
-                     to move them to the trash)"
-                )),
-                Status::Starting | Status::UpToDate | Status::Syncing => Log::info(&line),
-            }
-            self.status = status;
+    /// Changes what the socket serves, and logs the status when its state or reason changed.
+    fn publish(&mut self, change: impl FnOnce(&mut serve::Snapshot)) {
+        let headline = self.shared.update(change);
+        let key = headline_key(&headline);
+        if key != self.logged {
+            log_status(&headline);
+            self.logged = key;
         }
+    }
+
+    fn set_activity(&mut self, activity: Activity) {
+        self.publish(|snapshot| snapshot.activity = activity);
+    }
+
+    fn paused(&self) -> bool {
+        self.shared.read(|snapshot| snapshot.paused)
+    }
+
+    /// `pdrive reset`: the synced state forgotten, the folder found at the synced path recorded
+    /// again; the next run merges both sides.
+    fn reset(&mut self) -> Result<String, String> {
+        let settings = crate::reset_state(&mut self.db, &self.settings)?;
+        self.settings = settings;
+        // The journal is gone with the rest: nothing is left to verify. A startup recovery not
+        // done yet (the local folder was missing) still runs first.
+        if self.recovery.is_some() {
+            self.recovery = Some(Recovery::default());
+        }
+        self.reported.clear();
+        self.publish(|snapshot| {
+            snapshot.planned.clear();
+            snapshot.problems.clear();
+            snapshot.held_deletions = 0;
+            snapshot.still_checking = 0;
+        });
+        let now = self.now();
+        self.schedule.look_again(now);
+        Log::info("Reset: the synced state is forgotten; the next run merges both sides");
+        Ok(crate::RESET_DONE.to_owned())
+    }
+
+    /// Waits for messages as long as the sync is paused; first, serves the request that raised
+    /// `hold` (it is in the channel, or about to be): until it is, every run would stop at its
+    /// first boundary, and the daemon would only ever start runs.
+    fn hold_while_paused(&mut self) -> Result<(), Stopping> {
+        let deadline = self.now().plus(HELD_REQUEST_PATIENCE);
+        while self.hold.load(Ordering::SeqCst) {
+            if self.now() >= deadline {
+                // Its sender is gone without sending: nothing is waiting any more.
+                self.hold.store(false, Ordering::SeqCst);
+                break;
+            }
+            self.wait(deadline)?;
+        }
+        while self.paused() {
+            let until = self.now().plus(Duration::from_secs(3600));
+            self.wait(until)?;
+        }
+        Ok(())
     }
 
     /// A suspension (or a jump of the wall clock): both sides are looked at again at once.
@@ -358,7 +463,49 @@ impl Control {
         let now = self.now();
         match message {
             Message::Stop => return Err(Stopping),
+            Message::Pause => {
+                self.hold.store(false, Ordering::SeqCst);
+                if !self.paused() {
+                    Log::info("Paused by the user");
+                }
+                self.publish(|snapshot| snapshot.paused = true);
+            }
+            Message::Resume { confirm_deletions } => {
+                if self.paused() {
+                    Log::info("Resumed by the user");
+                }
+                if confirm_deletions {
+                    Log::info("The deletions held are confirmed for the next run");
+                    self.confirm_deletions = true;
+                }
+                self.publish(|snapshot| snapshot.paused = false);
+                self.schedule.look_again(now);
+                self.wake = true;
+            }
+            Message::Reset(reply) => {
+                self.hold.store(false, Ordering::SeqCst);
+                let done = self.reset();
+                if let Err(message) = &done {
+                    Log::error(&format!("Reset failed: {message}"));
+                }
+                // The client may have hung up meanwhile; the reset is done all the same.
+                let _ = reply.send(done);
+                self.wake = true;
+            }
             Message::Watch(WatchSignal::Changed(paths)) => {
+                // `.pdrive/` is pdrive's own: its downloads in progress are not changes.
+                let noticed: Vec<LocalPath> = paths
+                    .iter()
+                    .filter(|path| {
+                        path.components().next().is_none_or(|first| {
+                            first.as_os_str() != std::ffi::OsStr::new(RESERVED_ROOT_NAME)
+                        })
+                    })
+                    .filter_map(|path| engine_path(path))
+                    .collect();
+                if !noticed.is_empty() {
+                    self.publish(|snapshot| snapshot.noticed.extend(noticed));
+                }
                 self.schedule.local_changes(paths, now);
             }
             Message::Watch(WatchSignal::EventsLost) => {
@@ -376,6 +523,9 @@ impl Control {
                     )),
                     Coverage::RootUnwatched => {
                         Log::warn("The local folder cannot be watched (missing or unmounted)");
+                        // Looked at now, not at the next periodic scan: the root guard stops
+                        // the run with nothing done, and the status says why.
+                        self.schedule.look_again(now);
                     }
                     Coverage::Unavailable(reason) => Log::warn(&format!(
                         "inotify is unavailable ({reason}): changes are found by a full scan \
@@ -397,19 +547,22 @@ impl Control {
         match self.receiver.recv_timeout(timeout) {
             Ok(message) => self.handle(message)?,
             Err(RecvTimeoutError::Timeout) => {}
-            // Both feeding threads gone: nothing will ever come; only the timers remain.
+            // Every feeding thread gone: nothing will ever come; only the timers remain.
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(timeout),
         }
         self.look_at_the_clocks();
         Ok(())
     }
 
-    /// Waits `duration` (messages handled meanwhile: local changes are kept for later).
-    fn pause(&mut self, duration: Duration) -> Result<(), Stopping> {
+    /// Waits `duration` (messages handled meanwhile: local changes are kept for later), or until
+    /// a request (resume, reset) asks to look again now.
+    fn sleep(&mut self, duration: Duration) -> Result<(), Stopping> {
         let until = self.now().plus(duration);
-        while self.now() < until {
+        self.wake = false;
+        while self.now() < until && !self.wake {
             self.wait(until)?;
         }
+        self.wake = false;
         Ok(())
     }
 
@@ -446,6 +599,7 @@ impl Control {
         let recovery = sync::recover(&mut self.db, local, now, &mut |report| match report {
             Report::Done(effect) => Log::info(&effect.to_string()),
             Report::Problem(problem) => Log::warn(&format!("Not synced: {problem}")),
+            Report::Pending(_) => {}
         })
         .map_err(|error| error.to_string())?;
         self.recovery = Some(recovery);
@@ -461,20 +615,39 @@ impl Control {
             .iter()
             .filter_map(|path| engine_path(path))
             .collect();
-        let held = !settling.is_empty();
         self.schedule.run_started(now);
+        // What inotify reported is what this run looks at: pending until its plan says.
+        self.publish(|snapshot| {
+            let noticed = std::mem::take(&mut snapshot.noticed);
+            snapshot.planned.extend(noticed);
+        });
         let options = SyncOptions {
-            // Confirming a mass deletion needs the user: `pdrive resume --allow-deletions`
-            // (ticket 018).
-            deletions: DeletionAllowance::AskFirst,
+            // Confirmed by the user (`pdrive resume --allow-deletions`), for this run only.
+            deletions: if std::mem::take(&mut self.confirm_deletions) {
+                DeletionAllowance::Confirmed
+            } else {
+                DeletionAllowance::AskFirst
+            },
             retries: Retries::WhenDue,
             settling,
         };
         let recovery = self.recovery.clone().unwrap_or_default();
         let mut problems: Vec<Problem> = Vec::new();
+        let shared = Arc::clone(&self.shared);
         let mut report = |report: Report| match report {
-            Report::Done(effect) => Log::info(&effect.to_string()),
+            Report::Done(effect) => {
+                Log::info(&effect.to_string());
+                let done = effect_paths(&effect);
+                shared.update(|snapshot| {
+                    for path in &done {
+                        snapshot.planned.remove(path);
+                    }
+                });
+            }
             Report::Problem(problem) => problems.push(problem),
+            Report::Pending(paths) => {
+                shared.update(|snapshot| snapshot.planned = paths.into_iter().collect());
+            }
         };
         let outcome = sync::sync_once(
             &mut self.db,
@@ -484,35 +657,49 @@ impl Control {
             options,
             &recovery,
             &mut self.clock,
-            &mut StopRequested(Arc::clone(&self.stop)),
+            &mut StopRequested {
+                stop: Arc::clone(&self.stop),
+                hold: Arc::clone(&self.hold),
+            },
             &mut report,
         );
         let now = self.now();
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(SyncError::Interrupted) => return Err(Ended::Stop),
+            Err(SyncError::Interrupted) if self.stop.load(Ordering::SeqCst) => {
+                return Err(Ended::Stop);
+            }
+            // Stopped for a request (pause, reset), which the next wait handles; what was left
+            // runs again after it.
+            Err(SyncError::Interrupted) => {
+                self.schedule
+                    .run_ended(RunEnd::Settled { follow_up: None }, now, jitter());
+                self.schedule.look_again(now);
+                return Ok(());
+            }
             Err(SyncError::SignedOut) => return Err(Ended::SignedOut(SIGNED_OUT.to_owned())),
             Err(error @ SyncError::VolumeUnavailable) => {
                 return Err(Ended::Attention(error.to_string()));
             }
             Err(SyncError::Remote(message)) => {
                 self.schedule.run_ended(RunEnd::Unreachable, now, jitter());
-                self.set_status(Status::Offline(message));
+                self.set_activity(Activity::Offline(message));
                 return Ok(());
             }
             Err(SyncError::State(message) | SyncError::Local(message)) => {
                 self.schedule.run_ended(RunEnd::Failed, now, jitter());
-                self.set_status(Status::Error(message));
+                self.set_activity(Activity::Error(message));
                 return Ok(());
             }
         };
         // The intents of the startup are settled once a run went through.
         self.recovery = Some(Recovery::default());
-        let mut still_checking = false;
+        let mut still_checking = 0;
         let mut shown: HashSet<String> = HashSet::new();
+        let mut listed: Vec<serve::ShownProblem> = Vec::new();
         for problem in &problems {
             if let Problem::RemoteStillChecking(count) = problem {
-                still_checking = true;
+                still_checking = *count;
                 Log::debug(&format!(
                     "{count} change(s) in Proton Drive are still being checked"
                 ));
@@ -522,7 +709,14 @@ impl Control {
             if !self.reported.contains(&line) {
                 Log::warn(&format!("Not synced: {line}"));
             }
-            shown.insert(line);
+            if shown.insert(line.clone()) {
+                let about = problem.about();
+                listed.push(serve::ShownProblem {
+                    path: about.as_ref().and_then(|(path, _)| reported_path(path)),
+                    reason: about.map_or_else(|| line.clone(), |(_, reason)| reason),
+                    line,
+                });
+            }
         }
         self.reported = shown;
         // A folder that kept changing during the scan (the user at work) is scanned again in a
@@ -539,21 +733,15 @@ impl Control {
                 .min(),
             Err(message) => {
                 self.schedule.run_ended(RunEnd::Failed, now, jitter());
-                self.set_status(Status::Error(message));
+                self.set_activity(Activity::Error(message));
                 return Ok(());
             }
         };
         self.schedule
             .run_ended(RunEnd::Settled { follow_up }, now, jitter());
-        let status = match outcome {
-            Outcome::Incomplete if !self.reported.is_empty() => {
-                Status::Incomplete(self.reported.len())
-            }
-            Outcome::Incomplete if still_checking || held || follow_up.is_some() => Status::Syncing,
-            Outcome::UpToDate | Outcome::Incomplete => Status::UpToDate,
-            Outcome::WaitingForConfirmation(mass) => {
-                Status::WaitingForConfirmation(mass.local + mass.remote)
-            }
+        let held_deletions = match outcome {
+            Outcome::WaitingForConfirmation(mass) => mass.local + mass.remote,
+            Outcome::UpToDate | Outcome::Incomplete => 0,
             // The roots are checked again from scratch (the local folder reopened, the remote
             // one resolved again by its path): a disk mounted again, a folder restored.
             Outcome::Stopped(problem) => {
@@ -564,7 +752,21 @@ impl Control {
                 ));
             }
         };
-        self.set_status(status);
+        self.publish(|snapshot| {
+            // What failed is shown as a problem, not as work in progress.
+            snapshot.planned.retain(|path| {
+                !listed
+                    .iter()
+                    .any(|problem| problem.path.as_ref() == Some(path))
+            });
+            if outcome == Outcome::UpToDate {
+                snapshot.planned.clear();
+            }
+            snapshot.problems = listed;
+            snapshot.still_checking = still_checking;
+            snapshot.held_deletions = held_deletions;
+            snapshot.activity = Activity::Running;
+        });
         Ok(())
     }
 
@@ -589,7 +791,7 @@ impl Control {
             }
             Err(EventsError::SignedOut) => return Err(Ended::SignedOut(SIGNED_OUT.to_owned())),
             Err(EventsError::Failed(message)) => {
-                self.set_status(Status::Offline(message));
+                self.set_activity(Activity::Offline(message));
                 PollEnd::Unreachable
             }
         };
@@ -643,7 +845,7 @@ impl Control {
         );
         Log::info("Connected to Proton Drive");
         loop {
-            if self.stop.load(Ordering::SeqCst) {
+            if self.stop.load(Ordering::SeqCst) || self.hold_while_paused().is_err() {
                 return Ended::Stop;
             }
             let now = self.now();
@@ -728,6 +930,21 @@ fn spawn_signals(
         .map(|_| ())
 }
 
+/// The control socket, or why there is none (the sync goes on without it: `pdrive status` then
+/// says the daemon is not running).
+fn listen(environment: &Environment, context: serve::Context) -> Result<Option<PathBuf>, String> {
+    let socket = match crate::ipc::socket_path(environment.runtime_dir.as_deref()) {
+        Ok(socket) => socket,
+        Err(error) => {
+            Log::warn(&format!("No control socket: {error}"));
+            return Ok(None);
+        }
+    };
+    let listener = crate::ipc::bind(&socket).map_err(|error| error.to_string())?;
+    serve::spawn(listener, context).map_err(|error| error.to_string())?;
+    Ok(Some(socket))
+}
+
 /// `pdrive daemon`: returns when stopped (or when it cannot start at all).
 #[expect(
     clippy::too_many_lines,
@@ -777,6 +994,13 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
             return Exit::Failure;
         }
     };
+    let state_folder = match crate::state_folder(environment) {
+        Ok(folder) => folder,
+        Err(message) => {
+            Log::error(&message);
+            return Exit::Failure;
+        }
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     if let Err(error) = spawn_signals(
@@ -788,6 +1012,25 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         Log::error(&format!("Error: cannot handle SIGTERM: {error}"));
         return Exit::Failure;
     }
+    let shared = Arc::new(serve::Shared::new(serve::Snapshot::starting()));
+    let hold = Arc::new(AtomicBool::new(false));
+    // Before READY=1: once systemd says the service is up, `pdrive status` reaches it.
+    let socket = match listen(
+        environment,
+        serve::Context {
+            shared: Arc::clone(&shared),
+            sender: sender.clone(),
+            hold: Arc::clone(&hold),
+            state_folder,
+            local_root: settings.local_root.clone(),
+        },
+    ) {
+        Ok(socket) => socket,
+        Err(message) => {
+            Log::error(&format!("Error: {message}"));
+            return Exit::Failure;
+        }
+    };
     let watched = sender;
     if let Err(error) = watch::spawn(
         settings.local_root.clone(),
@@ -812,9 +1055,13 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         started,
         wall_started: SystemTime::now(),
         last_look: (Duration::ZERO, Some(Duration::ZERO)),
-        status: Status::Starting,
+        shared,
+        hold,
+        logged: headline_key(&Headline::Starting),
         reported: HashSet::new(),
         recovery: None,
+        confirm_deletions: false,
+        wake: false,
         settings,
     };
     // Up once the database is open and the settings read: a session or a folder that is not
@@ -831,6 +1078,9 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
     ));
     let mut unreachable: u32 = 0;
     loop {
+        if control.hold_while_paused().is_err() {
+            break;
+        }
         let ended = match DiskFs::open(&control.settings.local_root, &data_home) {
             Err(OpenDiskFsError::Root { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -866,12 +1116,12 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         let waited = match ended {
             Ended::Stop => break,
             Ended::SignedOut(reason) => {
-                control.set_status(Status::NeedsAttention(reason));
+                control.set_activity(Activity::NeedsAttention(reason));
                 // Nothing works until the session is replaced: wait for the file to change.
                 let stamp = file_stamp(&session_file);
                 let retry = control.schedule.timings().attention_retry;
                 loop {
-                    if let Err(Stopping) = control.pause(retry) {
+                    if let Err(Stopping) = control.sleep(retry) {
                         break Err(Stopping);
                     }
                     if file_stamp(&session_file) != stamp {
@@ -881,24 +1131,24 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
                 }
             }
             Ended::Unreachable(reason) => {
-                control.set_status(Status::Offline(reason));
+                control.set_activity(Activity::Offline(reason));
                 unreachable = unreachable.saturating_add(1);
                 let timings = *control.schedule.timings();
-                control.pause(schedule::offline_delay(
+                control.sleep(schedule::offline_delay(
                     unreachable,
                     timings.offline_base,
                     timings.offline_cap,
                 ))
             }
             Ended::Attention(reason) => {
-                control.set_status(Status::NeedsAttention(reason));
+                control.set_activity(Activity::NeedsAttention(reason));
                 let retry = control.schedule.timings().attention_retry;
-                control.pause(retry)
+                control.sleep(retry)
             }
             Ended::Failed(reason) => {
-                control.set_status(Status::Error(reason));
+                control.set_activity(Activity::Error(reason));
                 let retry = control.schedule.timings().error_retry;
-                control.pause(retry)
+                control.sleep(retry)
             }
         };
         if waited.is_err() {
@@ -907,6 +1157,10 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         // Whatever happened while disconnected is looked at by the first run.
         let now = control.now();
         control.schedule.look_again(now);
+    }
+    if let Some(socket) = socket {
+        // Only ours: a later daemon replaces a stale one anyway.
+        let _ = crate::ipc::remove_socket(&socket);
     }
     Log::info("Stopped");
     Exit::Success

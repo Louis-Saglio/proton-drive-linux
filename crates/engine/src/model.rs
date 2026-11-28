@@ -80,7 +80,10 @@ impl fmt::Debug for NodeName {
 
 /// A path below the local root, as the plan's local actions name their targets. Never empty: the
 /// root itself is never the object of an action.
-#[derive(Clone, PartialEq, Eq, Hash)]
+///
+/// Ordered component by component: a folder sorts right before everything below it, so that its
+/// descendants in an ordered set are the paths that follow it and start with it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalPath(Vec<NodeName>);
 
 impl LocalPath {

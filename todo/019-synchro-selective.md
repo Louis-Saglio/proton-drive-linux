@@ -36,3 +36,15 @@ exclusion ne produit jamais de suppression distante.
 ## Fichiers concernés
 
 `crates/engine/src/`, `crates/pdrive/src/{sync/,cli.rs,ipc.rs,state.rs}`.
+
+## Hérité du ticket 018
+
+- `filestatus` est décidé par `pdrive_engine::status::file_status` sur des `PathFacts` ;
+  aujourd'hui seul `.pdrive` à la racine donne `Place::Reserved` → `excluded`
+  (`daemon/serve.rs::place_of`). Une exclusion active doit y conduire aussi (un chemin sous un
+  dossier exclu), et `FileStatus::Excluded` existe déjà. L'instantané (`serve::Snapshot`) est le
+  lieu des exclusions si `filestatus` doit les voir sans lire la base ; sinon `StateReader` (lecture
+  seule) peut lire la table `exclusion`.
+- `exclude add|remove` passeront par le socket comme `reset` : drapeau `hold` puis message au
+  contrôle, servi avant toute exécution (`Control::hold_while_paused`), réponse au client une fois
+  fait ; démon arrêté : directement sur la base (voir `cli::reset`).

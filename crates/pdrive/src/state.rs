@@ -342,6 +342,40 @@ impl std::fmt::Debug for StateDb {
     }
 }
 
+/// Creates the state folder (0700) and takes the instance lock: one pdrive at a time on it.
+fn take_lock(directory: &Path) -> Result<File, OpenStateError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(|source| OpenStateError::CreateDirectory {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    let lock_path = directory.join(LOCK_FILE);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|source| OpenStateError::OpenLock {
+            path: lock_path.clone(),
+            source,
+        })?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(OpenStateError::Locked(directory.to_path_buf()))
+        }
+        Err(std::fs::TryLockError::Error(source)) => Err(OpenStateError::Lock {
+            path: lock_path,
+            source,
+        }),
+    }
+}
+
 /// Whether the database file holds a pdrive state of this schema.
 enum Header {
     Fresh,
@@ -352,40 +386,12 @@ impl StateDb {
     /// Opens (or creates) `<directory>/state.db`, after taking the instance lock
     /// `<directory>/lock`.
     pub fn open(directory: &Path) -> Result<Self, OpenStateError> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-            .map_err(|source| OpenStateError::CreateDirectory {
-                path: directory.to_path_buf(),
-                source,
-            })?;
+        let lock = take_lock(directory)?;
+        Self::open_locked(directory, lock)
+    }
 
-        let lock_path = directory.join(LOCK_FILE);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|source| OpenStateError::OpenLock {
-                path: lock_path.clone(),
-                source,
-            })?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(OpenStateError::Locked(directory.to_path_buf()));
-            }
-            Err(std::fs::TryLockError::Error(source)) => {
-                return Err(OpenStateError::Lock {
-                    path: lock_path,
-                    source,
-                });
-            }
-        }
-
+    /// Opens (or creates) `<directory>/state.db`, the instance lock already held.
+    fn open_locked(directory: &Path, lock: File) -> Result<Self, OpenStateError> {
         // Created by us, 0600, before SQLite sees it; SQLite gives its `-wal` and `-shm` files
         // the permissions of the database. Opened below without `SQLITE_OPEN_CREATE`.
         let path = directory.join(DATABASE_FILE);
@@ -739,51 +745,56 @@ struct StoredSettings {
 impl StateDb {
     /// `None` before `pdrive init`.
     pub fn load_settings(&self) -> Result<Option<Settings>, LoadSettingsError> {
-        let stored = self
-            .connection
-            .query_row(
-                "SELECT local_root, local_root_device, local_root_inode, root_marker, volume_id,
+        read_settings(&self.connection)
+    }
+}
+
+/// The settings through any connection: also that of a database set aside by `pdrive reset`,
+/// whose other tables may not be readable.
+fn read_settings(connection: &Connection) -> Result<Option<Settings>, LoadSettingsError> {
+    let stored = connection
+        .query_row(
+            "SELECT local_root, local_root_device, local_root_inode, root_marker, volume_id,
                      share_id, remote_root_link_id, remote_root_path, device_name
                  FROM settings WHERE id = 1",
-                [],
-                |row| {
-                    Ok(StoredSettings {
-                        local_root: row.get(0)?,
-                        device: row.get(1)?,
-                        inode: row.get(2)?,
-                        marker: row.get(3)?,
-                        volume: row.get(4)?,
-                        share: row.get(5)?,
-                        link: row.get(6)?,
-                        display_path: row.get(7)?,
-                        device_name: row.get(8)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(LoadSettingsError::Read)?;
-        let Some(stored) = stored else {
-            return Ok(None);
-        };
-        Ok(Some(Settings {
-            local_root: PathBuf::from(std::ffi::OsString::from_vec(stored.local_root)),
-            local_root_record: LocalRootRecord {
-                identity: LocalIdentity {
-                    device: loaded_u64(stored.device),
-                    inode: loaded_u64(stored.inode),
-                },
-                marker: RootMarker(stored.marker),
+            [],
+            |row| {
+                Ok(StoredSettings {
+                    local_root: row.get(0)?,
+                    device: row.get(1)?,
+                    inode: row.get(2)?,
+                    marker: row.get(3)?,
+                    volume: row.get(4)?,
+                    share: row.get(5)?,
+                    link: row.get(6)?,
+                    display_path: row.get(7)?,
+                    device_name: row.get(8)?,
+                })
             },
-            remote_root: RemoteRootRecord {
-                volume: loaded_volume(stored.volume).map_err(LoadSettingsError::Id)?,
-                link: loaded_link(stored.link).map_err(LoadSettingsError::Id)?,
+        )
+        .optional()
+        .map_err(LoadSettingsError::Read)?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    Ok(Some(Settings {
+        local_root: PathBuf::from(std::ffi::OsString::from_vec(stored.local_root)),
+        local_root_record: LocalRootRecord {
+            identity: LocalIdentity {
+                device: loaded_u64(stored.device),
+                inode: loaded_u64(stored.inode),
             },
-            share: ShareId::new(stored.share).map_err(LoadSettingsError::Id)?,
-            remote_display_path: DisplayPath::parse(&stored.display_path)
-                .map_err(LoadSettingsError::DisplayPath)?,
-            device: DeviceName::new(stored.device_name).map_err(LoadSettingsError::DeviceName)?,
-        }))
-    }
+            marker: RootMarker(stored.marker),
+        },
+        remote_root: RemoteRootRecord {
+            volume: loaded_volume(stored.volume).map_err(LoadSettingsError::Id)?,
+            link: loaded_link(stored.link).map_err(LoadSettingsError::Id)?,
+        },
+        share: ShareId::new(stored.share).map_err(LoadSettingsError::Id)?,
+        remote_display_path: DisplayPath::parse(&stored.display_path)
+            .map_err(LoadSettingsError::DisplayPath)?,
+        device: DeviceName::new(stored.device_name).map_err(LoadSettingsError::DeviceName)?,
+    }))
 }
 
 // =============================================================================================
@@ -2553,6 +2564,269 @@ impl StateDb {
             })
         })
         .collect()
+    }
+}
+
+// =============================================================================================
+// Reset (ticket 018)
+// =============================================================================================
+
+#[derive(Debug, thiserror::Error)]
+pub enum ForgetSyncError {
+    #[error("cannot forget the synced state ({table}): {source}")]
+    Delete {
+        table: &'static str,
+        #[source]
+        source: rusqlite::Error,
+    },
+}
+
+impl StateTransaction<'_> {
+    /// `pdrive reset`: forgets what was synced, the remote mirror and its cursor, the journal and
+    /// the retries; keeps the settings and the audit. The next run is a first sync: a merge of
+    /// both sides, which deletes nothing (ARCHITECTURE § 6.4).
+    pub fn forget_sync(&self) -> Result<(), ForgetSyncError> {
+        // `intent_local` and `intent_remote` follow `intent` (ON DELETE CASCADE).
+        for table in [
+            "intent",
+            "retry",
+            "remote_dirty",
+            "folder_scan",
+            "remote_node",
+            "volume_state",
+            "synced",
+        ] {
+            self.transaction
+                .execute(&format!("DELETE FROM {table}"), [])
+                .map_err(|source| ForgetSyncError::Delete { table, source })?;
+        }
+        Ok(())
+    }
+}
+
+/// What [`StateDb::set_aside`] did.
+#[derive(Debug)]
+pub struct SetAside {
+    /// Where the database that could not be opened is now (its `-wal` and `-shm` beside it, under
+    /// the same name: SQLite opens them together).
+    pub backup: PathBuf,
+    /// The settings, if they could still be read from it; then saved in the new database.
+    pub settings: Option<Settings>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SetAsideError {
+    #[error(transparent)]
+    Lock(OpenStateError),
+    #[error("there is no state database in {} to set aside", .0.display())]
+    Missing(PathBuf),
+    #[error("no free name to set {} aside", .0.display())]
+    NoFreeName(PathBuf),
+    #[error("cannot move {} to {}: {source}", .from.display(), .to.display())]
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot make the move of the state database durable: {0}")]
+    Sync(#[source] std::io::Error),
+    #[error(
+        "the state database was set aside as {}, but a new one cannot be created: {source}",
+        .backup.display()
+    )]
+    Create {
+        backup: PathBuf,
+        #[source]
+        source: OpenStateError,
+    },
+    #[error(
+        "the state database was set aside as {}, but its settings cannot be saved in the new \
+         one: {reason}",
+        .backup.display()
+    )]
+    SaveSettings { backup: PathBuf, reason: String },
+}
+
+/// The settings of a database that does not open, read without changing a byte of it (read only:
+/// SQLite neither replays nor checkpoints its WAL into it). `None` if they cannot be read.
+fn salvage_settings(path: &Path) -> Option<Settings> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let application_id: i64 = connection
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .ok()?;
+    if application_id != APPLICATION_ID {
+        return None;
+    }
+    read_settings(&connection).ok().flatten()
+}
+
+/// `state.db` + `-wal` or `-shm`.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+impl StateDb {
+    /// `pdrive reset` on a database that cannot be opened (another schema version, damaged, not
+    /// pdrive's): under the instance lock, it is **moved aside**, never deleted —
+    /// `state.db` → `state.db.<stamp>.bak`, `state.db-wal` → `state.db.<stamp>.bak-wal`, same for
+    /// `-shm`, never over an existing file — then a new database is created, with the settings of
+    /// the old one when they can still be read.
+    pub fn set_aside(directory: &Path, stamp: &str) -> Result<(Self, SetAside), SetAsideError> {
+        let lock = take_lock(directory).map_err(SetAsideError::Lock)?;
+        let path = directory.join(DATABASE_FILE);
+        if !path.exists() {
+            return Err(SetAsideError::Missing(directory.to_path_buf()));
+        }
+        let settings = salvage_settings(&path);
+        let backup = (1..=99)
+            .map(|attempt| {
+                let number = if attempt == 1 {
+                    String::new()
+                } else {
+                    format!("-{attempt}")
+                };
+                directory.join(format!("{DATABASE_FILE}.{stamp}{number}.bak"))
+            })
+            .find(|candidate| {
+                ["", "-wal", "-shm"]
+                    .iter()
+                    .all(|suffix| !with_suffix(candidate, suffix).exists())
+            })
+            .ok_or_else(|| SetAsideError::NoFreeName(path.clone()))?;
+        // The database last: until it moves, it is where it was, with what of its WAL had not
+        // moved yet; a WAL already moved waits beside the backup's name, which SQLite pairs with
+        // it.
+        for suffix in ["-wal", "-shm", ""] {
+            let from = with_suffix(&path, suffix);
+            let to = with_suffix(&backup, suffix);
+            match rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &from,
+                rustix::fs::CWD,
+                &to,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOENT) if !suffix.is_empty() => {}
+                Err(error) => {
+                    return Err(SetAsideError::Move {
+                        from,
+                        to,
+                        source: error.into(),
+                    });
+                }
+            }
+        }
+        File::open(directory)
+            .and_then(|folder| folder.sync_all())
+            .map_err(SetAsideError::Sync)?;
+        let mut db =
+            Self::open_locked(directory, lock).map_err(|source| SetAsideError::Create {
+                backup: backup.clone(),
+                source,
+            })?;
+        if let Some(settings) = &settings {
+            let saved = db
+                .begin()
+                .map_err(|error| error.to_string())
+                .and_then(|transaction| {
+                    transaction
+                        .save_settings(settings)
+                        .map_err(|error| error.to_string())?;
+                    transaction.commit().map_err(|error| error.to_string())
+                });
+            if let Err(reason) = saved {
+                return Err(SetAsideError::SaveSettings { backup, reason });
+            }
+        }
+        Ok((db, SetAside { backup, settings }))
+    }
+}
+
+// =============================================================================================
+// Reader (ticket 018)
+// =============================================================================================
+
+/// A read-only connection to the state of a running daemon, for `pdrive filestatus`: the daemon's
+/// control thread stays the only writer; in WAL mode a reader sees the last committed
+/// transaction and never waits for, nor holds up, the writer.
+pub struct StateReader {
+    connection: Connection,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenReaderError {
+    #[error("cannot open the state database {} to read it: {source}", .path.display())]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("the state database {} is not this pdrive's", .0.display())]
+    NotCurrent(PathBuf),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read the synced state: {0}")]
+pub struct IsSyncedError(#[source] rusqlite::Error);
+
+impl StateReader {
+    pub fn open(directory: &Path) -> Result<Self, OpenReaderError> {
+        let path = directory.join(DATABASE_FILE);
+        let open = |source| OpenReaderError::Open {
+            path: path.clone(),
+            source,
+        };
+        let connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(open)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(1))
+            .map_err(open)?;
+        let read_pragma = |pragma: &str| {
+            connection.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
+        };
+        let header = (
+            read_pragma("application_id").map_err(open)?,
+            read_pragma("user_version").map_err(open)?,
+        );
+        if header != (APPLICATION_ID, SCHEMA_VERSION) {
+            return Err(OpenReaderError::NotCurrent(path));
+        }
+        Ok(Self { connection })
+    }
+
+    /// Whether a synced row is at `path`, its folders included, in one read transaction.
+    pub fn is_synced(&self, path: &LocalPath) -> Result<bool, IsSyncedError> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(IsSyncedError)?;
+        let mut parent: i64 = 0;
+        for name in path.components() {
+            let found: Option<i64> = transaction
+                .query_row(
+                    "SELECT id FROM synced WHERE coalesce(parent_id, 0) = ?1 AND name = ?2",
+                    params![parent, name.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(IsSyncedError)?;
+            match found {
+                Some(id) => parent = id,
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 }
 

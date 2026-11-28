@@ -30,3 +30,13 @@ Afficher l'état de la synchronisation dans waybar, sans sondage.
 ## Fichiers concernés
 
 `crates/pdrive/src/waybar.rs`, `packaging/waybar-module.jsonc`.
+
+## Hérité du ticket 018
+
+- `subscribe` existe : `{"request":"subscribe"}` sur `$XDG_RUNTIME_DIR/pdrive/control.sock`, puis
+  une ligne `{"status":{…}}` tout de suite et à chaque changement de la vue (`ipc::StatusView` :
+  `state` = `up_to_date|syncing|paused|offline|waiting|incomplete|attention|error|starting`,
+  `text`, `reason`, `syncing`, `held_deletions`, `problems`). Client : `ipc::Client::connect`,
+  `send(&Request::Subscribe)`, puis `receive()` en boucle ; `ConnectError::NotRunning` → `stopped`.
+- Correspondance `alt` à faire : `incomplete` et `waiting` → `attention` (ou leurs propres icônes),
+  `starting` → `syncing`.

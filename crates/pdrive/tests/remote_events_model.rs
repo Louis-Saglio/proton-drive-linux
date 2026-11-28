@@ -639,7 +639,7 @@ fn random_remote_histories_under_random_faults_converge_and_delete_only_what_was
             .iter()
             .filter_map(|report| match report {
                 Report::Done(effect) => Some(effect),
-                Report::Problem(_) => None,
+                Report::Problem(_) | Report::Pending(_) => None,
             })
             .collect();
         assert!(

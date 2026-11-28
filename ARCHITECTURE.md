@@ -982,7 +982,9 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   racine revenue disent au démon que des événements ont été perdus (`EventsLost` : exécution
   complète). La couverture (`Complete`, `LimitReached`, `RootUnwatched`, `Unavailable`) est
   publiée à chaque changement ; hors `Complete`, le démon fait une exécution complète toutes les
-  5 min. **Le rescan est complet** : chaque exécution du démon reprend `sync_once`, scan complet
+  5 min, et `RootUnwatched` en demande une sur-le-champ (ticket 018 : la garde de racine l'arrête
+  sans rien faire et `status` dit `Needs attention` au lieu de « à jour » pendant 5 min).
+  **Le rescan est complet** : chaque exécution du démon reprend `sync_once`, scan complet
   compris (0,2 s pour 50 000 fichiers, ticket 012), au lieu d'un rescan partiel des dossiers
   sales ; la règle héritée du ticket 012 (source et destination d'un déplacement rescannées
   ensemble) est donc tenue d'office. Le rescan partiel attendra une mesure qui le justifie
@@ -1252,8 +1254,10 @@ Posé au ticket 014 (`crates/pdrive/src/sync/mod.rs`) :
 
 ## 10. Démon
 
-États publiés : `Starting`, `UpToDate`, `Syncing { pending }`, `Paused`, `Offline`,
-`NeedsAttention(raison)` (garde-fou déclenché, session expirée, racine introuvable), `Error`.
+États publiés (ticket 018, `pdrive-engine::status`) : `Starting`, `UpToDate`, `Syncing(n)`,
+`Paused`, `Offline(raison)`, `WaitingForConfirmation(n)` (suppressions retenues), `Incomplete(n)`
+(« Synced, except N problems »), `NeedsAttention(raison)` (garde-fou déclenché, session expirée,
+racine introuvable), `Error(raison)` ; et `NotRunning`, vu de la CLI.
 
 Réseau et veille : une requête « sans réponse » (délai, connexion, 5xx) fait passer à `Offline` avec
 sondage exponentiel (5 s → 5 min). Un saut entre horloge monotone et horloge murale (sortie de veille)
@@ -1268,14 +1272,14 @@ session absente, le démon attend et réessaie.
 
 Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
 
-- **Fils.** *Contrôle* (seul à toucher la base et les ports ; transferts compris, un à la fois),
-  *inotify* (§ 7.1), *signaux* (`signal-hook`). Un seul canal `mpsc` les relie au contrôle. Les
+- **Fils.** *Contrôle* (seul à écrire la base et à se servir des ports ; transferts compris, un à
+  la fois), *inotify* (§ 7.1), *signaux* (`signal-hook`), *IPC* (ticket 018, § 11 : un fil qui
+  accepte, un par connexion). Un seul canal `mpsc` les relie au contrôle. Les
   **travailleurs** (transferts parallèles) et un **fil d'événements** séparé sont repoussés au
   ticket 022 : tant que les transferts sont faits par le fil de contrôle, des pages d'événements
   lues en parallèle ne pourraient pas être ingérées plus tôt (le contrôle, seul écrivain, est
-  occupé), et le parallélisme est à mesurer avant d'être payé en complexité. Le fil IPC et
-  l'instantané d'état qu'il sert (`Arc<Mutex<Status>>`) viendront au ticket 018 ; l'état est
-  aujourd'hui journalisé à chaque changement.
+  occupé), et le parallélisme est à mesurer avant d'être payé en complexité. L'état est publié
+  dans un instantané partagé (§ 11) et journalisé quand son état ou sa raison change.
 - **Le travail** : une *exécution* est `sync_once` (scan complet, garde de racine, rafraîchissement
   du miroir, plan, actions, jusqu'au repos) ; un *sondage* lit une page d'événements sans rien
   écrire, pour savoir si une exécution vaut la peine (au repos, le démon coûte à Proton une
@@ -1295,8 +1299,10 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   `Failed` du flux) → `Offline (raison)` ; plus d'exécution, seulement des sondages après 5 s × {1,
   1, 2, 3, 5, 8, 13, 21…} (au plus 5 min) ; la première réponse relance une exécution (les
   changements locaux gardés entre-temps). Le client HTTP fait déjà ses propres reprises
-  (`Retry-After`, recul) à l'intérieur d'une requête. Toute panne qui arrête une exécution est
-  traitée en `Offline` (la distinction réseau / refus durable pour `status` est au ticket 018).
+  (`Retry-After`, recul) à l'intérieur d'une requête. Toute panne du port distant qui arrête une
+  exécution est traitée en `Offline` : la distinction réseau / refus durable (`Error: …`) demande
+  une variante de plus dans les erreurs du port distant ; non faite au ticket 018, reportée au
+  ticket 023 (essais réels du démon, où les refus réels se verront).
 - **Veille** : à chaque réveil (au plus toutes les 10 s), l'avance de l'horloge murale est comparée
   à celle de l'horloge monotone (`CLOCK_MONOTONIC` ne compte pas la suspension) ; un écart de plus
   de 30 s (ou une horloge murale qui recule) → sondage et exécution immédiats, même hors ligne.
@@ -1345,7 +1351,75 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive waybar` | § 12. |
 | `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Un fichier existant n'est remplacé qu'avec `put --replace` (ticket 008) : nouvelle révision sur celle vue à l'instant (le nom pris est appris du refus du serveur, sans recherche préalable, ou du chemin qui désigne le fichier), refusée si le fichier change ailleurs entre-temps ; sans l'option, `already exists (pass --replace to upload a new version of a file)`. Le `ClientUID` est celui de la session (champ `pdrive_client_uid` du fichier de session). |
 
-Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
+Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` (et `filestatus`, `pause`, `resume`)
+rend 3 si le démon ne tourne pas.
+
+Posé au ticket 018 (`crates/pdrive/src/{ipc.rs,cli.rs,daemon/serve.rs}`,
+`crates/engine/src/status.rs`) :
+
+- **Socket.** `ipc::bind` crée `$XDG_RUNTIME_DIR/pdrive/` en 0700 (un dossier existant est
+  remis à 0700, refusé s'il n'est pas un dossier de l'utilisateur), remplace un socket resté là
+  (le démon tient déjà le verrou de la base : aucun autre démon de cet état n'écoute) et ne touche
+  à rien d'autre (`ipc::remove_socket` ne supprime qu'un socket, seul site autorisé par
+  `tests/no_deletion.rs`). Il écoute **avant `READY=1`**. Chaque connexion passe
+  `SO_PEERCRED` (`rustix::net::sockopt::socket_peercred`) : un autre UID est refusé et journalisé
+  (décision pure `ipc::peer_allowed`, testée ; un vrai second utilisateur ne peut pas être créé
+  sans `sudo` : le dossier 0700 est la première barrière, le contrôle la seconde). Sans
+  `XDG_RUNTIME_DIR`, le démon synchronise sans socket (avertissement) et la CLI le dit.
+- **Protocole** (`ipc.rs`, `serde`) : `{"request":"status"}`, `filestatus{paths}` (chemins
+  absolus, UTF-8), `pause`, `resume{allow_deletions}`, `reset`, `subscribe` ; réponses
+  `{"status":{…}}`, `{"files":[…]}`, `{"paused":{already}}`, `{"resumed":{was_paused,
+  deletions_confirmed}}`, `{"reset":{message}}`, `{"error":{message}}`. Lignes bornées à 1 Mio ;
+  délai de lecture 60 s, d'écriture 10 s par connexion ; une requête illisible reçoit une erreur et
+  la connexion reste utilisable.
+- **Instantané** (`daemon/serve.rs`, `Snapshot` sous `Mutex` + `Condvar`) : activité, pause,
+  chemins *remarqués* (inotify, hors `.pdrive/`, pas encore vus par une exécution), chemins
+  *planifiés* (`Report::Pending` à chaque cycle de `sync_once` : les chemins locaux des actions
+  du plan gardé, sautées comprises ; retirés à chaque `Report::Done`, sauf l'original d'une copie
+  de conflit, dont la nouvelle version est l'action suivante), relectures distantes en cours,
+  suppressions retenues, problèmes de la dernière exécution (chemin, ligne, raison). Le contrôle le
+  modifie en place, verrou tenu quelques microsecondes ; les fils IPC répondent sans jamais
+  attendre une exécution. `Syncing N` compte chemins (fichiers **et dossiers**) remarqués ∪
+  planifiés, plus les relectures distantes ; un chemin en échec n'y est plus (il est un problème).
+- **`filestatus`** : place lexicale (chemin absolu, `.` et `..` résolus sans suivre de lien) par
+  rapport à la racine enregistrée ; `.pdrive` à la racine → `excluded` ; `.pdrive` plus bas, nom
+  invalide → `unsyncable (raison)` ; absent → `doesn't exist` ; problème de la dernière exécution →
+  `unsyncable (raison)` ; travail restant sur le chemin ou un descendant (ensemble ordonné : les
+  descendants d'un dossier le suivent) → `syncing` ; nom de copie de conflit
+  (`is_conflict_copy_name`) → `conflict` ; ligne `synced` → `up to date` ; sinon `syncing` (sur le
+  disque, pas encore synchronisé : jamais « à jour » par défaut). La ligne `synced` est lue par une
+  **connexion SQLite en lecture seule** propre à la requête (`StateReader`, WAL : voit la dernière
+  transaction validée, ne bloque ni n'attend l'écrivain) ; une base illisible donne `syncing`.
+  Sortie alignée comme `dropbox filestatus`, chemins tels que tapés ; sans argument, le dossier
+  courant ; un argument non UTF-8 est déclaré `unsyncable` par la CLI elle-même.
+- **`status`** : titre, puis la raison sous `Offline`, puis au plus 10 problèmes indentés
+  (`--json` les a tous). Le démon journalise `Status: …` quand l'état ou la raison change, pas à
+  chaque fichier.
+- **`pause` / `resume`.** Une requête qui doit attendre la fin de l'exécution (pause, reset) lève
+  le drapeau `hold` puis passe par le canal : l'exécution en cours s'arrête à sa prochaine
+  frontière `BeforeIntent` / `BeforeMirrorWrite` (comme `SIGTERM` : l'action commencée finit et
+  s'enregistre, aucune intention ouverte), et le contrôle sert la requête **avant toute autre
+  exécution** (sinon chaque exécution s'arrêterait à sa première frontière : boucle trouvée et
+  fixée par un test). En pause : ni exécution ni sondage (aussi hors connexion) ; inotify continue
+  de remarquer, `filestatus` montre `syncing`. `resume --allow-deletions` ne confirme que si des
+  suppressions sont retenues à cet instant, pour la seule exécution suivante
+  (`DeletionAllowance::Confirmed`) ; la réponse dit combien.
+- **`reset`** (`reset_state`) : dans une transaction, `forget_sync` vide `synced`, le miroir
+  (`remote_node`, `volume_state`, `remote_dirty`, `folder_scan`), le journal (`intent…`) et `retry`,
+  garde `settings` et `audit` ; le dossier trouvé au chemin synchronisé est enregistré à nouveau
+  (identité, marqueur lu, ou écrit s'il manque) : lève les gardes « vidé », « remplacé »,
+  « marqueur » et les suppressions retenues, par une fusion qui ne supprime rien. Le dossier distant
+  reste celui enregistré (un distant déplacé n'est pas l'affaire de `reset`). Démon en marche : fait
+  par le contrôle entre deux actions, puis exécution immédiate. Démon arrêté : directement ; base
+  illisible (`SchemaMismatch`, `Damaged`, `NotPdrive`) → `StateDb::set_aside` sous le verrou :
+  `state.db` → `state.db.<date>.bak`, `-wal` → `.bak-wal`, `-shm` → `.bak-shm` (noms appariés pour
+  SQLite, `RENAME_NOREPLACE`, base déplacée en dernier, dossier `fsync`), jamais de suppression ;
+  réglages relus de l'ancienne en lecture seule s'ils se lisent (sinon `pdrive init` est demandé),
+  nouvelle base créée.
+- **`start` / `stop`** : `systemctl --user start|stop pdrive.service` ; `Starting pdrive...` puis
+  `Done!` quand le socket répond (30 s au plus), `pdrive is already running!`, `pdrive isn't
+  running!`, `pdrive daemon stopped.` quand le socket ne répond plus (40 s au plus).
+  `PDRIVE_SYSTEMCTL` remplace `systemctl` pour les tests, accepté seulement avec `PDRIVE_API_URL`.
 
 Posé au ticket 014 :
 

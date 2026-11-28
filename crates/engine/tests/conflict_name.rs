@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use pdrive_engine::conflict_name::{
     ConflictLabel, ConflictTime, DeviceName, InvalidDeviceName, conflict_copy_name,
-    is_swap_name_of, swap_name,
+    is_conflict_copy_name, is_swap_name_of, swap_name,
 };
 use pdrive_engine::{NodeKind, NodeName};
 
@@ -202,4 +202,36 @@ fn parking_names_are_recognized_as_such() {
     let long = name(&"é".repeat(127));
     let parked = swap_name(&long, &HashSet::new()).unwrap();
     assert!(is_swap_name_of(&parked, &long));
+}
+
+#[test]
+fn the_names_it_gives_are_recognized_as_conflict_copies_and_only_those() {
+    let mut taken: Vec<String> = Vec::new();
+    for original in ["rapport.pdf", "notes", ".bashrc", "archive.tar.gz"] {
+        for _ in 0..3 {
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let made = copy(original, NodeKind::File, &refs);
+            assert!(is_conflict_copy_name(&name(&made)), "{made}");
+            taken.push(made);
+        }
+    }
+    let spaced = ConflictLabel {
+        device: DeviceName::new("Louis's laptop".to_owned()).unwrap(),
+        ..label()
+    };
+    let made =
+        conflict_copy_name(&name("a.txt"), NodeKind::File, &spaced, &HashSet::new()).unwrap();
+    assert!(is_conflict_copy_name(&made), "{made:?}");
+    for plain in [
+        "rapport.pdf",
+        "rapport (copy).pdf",
+        "rapport (conflicted copy).pdf",
+        // Dropbox's own: no time.
+        "demo (Thor's conflicted copy 2014-09-14).png",
+        "x (conflicted copy laptop 2026-11-28 14300).txt",
+        "x (conflicted copy 2026-11-28 143005).txt",
+        "x (conflicted copy laptop 2026-11-28 143005",
+    ] {
+        assert!(!is_conflict_copy_name(&name(plain)), "{plain}");
+    }
 }

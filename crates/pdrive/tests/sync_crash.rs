@@ -339,8 +339,11 @@ fn check(world: &mut World, written: &BTreeSet<Vec<u8>>, context: &str) {
     }
     let (outcome, reports) = world.run(&mut Uninterrupted, DeletionAllowance::AskFirst);
     assert_eq!(outcome.unwrap(), Outcome::UpToDate, "{context}");
+    // Nothing done, nothing reported, nothing even planned.
     assert!(
-        reports.is_empty(),
+        reports
+            .iter()
+            .all(|report| *report == Report::Pending(Vec::new())),
         "{context}: one more run did {reports:?}"
     );
     let db = StateDb::open(world.state.path()).unwrap();

@@ -969,6 +969,18 @@ pub fn root_identity(root: &Path) -> Result<LocalIdentity, std::io::Error> {
         .ok_or_else(|| std::io::Error::other("cannot examine it"))
 }
 
+/// The marker `.pdrive/root-id` of the folder `root`, as the scan reads it; `None` if there is
+/// none. For `pdrive reset`, which records again the folder found at the synced path.
+pub fn root_marker(root: &Path) -> Result<Option<RootMarker>, std::io::Error> {
+    let descriptor = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    read_marker(&descriptor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

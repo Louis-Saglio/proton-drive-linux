@@ -10,6 +10,8 @@ fn main() -> ExitCode {
         home: std::env::var_os("HOME"),
         notify_socket: std::env::var_os("NOTIFY_SOCKET"),
         daemon_timings: std::env::var_os("PDRIVE_DAEMON_TIMINGS"),
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
+        systemctl: std::env::var_os("PDRIVE_SYSTEMCTL"),
     };
     match pdrive::run(
         &args,
@@ -21,5 +23,6 @@ fn main() -> ExitCode {
         // An output error has nothing left to report to: stdout or stderr itself failed.
         Ok(pdrive::Exit::Failure) | Err(pdrive::RunError::Output(_)) => ExitCode::FAILURE,
         Ok(pdrive::Exit::Usage) => ExitCode::from(2),
+        Ok(pdrive::Exit::NotRunning) => ExitCode::from(3),
     }
 }

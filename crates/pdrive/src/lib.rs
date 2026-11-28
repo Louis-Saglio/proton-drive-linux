@@ -27,7 +27,9 @@ use pdrive_proton::drive::{
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
+mod cli;
 pub mod daemon;
+pub mod ipc;
 pub mod local;
 pub mod local_time;
 pub mod remote;
@@ -48,6 +50,8 @@ pub enum Exit {
     Failure,
     /// The command line itself is wrong (exit code 2).
     Usage,
+    /// `status` and the commands that need the daemon: it is not running (exit code 3).
+    NotRunning,
 }
 
 /// The environment variables `pdrive` reads, gathered by `main` so that [`run`] stays a
@@ -69,6 +73,11 @@ pub struct Environment {
     /// `PDRIVE_DAEMON_TIMINGS`: the daemon's delays, shortened by the tests (accepted only with
     /// `PDRIVE_API_URL`, against the fake server).
     pub daemon_timings: Option<OsString>,
+    /// `XDG_RUNTIME_DIR`: where the daemon's control socket is (`pdrive/control.sock`).
+    pub runtime_dir: Option<OsString>,
+    /// `PDRIVE_SYSTEMCTL`: the program `pdrive start` and `stop` run instead of `systemctl`
+    /// (accepted only with `PDRIVE_API_URL`: the tests' stand-in).
+    pub systemctl: Option<OsString>,
 }
 
 const THIRD_PARTY_NOTICE: &str =
@@ -182,6 +191,47 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
     },
+    /// Show what the daemon is doing: up to date, syncing, paused, offline, waiting for a
+    /// confirmation, or what stops it; then what it could not sync.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Status {
+        /// Print it as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show whether files and folders are synced: up to date, syncing, unsyncable (why),
+    /// excluded, conflict, or unwatched (outside the synced folder).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Filestatus {
+        /// Print them as one JSON array.
+        #[arg(long)]
+        json: bool,
+        /// Files or folders (default: the current folder).
+        paths: Vec<PathBuf>,
+    },
+    /// Pause the sync: nothing is sent, fetched or polled until `pdrive resume` (a transfer in
+    /// progress finishes first).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Pause,
+    /// Resume the sync.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Resume {
+        /// Also carry out the deletions held because there were too many at once (they go to
+        /// the trash on the other side).
+        #[arg(long)]
+        allow_deletions: bool,
+    },
+    /// Start the daemon (`systemctl --user start pdrive.service`).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Start,
+    /// Stop the daemon (`systemctl --user stop pdrive.service`).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Stop,
+    /// Forget what was synced, then merge both sides again: nothing is deleted, files that
+    /// differ are kept as conflicted copies. The way out of a held mass deletion, of an emptied
+    /// folder, or of a state database that cannot be read (it is moved aside, never deleted).
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Reset,
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
     /// /proton-drive-linux-tests.
@@ -321,6 +371,17 @@ pub fn run(
             remote,
         } => init(session_file, &local, &remote, environment, stdout, stderr),
         Command::Daemon { session_file } => Ok(daemon::run(session_file, environment)),
+        Command::Status { json } => cli::status(json, environment, stdout, stderr),
+        Command::Filestatus { json, paths } => {
+            cli::filestatus(json, &paths, environment, stdout, stderr)
+        }
+        Command::Pause => cli::pause(environment, stdout, stderr),
+        Command::Resume { allow_deletions } => {
+            cli::resume(allow_deletions, environment, stdout, stderr)
+        }
+        Command::Start => cli::start(environment, stdout, stderr),
+        Command::Stop => cli::stop(environment, stdout, stderr),
+        Command::Reset => cli::reset(environment, stdout, stderr),
         Command::Sync {
             session_file,
             once,
@@ -1196,6 +1257,44 @@ fn open_state(environment: &Environment) -> Result<StateDb, String> {
     StateDb::open(&folder).map_err(|error| format!("Error: {error}"))
 }
 
+/// What `pdrive reset` says once done.
+const RESET_DONE: &str = "pdrive forgot what was synced: the next sync merges both sides (nothing \
+                          is deleted; files that differ on the two sides are kept as conflicted \
+                          copies).";
+
+/// `pdrive reset` on an open database: the synced state forgotten (ARCHITECTURE § 11), and the
+/// folder found at the synced path recorded again as the synced folder (its identity, its marker,
+/// written if it has none), so that the root guards of a replaced folder are lifted too. Returns
+/// the new settings. The remote folder stays the one recorded: a remote root that changed is
+/// not reset's to resolve.
+fn reset_state(db: &mut StateDb, settings: &Settings) -> Result<Settings, String> {
+    let root = &settings.local_root;
+    let identity = local::scan::root_identity(root).map_err(|error| {
+        format!(
+            "{}: {error} (the synced folder must be there)",
+            root.display()
+        )
+    })?;
+    let marker = match local::scan::root_marker(root) {
+        Ok(Some(marker)) => marker,
+        Ok(None) => local::scan::create_root_marker(root).map_err(|error| error.to_string())?,
+        Err(error) => return Err(format!("{}: {error}", root.display())),
+    };
+    let settings = Settings {
+        local_root_record: LocalRootRecord { identity, marker },
+        ..settings.clone()
+    };
+    let transaction = db.begin().map_err(|error| error.to_string())?;
+    transaction
+        .forget_sync()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .save_settings(&settings)
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(settings)
+}
+
 /// What the user can do about a root guard that stopped the sync.
 fn root_problem_message(problem: RootProblem, settings: &Settings) -> String {
     let local = settings.local_root.display();
@@ -1475,6 +1574,7 @@ fn sync(
                 problems += 1;
                 writeln!(stderr, "Not synced: {problem}")
             }
+            Report::Pending(_) => Ok(()),
         };
         if output.is_ok() {
             output = written;

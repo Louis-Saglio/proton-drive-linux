@@ -1,0 +1,1036 @@
+//! `pdrive status`, `filestatus`, `pause`, `resume`, `reset`, `start`, `stop` end to end (ticket
+//! 018): the real binary as daemon and as command line, the fake Proton server, a temporary home
+//! with its own `XDG_RUNTIME_DIR` (the control socket), the daemon's delays shortened.
+//!
+//! What another user's process sees cannot be tested without a second account on the machine:
+//! the decision is a pure function tested in `ipc.rs` (`only_the_same_user_is_answered`), the
+//! socket's folder is checked here to be the user's only (0700), and `SO_PEERCRED` is checked to
+//! accept the same user.
+
+// Makes the helpers below test code for clippy's `allow-unwrap-in-tests`, like the tests.
+#![cfg(test)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fake_proton::{
+    BLOCK_SIZE, DriveBuilder, FakeProton, FakeUser, Fault, IssuedTokens, KeyMaterial,
+};
+use serde_json::Value;
+
+const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
+const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
+
+const REMOTE: &str = "/proton-drive-linux-tests/sync";
+
+const FAST: &str = "poll_ms=300,settle_ms=300,settle_limit_ms=1500,offline_base_ms=300,\
+                    offline_cap_ms=1000,attention_retry_ms=300,error_retry_ms=500,\
+                    stop_grace_ms=2000,request_timeout_ms=3000,network_backoff_ms=100";
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+const CONFLICT_COPY: &str = "notes (conflicted copy laptop 2026-11-28 143005).txt";
+
+const RESET_DONE: &str = "pdrive forgot what was synced: the next sync merges both sides \
+                          (nothing is deleted; files that differ on the two sides are kept as \
+                          conflicted copies).\n";
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn session_json(tokens: &IssuedTokens) -> String {
+    format!(
+        r#"{{"client_uid":"{}","client_access_token":"{}","client_refresh_token":"{}","client_salted_key_pass":"{KEY_PASSPHRASE_BASE64}","username":"alice"}}"#,
+        tokens.uid, tokens.access_token, tokens.refresh_token
+    )
+}
+
+fn eventually(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+struct World {
+    fake: FakeProton,
+    address_key: KeyMaterial,
+    tokens: IssuedTokens,
+    elsewhere: IssuedTokens,
+    home: tempfile::TempDir,
+    session: PathBuf,
+    other_session: PathBuf,
+}
+
+/// A running `pdrive daemon`, its stderr collected line by line.
+struct Daemon {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Daemon {
+    fn log(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    fn terminate(mut self) -> String {
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(status.success(), "{status}\n{}", self.log());
+                return self.log();
+            }
+            assert!(Instant::now() < deadline, "still running\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let (user, address_key) =
+            FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE)
+                .unwrap();
+        let drive = DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+        let fake = FakeProton::start(FakeUser {
+            drive: Some(drive.build()),
+            ..user
+        })
+        .unwrap();
+        let tokens = fake.open_session();
+        let elsewhere = fake.open_session();
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join("this-device/session.json");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, session_json(&tokens)).unwrap();
+        let other_session = home.path().join("other-device/session.json");
+        std::fs::create_dir_all(other_session.parent().unwrap()).unwrap();
+        std::fs::write(&other_session, session_json(&elsewhere)).unwrap();
+        let world = Self {
+            fake,
+            address_key,
+            tokens,
+            elsewhere,
+            home,
+            session,
+            other_session,
+        };
+        world.elsewhere(&["mkdir", "/proton-drive-linux-tests"]);
+        world.elsewhere(&["mkdir", REMOTE]);
+        let local = world.local();
+        let output = world.command(
+            &world.session,
+            &[
+                OsStr::new("init"),
+                OsStr::new("--local"),
+                local.as_os_str(),
+                OsStr::new("--remote"),
+                OsStr::new(REMOTE),
+            ],
+        );
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        world
+    }
+
+    fn local(&self) -> PathBuf {
+        self.home.path().join("ProtonDrive")
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.home.path().join("runtime")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.path().join("state/pdrive")
+    }
+
+    fn environment(&self, command: &mut Command, session: &Path) {
+        command
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_DATA_HOME", self.home.path().join("data"))
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            .env("PDRIVE_SESSION_FILE", session)
+            .env("PDRIVE_API_URL", self.fake.base_url());
+    }
+
+    fn assert_no_secret(&self, shown: &str) {
+        for tokens in [&self.tokens, &self.elsewhere] {
+            for secret in [&tokens.uid, &tokens.access_token, &tokens.refresh_token] {
+                assert!(!shown.contains(secret.as_str()), "{shown}");
+            }
+        }
+        assert!(!shown.contains(KEY_PASSPHRASE_BASE64), "{shown}");
+    }
+
+    fn command(&self, session: &Path, args: &[&OsStr]) -> Output {
+        self.command_in(session, args, self.home.path())
+    }
+
+    fn command_in(&self, session: &Path, args: &[&OsStr], folder: &Path) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
+        command.args(args).current_dir(folder);
+        self.environment(&mut command, session);
+        let output = command.output().unwrap();
+        self.assert_no_secret(&format!("{}{}", text(&output.stdout), text(&output.stderr)));
+        output
+    }
+
+    /// `pdrive <args>` on this device.
+    fn pdrive(&self, args: &[&str]) -> Output {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        self.command(&self.session, &args)
+    }
+
+    fn elsewhere(&self, args: &[&str]) {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let output = self.command(&self.other_session, &args);
+        assert!(
+            output.status.success(),
+            "pdrive {args:?}\n{}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+    }
+
+    fn put_elsewhere(&self, path: &str, content: &[u8]) {
+        let source = self.home.path().join("upload-elsewhere");
+        std::fs::write(&source, content).unwrap();
+        let destination = format!("{REMOTE}/{path}");
+        let output = self.command(
+            &self.other_session,
+            &[
+                OsStr::new("put"),
+                source.as_os_str(),
+                OsStr::new(&destination),
+            ],
+        );
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+
+    fn daemon(&self, timings: &str) -> Daemon {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
+        command.arg("daemon");
+        self.environment(&mut command, &self.session);
+        command.env("PDRIVE_DAEMON_TIMINGS", timings);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&lines);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                collected.lock().unwrap().push(line);
+            }
+        });
+        Daemon { child, lines }
+    }
+
+    fn write(&self, path: &str, content: &[u8]) {
+        let path = self.local().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// `pdrive status`: exit code and output.
+    fn status(&self) -> (Option<i32>, String) {
+        let output = self.pdrive(&["status"]);
+        (output.status.code(), text(&output.stdout))
+    }
+
+    fn status_json(&self) -> Value {
+        let output = self.pdrive(&["status", "--json"]);
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{}",
+            text(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Waits until `pdrive status --json` is in `state`; panics with the log otherwise.
+    fn wait_state(&self, daemon: &Daemon, state: &str) -> Value {
+        let mut last = Value::Null;
+        let reached = eventually(PATIENCE, || {
+            last = self.status_json();
+            last["state"] == state
+        });
+        assert!(reached, "waited for {state}, last {last}\n{}", daemon.log());
+        last
+    }
+
+    /// `pdrive filestatus <paths>` run in the synced folder: each path's state as printed.
+    fn filestatus(&self, paths: &[&str]) -> Vec<(String, String)> {
+        let args: Vec<&OsStr> = std::iter::once(OsStr::new("filestatus"))
+            .chain(paths.iter().map(OsStr::new))
+            .collect();
+        let output = self.command_in(&self.session, &args, &self.local());
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let shown = text(&output.stdout);
+        // Aligned: every state starts in the same column.
+        let width = paths
+            .iter()
+            .map(|path| path.chars().count() + 1)
+            .max()
+            .unwrap();
+        shown
+            .lines()
+            .map(|line| {
+                let (name, rest) = line.split_once(": ").unwrap();
+                let padding = width - (name.chars().count() + 1);
+                assert!(rest.starts_with(&" ".repeat(padding)), "{shown}");
+                (name.to_owned(), rest.trim_start().to_owned())
+            })
+            .collect()
+    }
+
+    fn file_state(&self, path: &str) -> String {
+        self.filestatus(&[path]).remove(0).1
+    }
+
+    fn remote_tree(&self) -> Tree {
+        let drive = self.fake.drive().unwrap();
+        let by_id: BTreeMap<&str, &fake_proton::FakeLink> = drive
+            .links
+            .iter()
+            .map(|link| (link.link_id.as_str(), link))
+            .collect();
+        let name = |id: &str| {
+            fake_proton::inspect_node(&drive, &self.address_key, id)
+                .unwrap()
+                .name
+        };
+        let prefix = format!("{}/", REMOTE.trim_start_matches('/'));
+        let mut tree = Tree::new();
+        for link in &drive.links {
+            if link.link_id == drive.root_link_id
+                || link.state != 1
+                || link
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.active_revision.is_none())
+            {
+                continue;
+            }
+            let mut components = Vec::new();
+            let mut current = Some(link.link_id.as_str());
+            let mut active = true;
+            while let Some(id) = current {
+                if id == drive.root_link_id {
+                    break;
+                }
+                let node = by_id[id];
+                active &= node.state == 1;
+                components.push(name(id));
+                current = node.parent_link_id.as_deref();
+            }
+            components.reverse();
+            let path = components.join("/");
+            let Some(relative) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !active {
+                continue;
+            }
+            let content = link.file.as_ref().map(|_| {
+                fake_proton::inspect_file(&drive, &self.address_key, &link.link_id)
+                    .unwrap()
+                    .content
+            });
+            tree.insert(relative.to_owned(), content);
+        }
+        tree
+    }
+
+    fn remote_has(&self, path: &str, content: &[u8]) -> bool {
+        self.remote_tree().get(path) == Some(&Some(content.to_vec()))
+    }
+
+    fn local_has(&self, path: &str, content: &[u8]) -> bool {
+        std::fs::read(self.local().join(path)).is_ok_and(|read| read == content)
+    }
+}
+
+#[test]
+fn status_and_filestatus_follow_the_daemon_through_its_states() {
+    let mut world = World::new();
+
+    // No daemon: `Not running`, exit code 3, as text and as JSON.
+    assert_eq!(world.status(), (Some(3), "Not running\n".to_owned()));
+    let json = world.status_json();
+    assert_eq!(json["state"], "not_running");
+    assert_eq!(json["text"], "Not running");
+    let output = world.pdrive(&["filestatus", "/"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(text(&output.stdout), "pdrive isn't running!\n");
+
+    world.write("synced.txt", b"synced at the start");
+    world.write("docs/inner.txt", b"inside a folder");
+    world.write(CONFLICT_COPY, b"a conflict copy");
+    std::os::unix::fs::symlink("synced.txt", world.local().join("link")).unwrap();
+    let daemon = world.daemon(FAST);
+
+    // The link cannot be synced: listed under the headline.
+    world.wait_state(&daemon, "incomplete");
+    let (code, shown) = world.status();
+    assert_eq!(code, Some(0));
+    let mut lines = shown.lines();
+    assert_eq!(lines.next(), Some("Synced, except 1 problem"));
+    let problem = lines.next().unwrap();
+    assert!(
+        problem.starts_with("  link: unsyncable (pdrive does not sync this kind of file"),
+        "{shown}"
+    );
+    assert_eq!(lines.next(), None);
+    let json = world.status_json();
+    assert_eq!(json["text"], "Synced, except 1 problem");
+    assert_eq!(json["problems"][0]["path"], "link");
+    assert!(world.remote_has("synced.txt", b"synced at the start"));
+
+    // One line per path, aligned, in the order asked.
+    let states = world.filestatus(&[
+        "synced.txt",
+        "docs",
+        "docs/inner.txt",
+        "link",
+        CONFLICT_COPY,
+        ".",
+        "..",
+        ".pdrive",
+        "missing.txt",
+    ]);
+    let names: Vec<&str> = states.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "synced.txt",
+            "docs",
+            "docs/inner.txt",
+            "link",
+            CONFLICT_COPY,
+            ".",
+            "..",
+            ".pdrive",
+            "missing.txt"
+        ]
+    );
+    let states: Vec<&str> = states.iter().map(|(_, state)| state.as_str()).collect();
+    assert_eq!(states[0], "up to date");
+    assert_eq!(states[1], "up to date");
+    assert_eq!(states[2], "up to date");
+    assert!(
+        states[3].starts_with("unsyncable (pdrive does not sync this kind of file"),
+        "{states:?}"
+    );
+    assert_eq!(states[4], "conflict");
+    assert_eq!(states[5], "up to date");
+    assert_eq!(states[6], "unwatched");
+    assert_eq!(states[7], "excluded");
+    assert_eq!(states[8], "doesn't exist");
+    // An absolute path outside the folder, and JSON.
+    let output = world.command(
+        &world.session,
+        &[
+            OsStr::new("filestatus"),
+            OsStr::new("--json"),
+            world.local().join("synced.txt").as_os_str(),
+            OsStr::new("/etc"),
+        ],
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json[0]["state"], "up_to_date");
+    assert_eq!(json[0]["text"], "up to date");
+    assert_eq!(json[1]["path"], "/etc");
+    assert_eq!(json[1]["state"], "unwatched");
+
+    // Paused: a new file waits, `syncing`, and so do its folder and the root.
+    let output = world.pdrive(&["pause"]);
+    assert!(output.status.success());
+    assert!(
+        text(&output.stdout).starts_with("Paused"),
+        "{}",
+        text(&output.stdout)
+    );
+    world.wait_state(&daemon, "paused");
+    assert!(world.status().1.starts_with("Paused\n  link: unsyncable"));
+    assert_eq!(text(&world.pdrive(&["pause"]).stdout), "Already paused.\n");
+    world.write("docs/new.txt", b"written while paused");
+    assert!(
+        eventually(PATIENCE, || world.file_state("docs/new.txt") == "syncing"),
+        "{}",
+        daemon.log()
+    );
+    let states = world.filestatus(&["docs/new.txt", "docs", ".", "synced.txt", "docs/inner.txt"]);
+    let states: Vec<&str> = states.iter().map(|(_, state)| state.as_str()).collect();
+    assert_eq!(
+        states,
+        ["syncing", "syncing", "syncing", "up to date", "up to date"]
+    );
+    let json = world.status_json();
+    assert_eq!(json["state"], "paused");
+    assert!(json["syncing"].as_u64().unwrap() >= 1, "{json}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!world.remote_tree().contains_key("docs/new.txt"));
+
+    let output = world.pdrive(&["resume"]);
+    assert_eq!(text(&output.stdout), "Resumed.\n");
+    assert!(
+        eventually(PATIENCE, || world
+            .remote_has("docs/new.txt", b"written while paused")
+            && world.file_state("docs/new.txt") == "up to date"),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "incomplete");
+    assert_eq!(text(&world.pdrive(&["resume"]).stdout), "Not paused.\n");
+
+    // Proton does not answer: `Offline`, the reason below.
+    world.fake.stop();
+    let json = world.wait_state(&daemon, "offline");
+    assert_eq!(json["text"], "Offline");
+    let (code, shown) = world.status();
+    assert_eq!(code, Some(0));
+    assert!(shown.starts_with("Offline\n  "), "{shown}");
+    world.fake.restart().unwrap();
+    world.wait_state(&daemon, "incomplete");
+
+    // The folder cannot be read: `Error: …`, until it can again.
+    std::fs::set_permissions(world.local(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    world.put_elsewhere("from-elsewhere.txt", b"makes the daemon run");
+    let json = world.wait_state(&daemon, "error");
+    assert!(
+        json["text"].as_str().unwrap().starts_with("Error: "),
+        "{json}"
+    );
+    std::fs::set_permissions(world.local(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        eventually(PATIENCE, || world
+            .local_has("from-elsewhere.txt", b"makes the daemon run")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "incomplete");
+
+    // The folder is gone: `Needs attention: …`, until it is back.
+    let away = world.home.path().join("moved-away");
+    std::fs::rename(world.local(), &away).unwrap();
+    let json = world.wait_state(&daemon, "attention");
+    assert!(
+        json["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Needs attention: "),
+        "{json}"
+    );
+    std::fs::rename(&away, world.local()).unwrap();
+    world.wait_state(&daemon, "incomplete");
+
+    // Fixed: `Up to date`.
+    std::fs::remove_file(world.local().join("link")).unwrap();
+    world.wait_state(&daemon, "up_to_date");
+    assert_eq!(world.status(), (Some(0), "Up to date\n".to_owned()));
+
+    let log = daemon.terminate();
+    world.assert_no_secret(&log);
+    assert_eq!(world.status(), (Some(3), "Not running\n".to_owned()));
+}
+
+#[test]
+fn a_file_being_written_is_syncing_until_it_is_uploaded() {
+    let world = World::new();
+    world.write("first.txt", b"synced at the start");
+    // Uploads wait for 3 s of quiet: long enough to look at the file in between.
+    let daemon = world.daemon("poll_ms=300,settle_ms=3000,settle_limit_ms=6000,stop_grace_ms=2000");
+    world.wait_state(&daemon, "up_to_date");
+    world.write("docs/fresh.txt", b"just written");
+    world.write("docs/other.txt", b"just written too");
+    assert!(
+        eventually(PATIENCE, || world.status().1 == "Syncing 2 files\n"),
+        "{:?}\n{}",
+        world.status(),
+        daemon.log()
+    );
+    let states = world.filestatus(&["docs/fresh.txt", "docs", "first.txt"]);
+    let states: Vec<&str> = states.iter().map(|(_, state)| state.as_str()).collect();
+    assert_eq!(states, ["syncing", "syncing", "up to date"]);
+    assert!(
+        eventually(PATIENCE, || world
+            .remote_has("docs/fresh.txt", b"just written")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    assert_eq!(world.file_state("docs/fresh.txt"), "up to date");
+    assert_eq!(world.file_state("docs"), "up to date");
+    daemon.terminate();
+}
+
+fn content(size: usize, seed: u8) -> Vec<u8> {
+    (0..size)
+        .map(|index| u8::try_from(index % 251).unwrap() ^ seed)
+        .collect()
+}
+
+#[test]
+fn a_pause_during_a_transfer_answers_at_once_and_holds_after_it() {
+    let world = World::new();
+    // The default request timeout: a slow block must not time out on a loaded machine.
+    let daemon = world.daemon("poll_ms=300,settle_ms=300,settle_limit_ms=1500,stop_grace_ms=2000");
+    world.wait_state(&daemon, "up_to_date");
+    // Every block upload is slow: the run is busy for seconds with each file.
+    let slow = Arc::new(AtomicBool::new(true));
+    let gate = Arc::clone(&slow);
+    world.fake.fault_matching(
+        move |request| {
+            gate.load(Ordering::SeqCst)
+                && request.method == "POST"
+                && request.path.starts_with("storage/uploads")
+        },
+        Fault::Delay(Duration::from_millis(1500)),
+    );
+    let first = content(2 * BLOCK_SIZE + 10, 1);
+    let second = content(2 * BLOCK_SIZE + 20, 2);
+    world.write("one.bin", &first);
+    world.write("two.bin", &second);
+    assert!(
+        eventually(PATIENCE, || world
+            .fake
+            .requests()
+            .iter()
+            .any(|request| request.path.starts_with("storage/uploads"))),
+        "{}",
+        daemon.log()
+    );
+    // Answered from the snapshot: not after the transfer.
+    let asked = Instant::now();
+    let output = world.pdrive(&["pause"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        asked.elapsed() < Duration::from_millis(1400),
+        "{:?}",
+        asked.elapsed()
+    );
+    let shown = world.status();
+    assert!(asked.elapsed() < Duration::from_millis(1500), "{shown:?}");
+    // The upload in progress finishes; the other one waits for `resume`.
+    assert!(
+        eventually(PATIENCE, || world.status_json()["state"] == "paused"),
+        "{}\n{}\n{:?}",
+        world.status_json(),
+        daemon.log(),
+        world
+            .fake
+            .requests()
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect::<Vec<_>>()
+    );
+    let uploaded = |log: &str| {
+        log.lines()
+            .filter(|line| line.contains("Uploaded one.bin") || line.contains("Uploaded two.bin"))
+            .count()
+    };
+    assert!(
+        eventually(PATIENCE, || uploaded(&daemon.log()) == 1),
+        "{}",
+        daemon.log()
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(uploaded(&daemon.log()), 1, "{}", daemon.log());
+    assert_eq!(world.status_json()["state"], "paused");
+    // Paused, the daemon does not spin: no run is started while it waits.
+    let runs_while_paused = daemon.log().matches("Status: Syncing").count();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        daemon.log().matches("Status: Syncing").count(),
+        runs_while_paused
+    );
+
+    slow.store(false, Ordering::SeqCst);
+    let output = world.pdrive(&["resume"]);
+    assert_eq!(text(&output.stdout), "Resumed.\n");
+    assert!(
+        eventually(PATIENCE, || world.remote_has("one.bin", &first)
+            && world.remote_has("two.bin", &second)),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    daemon.terminate();
+}
+
+#[test]
+fn a_held_mass_deletion_waits_for_resume_allow_deletions() {
+    let world = World::new();
+    world.write("kept.txt", b"stays");
+    for index in 0..11 {
+        world.write(
+            &format!("bulk/{index}.txt"),
+            format!("file {index}").as_bytes(),
+        );
+    }
+    let daemon = world.daemon(FAST);
+    world.wait_state(&daemon, "up_to_date");
+    assert!(world.remote_has("bulk/10.txt", b"file 10"));
+
+    // 12 of 13 synced nodes deleted at once: held.
+    std::fs::remove_dir_all(world.local().join("bulk")).unwrap();
+    let json = world.wait_state(&daemon, "waiting");
+    assert_eq!(json["held_deletions"], 12);
+    assert_eq!(
+        world.status(),
+        (
+            Some(0),
+            "Waiting: 12 deletions need confirmation (pdrive resume --allow-deletions)\n"
+                .to_owned()
+        )
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(world.remote_has("bulk/10.txt", b"file 10"));
+
+    // `resume` alone confirms nothing.
+    let output = world.pdrive(&["resume"]);
+    assert_eq!(text(&output.stdout), "Not paused.\n");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(world.remote_has("bulk/10.txt", b"file 10"));
+    world.wait_state(&daemon, "waiting");
+
+    let output = world.pdrive(&["resume", "--allow-deletions"]);
+    assert_eq!(
+        text(&output.stdout),
+        "Not paused.\nThe 12 deletions held are confirmed: they go to the trash on the other \
+         side.\n"
+    );
+    assert!(
+        eventually(PATIENCE, || !world.remote_tree().contains_key("bulk")),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    assert!(world.remote_has("kept.txt", b"stays"));
+    // Nothing else to confirm now.
+    let output = world.pdrive(&["resume", "--allow-deletions"]);
+    assert_eq!(
+        text(&output.stdout),
+        "Not paused.\nNo deletions are waiting for confirmation.\n"
+    );
+    daemon.terminate();
+}
+
+#[test]
+fn reset_while_running_merges_back_what_a_held_deletion_would_have_trashed() {
+    let world = World::new();
+    for index in 0..11 {
+        world.write(
+            &format!("bulk/{index}.txt"),
+            format!("file {index}").as_bytes(),
+        );
+    }
+    world.write("kept.txt", b"stays");
+    let daemon = world.daemon(FAST);
+    world.wait_state(&daemon, "up_to_date");
+    std::fs::remove_dir_all(world.local().join("bulk")).unwrap();
+    world.wait_state(&daemon, "waiting");
+
+    let output = world.pdrive(&["reset"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), RESET_DONE);
+    // The merge brings the files back; nothing went to any trash.
+    assert!(
+        eventually(PATIENCE, || (0..11).all(|index| world.local_has(
+            &format!("bulk/{index}.txt"),
+            format!("file {index}").as_bytes()
+        ))),
+        "{}",
+        daemon.log()
+    );
+    world.wait_state(&daemon, "up_to_date");
+    assert_eq!(world.remote_tree().len(), 13);
+    assert!(!world.home.path().join("data/Trash/files").exists());
+    daemon.terminate();
+}
+
+#[test]
+fn reset_with_the_daemon_stopped_forgets_or_sets_aside_the_database() {
+    let world = World::new();
+    world.write("a.txt", b"first");
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    // A readable database: forgotten, then merged back with nothing to do but adopt.
+    let output = world.pdrive(&["reset"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), RESET_DONE);
+    {
+        let db = pdrive::state::StateDb::open(&world.state()).unwrap();
+        assert!(db.load_synced().unwrap().is_empty());
+        assert!(db.load_settings().unwrap().is_some());
+    }
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Up to date\n");
+
+    // Another schema version: refused, then set aside by `reset`, the settings kept.
+    {
+        let raw = rusqlite::Connection::open(world.state().join("state.db")).unwrap();
+        raw.execute_batch("PRAGMA user_version = 99").unwrap();
+    }
+    let before = std::fs::read(world.state().join("state.db")).unwrap();
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("pdrive reset"),
+        "{}",
+        text(&output.stderr)
+    );
+    let output = world.pdrive(&["reset"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    let mut lines = shown.lines();
+    let moved = lines.next().unwrap();
+    assert!(
+        moved.starts_with("The state database could not be opened; it was moved to "),
+        "{shown}"
+    );
+    assert_eq!(
+        format!("{}\n", lines.collect::<Vec<_>>().join("\n")),
+        RESET_DONE
+    );
+    let backups: Vec<PathBuf> = std::fs::read_dir(world.state())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".bak"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(moved.contains(&backups[0].display().to_string()), "{shown}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), before);
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Up to date\n");
+
+    // Not a database at all: set aside too; the settings are lost, `init` is asked for.
+    std::fs::write(world.state().join("state.db"), vec![0x5a_u8; 8192]).unwrap();
+    for leftover in ["state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(world.state().join(leftover));
+    }
+    let output = world.pdrive(&["reset"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("it was moved to "), "{shown}");
+    assert!(shown.contains("run `pdrive init"), "{shown}");
+    let backups = std::fs::read_dir(world.state())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .to_string_lossy()
+                .ends_with(".bak")
+        })
+        .count();
+    assert_eq!(backups, 2);
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(
+        text(&output.stderr).contains("Not set up"),
+        "{}",
+        text(&output.stderr)
+    );
+    // The local files were never touched.
+    assert!(world.local_has("a.txt", b"first"));
+}
+
+/// The stand-in for `systemctl` that `PDRIVE_SYSTEMCTL` points to: starts the daemon in the
+/// background, stops it with SIGTERM and waits for it to end, as systemd would.
+const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+case "$2" in
+  start)
+    "$PDRIVE_TEST_BINARY" daemon >>"$PDRIVE_TEST_LOG" 2>&1 </dev/null &
+    echo $! >"$PDRIVE_TEST_PID"
+    ;;
+  stop)
+    read -r pid <"$PDRIVE_TEST_PID"
+    kill -TERM "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+
+/// Kills the background daemon of the fake `systemctl` if the test ends without stopping it.
+struct Reaper(PathBuf);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if let Some(pid) = std::fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[test]
+fn start_and_stop_drive_the_unit_and_answer_like_dropbox() {
+    let world = World::new();
+    let script = world.home.path().join("fake-systemctl");
+    std::fs::write(&script, FAKE_SYSTEMCTL).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pid_file = world.home.path().join("daemon.pid");
+    let log = world.home.path().join("daemon.log");
+    let _reaper = Reaper(pid_file.clone());
+    let run = |action: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
+        command.arg(action);
+        world.environment(&mut command, &world.session);
+        command
+            .env("PDRIVE_SYSTEMCTL", &script)
+            .env("PDRIVE_DAEMON_TIMINGS", FAST)
+            .env("PDRIVE_TEST_BINARY", env!("CARGO_BIN_EXE_pdrive"))
+            .env("PDRIVE_TEST_PID", &pid_file)
+            .env("PDRIVE_TEST_LOG", &log);
+        let output = command.output().unwrap();
+        (
+            output.status.code(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    let daemon_log = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    assert_eq!(
+        run("stop"),
+        (Some(0), "pdrive isn't running!\n".to_owned(), String::new())
+    );
+    let (code, shown, said) = run("start");
+    assert_eq!(code, Some(0), "{said}\n{}", daemon_log());
+    assert_eq!(shown, "Starting pdrive...\nDone!\n");
+    assert_eq!(
+        run("start"),
+        (
+            Some(0),
+            "pdrive is already running!\n".to_owned(),
+            String::new()
+        )
+    );
+    world.write("started.txt", b"synced by the started daemon");
+    assert!(
+        eventually(PATIENCE, || world
+            .remote_has("started.txt", b"synced by the started daemon")),
+        "{}",
+        daemon_log()
+    );
+    let (code, shown, said) = run("stop");
+    assert_eq!(code, Some(0), "{said}\n{}", daemon_log());
+    assert_eq!(shown, "pdrive daemon stopped.\n");
+    assert_eq!(world.status(), (Some(3), "Not running\n".to_owned()));
+    assert!(daemon_log().contains("Stopped"), "{}", daemon_log());
+    world.assert_no_secret(&daemon_log());
+
+    // The stand-in is for the tests only: never against Proton.
+    let output = Command::new(env!("CARGO_BIN_EXE_pdrive"))
+        .arg("start")
+        .env_clear()
+        .env("HOME", world.home.path())
+        .env("XDG_RUNTIME_DIR", world.runtime())
+        .env("PDRIVE_SYSTEMCTL", &script)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("only for the tests"));
+}
+
+#[test]
+fn the_socket_is_the_users_only_and_subscribers_hear_every_change() {
+    let world = World::new();
+    let daemon = world.daemon(FAST);
+    world.wait_state(&daemon, "up_to_date");
+
+    let folder = world.runtime().join("pdrive");
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    let socket = folder.join("control.sock");
+    let stream = UnixStream::connect(&socket).unwrap();
+    // The same user: the kernel says so, and the daemon answers.
+    assert_eq!(
+        pdrive::ipc::peer_uid(&stream).unwrap(),
+        rustix::process::getuid().as_raw()
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    writer.write_all(b"{\"request\":\"subscribe\"}\n").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(first["status"]["state"], "up_to_date", "{line}");
+
+    // A change of state is a new line, at once.
+    let output = world.pdrive(&["pause"]);
+    assert!(output.status.success());
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let next: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(next["status"]["state"], "paused", "{line}");
+    assert_eq!(next["status"]["text"], "Paused");
+    world.pdrive(&["resume"]);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let resumed: Value = serde_json::from_str(&line).unwrap();
+    assert_ne!(resumed["status"]["state"], "paused", "{line}");
+
+    // Not a request: an error, and the connection stays usable.
+    let mut other = UnixStream::connect(&socket).unwrap();
+    other
+        .write_all(b"{\"request\":\"format_the_disk\"}\n")
+        .unwrap();
+    other.write_all(b"{\"request\":\"status\"}\n").unwrap();
+    let mut answers = BufReader::new(other);
+    line.clear();
+    answers.read_line(&mut line).unwrap();
+    assert!(line.contains("\"error\""), "{line}");
+    line.clear();
+    answers.read_line(&mut line).unwrap();
+    assert!(line.contains("\"status\""), "{line}");
+    daemon.terminate();
+}

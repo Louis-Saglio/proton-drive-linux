@@ -292,6 +292,33 @@ fn reason_text(reason: UnsyncableReason) -> String {
     }
 }
 
+impl Problem {
+    /// The path a problem is about, as reported (relative to the synced folder), and why it is
+    /// not synced, as `pdrive filestatus` shows it after `unsyncable`; `None` for a problem of the
+    /// whole run.
+    #[must_use]
+    pub fn about(&self) -> Option<(String, String)> {
+        match self {
+            Self::Unsyncable { path, reason } => Some((path.clone(), reason_text(*reason))),
+            Self::Failed { path, error } => Some((path.clone(), error.clone())),
+            Self::KeptChanging { path, reason } => {
+                Some((path.clone(), format!("{reason}; it kept changing")))
+            }
+            Self::Unreadable { path, reason } => {
+                Some((path.clone(), format!("cannot be read: {reason}")))
+            }
+            Self::LeftInTemporaries(path) => Some((
+                path.to_string(),
+                "the version edited during its download is in .pdrive/tmp".to_owned(),
+            )),
+            Self::StuckLeftover { .. }
+            | Self::LocalKeptChanging(_)
+            | Self::NotSettled
+            | Self::RemoteStillChecking(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -335,6 +362,10 @@ impl fmt::Display for Problem {
 pub enum Report {
     Done(Effect),
     Problem(Problem),
+    /// At each cycle, before its actions: the local paths they are about (both ends of a move),
+    /// those skipped for now included (still being written, retry not due), not the deletions
+    /// held for confirmation. What the daemon shows as `syncing` until each is done.
+    Pending(Vec<LocalPath>),
 }
 
 /// How a run ended.
@@ -1756,6 +1787,36 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }
     }
 
+    /// The local paths an action is about, for [`Report::Pending`]; none for what only records
+    /// or reports.
+    fn action_paths(&self, action: &Action) -> Vec<LocalPath> {
+        match action {
+            Action::Upload { source: path, .. }
+            | Action::UploadRevision { source: path, .. }
+            | Action::Download {
+                destination: path, ..
+            }
+            | Action::DownloadRevision {
+                destination: path, ..
+            }
+            | Action::CreateLocalFolder {
+                destination: path, ..
+            }
+            | Action::CreateRemoteFolder { source: path, .. }
+            | Action::TrashLocal { path, .. } => vec![path.clone()],
+            Action::MoveLocal { from, to, .. }
+            | Action::RenameLocalToConflictCopy { from, to, .. } => {
+                vec![from.clone(), to.clone()]
+            }
+            Action::MoveRemote { node, .. } | Action::TrashRemote { node, .. } => {
+                row_path(&self.rows, *node).into_iter().collect()
+            }
+            Action::Adopt { .. } | Action::Forget { .. } | Action::ReportUnsyncable { .. } => {
+                Vec::new()
+            }
+        }
+    }
+
     /// Runs the plan in order; an action whose dependency did not happen is skipped. Returns
     /// whether anything moved forward, and how many actions are blocked (reported, failed, or
     /// depending on one that is).
@@ -1892,6 +1953,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             }
             requests.clone_from(&plan.hash_requests);
             let guarded = hold_deletions(plan, &synced, refreshed.mode, deletions);
+            let pending: Vec<LocalPath> = guarded
+                .plan
+                .actions
+                .iter()
+                .flat_map(|planned| self.action_paths(&planned.action))
+                .collect();
+            (self.report)(Report::Pending(pending));
             let mut cycle = Cycle {
                 observation: &observed.observation,
                 paths,
