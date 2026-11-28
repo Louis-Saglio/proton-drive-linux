@@ -139,3 +139,94 @@ distant configuré, dans les deux sens, avec conflits, corbeilles, garde-fous et
 - Heure locale : le port prend un `ConflictTime` (date civile locale) pour `DeletionDate` et pour
   l'étiquette des copies ; la décision TZif ou UTC (héritée du ticket 010) vaut pour les deux.
   L'`audit` est daté en secondes Unix (`state::UnixSeconds`).
+
+## Notes d'implémentation
+
+### Fait
+
+- **`pdrive init --local <dossier> [--remote </chemin>]`** et **`pdrive sync --once
+  [--allow-deletions]`** (`crates/pdrive/src/lib.rs`), décrits dans ARCHITECTURE § 11. En session
+  importée (la seule connexion possible avant 020), `init` refuse tout dossier distant hors de
+  `/proton-drive-linux-tests` (usage, rien créé) ; `sync` compare le dossier résolu par son chemin
+  au lien enregistré avant d'agir. `Environment` porte désormais `XDG_STATE_HOME`,
+  `XDG_DATA_HOME` et `HOME` (lus dans `main.rs`).
+- **Port `RemoteDrive`** (`remote.rs`), adaptateur **`ProtonDrive`** sur `DriveClient`
+  (`remote/proton.rs`, nœuds du dernier listing gardés avec leurs clés de dossier, chaque
+  écriture vérifiant que le nœud est encore à la place prévue avant `DriveClient`, qui relit par
+  ID) et **`MemoryDrive`** (`remote/memory.rs`). Côté `pdrive-proton` : `read_link_states`,
+  `ListedNode::set_revision`, `AuthenticatedClient::is_signed_out`.
+- **Miroir de ce ticket** (`sync/mirror.rs`, pur) : listing complet, absents de `synced` relus par
+  ID avec leurs parents ; à la corbeille ou sous un nœud à la corbeille → `Trashed` ; sinon aucun
+  verdict (gel). ARCHITECTURE § 7.2.
+- **Orchestrateur** (`sync/mod.rs`) : `recover` puis `sync_once`, ARCHITECTURE § 9 ; chaque action
+  du plan traduite selon la correspondance héritée du ticket 013 (téléchargement dans un
+  temporaire puis `publish_new`/`replace`, ligne avec l'état rendu ; corbeille locale par
+  `TrashExpectation::for_action` ; copie de conflit sous le nom choisi par le plan, ligne mise de
+  côté et `audit` ; envoi avec la révision de `synced`, ligne = ce qui a été envoyé).
+  `LocalFs::open_source` ajouté au port (lecture d'envoi depuis le descripteur vérifié).
+- **Table `retry`** (`SCHEMA_VERSION` 3), **`replace_mirror`**.
+- **Heure locale** : `local_time.rs` (TZif + règle POSIX, repli UTC) — décision héritée des
+  tickets 010 et 013 : l'heure locale, pas UTC.
+- **Tests** : `tests/sync_once.rs` (11 scénarios bout en bout : binaire + faux serveur + dossier
+  temporaire, tous les critères d'acceptation ; arbre distant relu par `proton-rpgp` seul),
+  `tests/sync_crash.rs` (crash à **chaque** frontière de chaque scénario des suites
+  d'interruption du moteur et de 12 perturbations aléatoires à graine, vraie base rouverte ;
+  écriture distante en échec ou réponse perdue ; copie de conflit interrompue), contrat
+  `open_source` sur disque et en mémoire (`tests/local_fs.rs`), `retry` et `replace_mirror`
+  (`tests/state.rs`), unitaires du miroir, de l'heure locale, du nom d'appareil.
+
+Campagne longue de l'injection de crash : graines 100 à 249 (150 cas, chaque frontière de
+chaque exécution), verte en 292 s (`cargo --config 'env.PDRIVE_CRASH_CASES="150"' --config
+'env.PDRIVE_CRASH_SEED="100"' test -p pdrive --test sync_crash random`). Gate : verte.
+
+### Bug trouvé par l'injection de crash (corrigé)
+
+Crash entre la publication d'un téléchargement et sa transaction (conflit d'édition : copie
+faite, version distante publiée, ligne non écrite) : au redémarrage, le fichier publié était un
+« nouveau fichier » au SHA-1 inconnu (rien ne demandait à le hacher), le moteur ne pouvait pas le
+reconnaître comme le contenu distant et en faisait une seconde copie de conflit — la version
+distante deux fois. Correction : `recover` rend les chemins locaux des intentions restantes
+(`Recovery::verify`), hachés par le premier scan (`HashPolicy::and_paths`) — c'est la
+« revérification » des nœuds d'une intention que demande § 9. Le moteur pourrait aussi demander
+lui-même ce hachage (appariement 3b de `delta.rs`, comme le fait la fusion création/création) :
+non fait, le moteur n'a pas changé dans ce ticket.
+
+### Essai réel (28/11, `tests/live_sync_once.rs`, une fois, après la répétition contre le faux)
+
+Réussi du premier coup, dans `proton-drive-linux-tests/sync-20261128T065047Z/` (remis à la
+corbeille à la fin), avec `HOME`, `XDG_STATE_HOME` et `XDG_DATA_HOME` temporaires : `init`,
+premier `sync --once` (dossier `docs` créé, 3 fichiers envoyés, 3,1 s), second (`Up to date`,
+5,3 s), édition locale + `put --replace` + `rm` d'un fichier, `sync --once` (révision envoyée,
+révision **téléchargée** — un fichier créé par le test —, fichier supprimé ailleurs envoyé à la
+corbeille XDG temporaire : la relecture par ID d'un nœud à la corbeille fonctionne sur le vrai
+serveur, 6,8 s), suppression locale + `sync --once` (corbeille Proton, 4,3 s). 37 s en tout,
+aucune sortie ne contenait de jeton, aucun code d'erreur, aucun CAPTCHA. Les durées sont celles
+du limiteur de production (10 requêtes/s) ; l'état du fichier de session n'a pas été relu par
+l'agent (lecture hors du dépôt refusée par l'environnement), le binaire le réécrit lui-même comme
+aux tickets 001–009.
+
+### Choix
+
+- Le miroir est un listing complet à chaque cycle (coûteux mais vrai) ; le mode est enregistré
+  `Steady`, d'où des suppressions locales permises (corbeille XDG). Un nœud sorti du dossier
+  synchronisé est gelé, jamais supprimé (pas de verdict `LeftScope` avant 015).
+- Dans une exécution : un échec (`Failed`) n'est pas réessayé, un « replanifier » au plus 3 fois
+  par sujet ; `sync --once` ne lit pas l'échéance de `retry` (l'exécution suivante réessaie).
+  Les intentions sont closes aussi après un échec : chaque cycle réobserve tout.
+- La ligne d'un envoi enregistre le fichier tel qu'ouvert (un changement pendant la lecture est vu
+  au scan suivant et renvoyé) ; `source_stability` envisagé puis retiré (YAGNI).
+- Contre le faux serveur (surcharge `127.0.0.1` seulement), limiteur à 1 000 requêtes/s.
+- La CLI reste dans `lib.rs` (pas de `cli.rs`/`config.rs` séparés : les réglages sont la table
+  `settings` du ticket 012).
+- Les erreurs internes du `Runner` partagent un type privé `Halt` (les étapes d'un même
+  exécuteur s'arrêtent pour les mêmes raisons) ; chaque fonction publique a la sienne.
+
+### Limites connues
+
+- Fichier modifié pendant l'envoi puis remis à sa date et sa taille d'origine : non renvoyé.
+- `CreateRemoteFolder` ne revérifie pas l'identité du dossier local avant l'effet (le port n'a
+  pas de `stat` isolé) : un dossier remplacé pendant ces instants serait vu au cycle suivant comme
+  supprimé (corbeille Proton, donc récupérable) et recréé.
+- Un téléchargement interrompu après publication est reconnu grâce au journal ; si la base était
+  perdue entre-temps, la fusion ferait une copie de conflit (aucune perte).
+- Transferts séquentiels, un à la fois (travailleurs : 017/022).

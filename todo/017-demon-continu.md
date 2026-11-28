@@ -60,3 +60,21 @@ reprise propre après coupure réseau, veille, arrêt et redémarrage ; lancé p
 
 `crates/pdrive/src/daemon/`, `crates/pdrive/src/local/watch.rs`, `packaging/pdrive.service`,
 `crates/pdrive/tests/daemon.rs`.
+
+## Hérité du ticket 014
+
+- Le cycle existe (`sync::sync_once` : observer → gardes → réconcilier → exécuter, jusqu'au
+  repos) ; le démon le rappelle sur événement au lieu de s'arrêter. `sync::recover` (nettoyage de
+  `.pdrive/tmp/`, journal d'intentions, chemins à hacher au premier scan : `Recovery::verify`) se
+  fait **une fois** au démarrage du processus, avant tout cycle.
+- La table `retry` est remplie (`record_failure` avec `next_attempt_at`, effacée au succès) mais
+  `sync --once` ne lit pas l'échéance (il réessaie à chaque exécution, jamais deux fois dans la
+  même) : le démon doit sauter une action dont le sujet (`retry_subject`) a une échéance future,
+  et ses dépendantes.
+- Un sujet replanifié 3 fois dans une exécution est abandonné jusqu'à la suivante
+  (`MAX_REPLANS`) : pour le démon, « jusqu'au prochain événement sur ce chemin ».
+- `Report` (`Effect`, `Problem`) est le flux à publier dans l'instantané d'état ; `Outcome`
+  (`UpToDate`, `Incomplete`, `WaitingForConfirmation`, `Stopped(RootProblem)`) donne l'état
+  publié. `SyncError::SignedOut` → `NeedsAttention` (session).
+- Les transferts sont faits dans le fil du cycle, un à la fois ; les travailleurs (§ 10) sont à
+  introduire ici ou au ticket 022.

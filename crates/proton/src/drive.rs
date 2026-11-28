@@ -497,6 +497,12 @@ impl ListedNode {
     pub fn into_node(self) -> RemoteNode {
         self.node
     }
+
+    /// After this client committed `revision` of the file: the node as the server now has it,
+    /// so that a later write on it (a trash checks the revision) acts on what is there.
+    pub fn set_revision(&mut self, revision: RevisionId) {
+        self.node.revision = Some(revision);
+    }
 }
 
 /// The opened "My files" share: its volume, and its root folder, unlocked.
@@ -1411,6 +1417,73 @@ fn read_links(
         }
     }
     Ok(found)
+}
+
+/// Where a node is and whether it is active, as the server says now: what a sync client needs
+/// about a node it no longer finds in its folder's listing (ticket 014: in the trash, or
+/// below a node in the trash, or gone). Nothing decrypted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkState {
+    /// `None` for the root of a share.
+    pub parent: Option<LinkId>,
+    pub state: NodeState,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadLinkStatesError {
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error(transparent)]
+    Link(UnexpectedLink),
+}
+
+/// [`LinkState`] of each of `ids`, by batches of [`MAX_LINKS_PER_BATCH`]; a node the server
+/// leaves out does not exist (any more) and is absent from the map. Read-only, allowed anywhere
+/// in the volume like a listing (no sandbox: nothing is written, nothing decrypted).
+pub fn read_link_states(
+    client: &AuthenticatedClient,
+    my_files: &MyFiles,
+    ids: &[LinkId],
+) -> Result<HashMap<LinkId, LinkState>, ReadLinkStatesError> {
+    let raw = read_links(client, &my_files.volume, ids).map_err(ReadLinkStatesError::Read)?;
+    raw.into_iter()
+        .map(|(link_id, raw)| {
+            let kind = match (raw.link.kind, &raw.folder, &raw.file) {
+                (1, Some(_), _) => NodeKind::Folder,
+                (2, _, Some(_)) => NodeKind::File,
+                (kind, ..) => {
+                    return Err(ReadLinkStatesError::Link(UnexpectedLink::Kind {
+                        link_id: raw.link.link_id,
+                        kind,
+                    }));
+                }
+            };
+            let has_revision = raw
+                .file
+                .as_ref()
+                .is_some_and(|file| file.active_revision.is_some());
+            // The same rule as the listing: a file without an active revision is a draft.
+            let state = match raw.link.state {
+                _ if kind == NodeKind::File && !has_revision => NodeState::Draft,
+                0 => NodeState::Draft,
+                1 => NodeState::Active,
+                2 => NodeState::Trashed,
+                state => {
+                    return Err(ReadLinkStatesError::Link(UnexpectedLink::State {
+                        link_id: raw.link.link_id,
+                        state,
+                    }));
+                }
+            };
+            Ok((
+                link_id,
+                LinkState {
+                    parent: raw.link.parent_link_id,
+                    state,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]

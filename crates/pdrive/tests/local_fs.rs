@@ -16,7 +16,7 @@ use pdrive::local::fs::DiskFs;
 use pdrive::local::memory::{MemoryFs, MemoryNode};
 use pdrive::local::scan::HashPolicy;
 use pdrive::local::{
-    CreateDirError, LocalFs, MoveError, PreviousVersion, PublishNewError,
+    CreateDirError, LocalFs, MoveError, OpenSourceError, PreviousVersion, PublishNewError,
     RenameToConflictCopyError, ReplaceError, TrashError, TrashExpectation,
 };
 use pdrive_engine::{
@@ -797,6 +797,44 @@ fn the_startup_cleanup_removes_downloads_and_trashes_what_left_by_exchange<W: Wo
     );
 }
 
+fn an_upload_reads_the_file_only_if_it_is_as_scanned<W: World>(world: &mut W) {
+    use std::io::Read as _;
+    world.write("report.txt", b"version one");
+    let scanned = file_state(world, "report.txt");
+    let mut source = world
+        .fs()
+        .open_source(&path("report.txt"), &scanned)
+        .unwrap();
+    let mut read = Vec::new();
+    source.read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"version one");
+
+    // Edited since the scan: not read at all, whatever its content.
+    world.write("report.txt", b"version two, longer");
+    assert!(matches!(
+        world.fs().open_source(&path("report.txt"), &scanned),
+        Err(OpenSourceError::SourceChanged(_))
+    ));
+    // A link, or nothing: the same, and nothing outside the folder is read.
+    world.symlink_away("linked.txt");
+    for name in ["linked.txt", "missing.txt"] {
+        assert!(matches!(
+            world.fs().open_source(&path(name), &scanned),
+            Err(OpenSourceError::SourceChanged(_))
+        ));
+    }
+    assert!(matches!(
+        world
+            .fs()
+            .open_source(&path("missing/report.txt"), &scanned),
+        Err(OpenSourceError::ParentChanged(_))
+    ));
+    assert!(matches!(
+        world.fs().open_source(&path(".pdrive/root-id"), &scanned),
+        Err(OpenSourceError::Reserved(_))
+    ));
+}
+
 macro_rules! on_disk_and_in_memory {
     ($($scenario:ident),* $(,)?) => {
         mod disk {
@@ -827,6 +865,7 @@ on_disk_and_in_memory!(
     conflict_copies_take_only_a_free_name,
     folders_are_created_at_free_names_only,
     the_startup_cleanup_removes_downloads_and_trashes_what_left_by_exchange,
+    an_upload_reads_the_file_only_if_it_is_as_scanned,
 );
 
 // =============================================================================================

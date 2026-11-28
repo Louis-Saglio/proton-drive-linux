@@ -5,6 +5,9 @@ fn main() -> ExitCode {
     let environment = pdrive::Environment {
         session_file: std::env::var_os("PDRIVE_SESSION_FILE"),
         api_url: std::env::var_os("PDRIVE_API_URL"),
+        state_home: std::env::var_os("XDG_STATE_HOME"),
+        data_home: std::env::var_os("XDG_DATA_HOME"),
+        home: std::env::var_os("HOME"),
     };
     match pdrive::run(
         &args,

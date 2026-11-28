@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -167,6 +167,16 @@ CREATE TABLE audit (
     CHECK ((event = 'trashed_remotely') = (destination IS NULL))
 ) STRICT;
 CREATE INDEX audit_at ON audit (at);
+
+-- One line per action that failed (ticket 014): what it is about, how many times it failed in a
+-- row, when to try again, why. Cleared by the action's success.
+CREATE TABLE retry (
+    subject TEXT PRIMARY KEY CHECK (length(subject) > 0),
+    path TEXT NOT NULL,
+    attempts INTEGER NOT NULL CHECK (attempts > 0),
+    next_attempt_at INTEGER NOT NULL,
+    last_error TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
 ";
 
 // =============================================================================================
@@ -2065,9 +2075,231 @@ impl StateDb {
     }
 }
 
+// =============================================================================================
+// The mirror as a whole
+// =============================================================================================
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceMirrorError {
+    #[error("cannot clear the remote mirror: {0}")]
+    Clear(#[source] rusqlite::Error),
+    #[error(transparent)]
+    Save(#[from] SaveMirrorNodeError),
+}
+
+impl StateTransaction<'_> {
+    /// Replaces the whole mirror by `nodes`: what a complete listing of the synced folder (and
+    /// the verdicts of the reads by ID) says now (ticket 014).
+    pub fn replace_mirror(&self, nodes: &[MirrorNode]) -> Result<(), ReplaceMirrorError> {
+        self.transaction
+            .execute("DELETE FROM remote_node", [])
+            .map_err(ReplaceMirrorError::Clear)?;
+        for node in nodes {
+            self.save_mirror_node(node)?;
+        }
+        Ok(())
+    }
+}
+
+// =============================================================================================
+// retry: actions that failed (ticket 014)
+// =============================================================================================
+
+/// What a failed action is about, stable from one plan to the next: the plan is recomputed every
+/// cycle, so the action itself has no identity, but the node it acts on has.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RetrySubject {
+    /// A synced row (an edit, a move, a trash of a synced node).
+    Synced(SyncedId),
+    /// A local node that is not synced yet (an upload, a folder to create remotely).
+    Local(LocalPath),
+    /// A remote node that is not synced yet (a download, a folder to create locally).
+    Remote(LinkId),
+}
+
+fn stored_retry_subject(subject: &RetrySubject) -> String {
+    match subject {
+        RetrySubject::Synced(id) => format!("synced:{}", id.0),
+        RetrySubject::Local(path) => format!("local:{}", stored_path(path)),
+        RetrySubject::Remote(link) => format!("remote:{}", link.0),
+    }
+}
+
+fn loaded_retry_subject(text: &str) -> Option<RetrySubject> {
+    let (kind, value) = text.split_once(':')?;
+    match kind {
+        "synced" => value
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| loaded_synced_id(id).ok())
+            .map(RetrySubject::Synced),
+        "local" => loaded_path(value.to_owned()).ok().map(RetrySubject::Local),
+        "remote" => loaded_link(value.to_owned()).ok().map(RetrySubject::Remote),
+        _ => None,
+    }
+}
+
+/// Longest wait before an action that keeps failing is tried again.
+pub const MAX_RETRY_DELAY_SECONDS: i64 = 60 * 60;
+
+/// Pure: one minute after the first failure, doubling, at most an hour.
+#[must_use]
+pub fn retry_delay_seconds(attempts: u32) -> i64 {
+    let doublings = attempts.saturating_sub(1).min(6);
+    (60_i64 << doublings).min(MAX_RETRY_DELAY_SECONDS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryEntry {
+    pub subject: RetrySubject,
+    /// Relative to the local root, for display (`status`, `filestatus`).
+    pub path: String,
+    /// Failures in a row.
+    pub attempts: u32,
+    pub next_attempt: UnixSeconds,
+    pub last_error: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot record a failed action: {0}")]
+pub struct RecordFailureError(#[source] rusqlite::Error);
+
+impl StateTransaction<'_> {
+    /// Counts one more failure of what `subject` is about; returns the line as now stored.
+    pub fn record_failure(
+        &self,
+        subject: &RetrySubject,
+        path: &str,
+        error: &str,
+        now: UnixSeconds,
+    ) -> Result<RetryEntry, RecordFailureError> {
+        let key = stored_retry_subject(subject);
+        let previous: Option<i64> = self
+            .transaction
+            .query_row(
+                "SELECT attempts FROM retry WHERE subject = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(RecordFailureError)?;
+        let attempts = previous
+            .and_then(|attempts| u32::try_from(attempts).ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let next_attempt = UnixSeconds(now.0.saturating_add(retry_delay_seconds(attempts)));
+        self.transaction
+            .execute(
+                "INSERT OR REPLACE INTO retry (subject, path, attempts, next_attempt_at, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key, path, attempts, next_attempt.0, error],
+            )
+            .map_err(RecordFailureError)?;
+        Ok(RetryEntry {
+            subject: subject.clone(),
+            path: path.to_owned(),
+            attempts,
+            next_attempt,
+            last_error: error.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot clear a failed action: {0}")]
+pub struct ClearFailureError(#[source] rusqlite::Error);
+
+impl StateTransaction<'_> {
+    /// What `subject` is about succeeded: its failures are forgotten. Nothing to forget is fine.
+    pub fn clear_failure(&self, subject: &RetrySubject) -> Result<(), ClearFailureError> {
+        self.transaction
+            .execute(
+                "DELETE FROM retry WHERE subject = ?1",
+                params![stored_retry_subject(subject)],
+            )
+            .map(|_| ())
+            .map_err(ClearFailureError)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadFailuresError {
+    #[error("cannot read the failed actions: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("the failed action `{0}` is invalid")]
+    Row(String),
+}
+
+impl StateDb {
+    /// Every failed action, by subject.
+    pub fn load_failures(&self) -> Result<Vec<RetryEntry>, LoadFailuresError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT subject, path, attempts, next_attempt_at, last_error FROM retry
+                 ORDER BY subject",
+            )
+            .map_err(LoadFailuresError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(LoadFailuresError::Read)?;
+        rows.map(|row| {
+            let (subject, path, attempts, next_attempt, last_error) =
+                row.map_err(LoadFailuresError::Read)?;
+            let (Some(parsed), Ok(attempts)) =
+                (loaded_retry_subject(&subject), u32::try_from(attempts))
+            else {
+                return Err(LoadFailuresError::Row(subject));
+            };
+            Ok(RetryEntry {
+                subject: parsed,
+                path,
+                attempts,
+                next_attempt: UnixSeconds(next_attempt),
+                last_error,
+            })
+        })
+        .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_wait_longer_after_each_failure_up_to_an_hour() {
+        assert_eq!(retry_delay_seconds(1), 60);
+        assert_eq!(retry_delay_seconds(2), 120);
+        assert_eq!(retry_delay_seconds(6), 1920);
+        assert_eq!(retry_delay_seconds(7), 3600);
+        assert_eq!(retry_delay_seconds(u32::MAX), 3600);
+    }
+
+    #[test]
+    fn retry_subjects_round_trip() {
+        let path = LocalPath::new(vec![NodeName::new("a b".to_owned()).unwrap()]).unwrap();
+        for subject in [
+            RetrySubject::Synced(SyncedId(42)),
+            RetrySubject::Local(path),
+            RetrySubject::Remote(LinkId("abc==".to_owned())),
+        ] {
+            assert_eq!(
+                loaded_retry_subject(&stored_retry_subject(&subject)),
+                Some(subject)
+            );
+        }
+        assert_eq!(loaded_retry_subject("synced:0"), None);
+        assert_eq!(loaded_retry_subject("other:1"), None);
+    }
 
     #[test]
     fn the_state_folder_follows_the_xdg_specification() {

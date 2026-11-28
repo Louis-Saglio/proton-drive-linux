@@ -28,8 +28,16 @@ use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
 pub mod local;
+pub mod local_time;
+pub mod remote;
 pub mod state;
+pub mod sync;
 use local::PartFile;
+use local::fs::{DiskFs, OpenDiskFsError};
+use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootProblem};
+use pdrive_engine::{ConflictTime, DeviceName};
+use state::{Settings, StateDb, UnixSeconds};
+use sync::{Clock, Now, Outcome, Report, SyncError, SyncOptions, Uninterrupted};
 
 /// What the process should report to its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +57,12 @@ pub struct Environment {
     pub session_file: Option<OsString>,
     /// `PDRIVE_API_URL`: API base override, accepted only on `127.0.0.1` (tests).
     pub api_url: Option<OsString>,
+    /// `XDG_STATE_HOME`: where the state database lives (`pdrive/state.db`).
+    pub state_home: Option<OsString>,
+    /// `XDG_DATA_HOME`: where the home trash is (`Trash/`).
+    pub data_home: Option<OsString>,
+    /// `HOME`: the fallback of both.
+    pub home: Option<OsString>,
 }
 
 const THIRD_PARTY_NOTICE: &str =
@@ -117,6 +131,37 @@ enum Command {
         session_file: Option<PathBuf>,
         source: String,
         destination: String,
+    },
+    /// Set up the sync: which local folder is kept in sync with which folder of "My files".
+    /// With an imported session, only /proton-drive-linux-tests or a folder inside it.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Init {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        /// The local folder (created if it does not exist; an existing one is merged, nothing
+        /// in it is deleted).
+        #[arg(long, value_name = "FOLDER")]
+        local: PathBuf,
+        /// The folder of "My files", from its root.
+        #[arg(long, value_name = "PATH", default_value = "/")]
+        remote: String,
+    },
+    /// Sync the local folder and Proton Drive both ways, then exit. Deleted files go to the
+    /// trash on the other side; conflicts keep both versions.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Sync {
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
+        /// whenever the session is refreshed.
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        /// Sync until both sides agree, then exit (the only mode until the daemon exists).
+        #[arg(long)]
+        once: bool,
+        /// Carry out the deletions held back because there were too many at once.
+        #[arg(long)]
+        allow_deletions: bool,
     },
     /// Download a file of "My files", verified (signed block list, size, SHA-1) before it takes
     /// its name; never over an existing file. With an imported session, only from inside
@@ -251,6 +296,31 @@ pub fn run(
             session_file,
             paths,
         } => rm(session_file, &paths, environment, stdout, stderr),
+        Command::Init {
+            session_file,
+            local,
+            remote,
+        } => init(session_file, &local, &remote, environment, stdout, stderr),
+        Command::Sync {
+            session_file,
+            once,
+            allow_deletions,
+        } => {
+            if !once {
+                writeln!(
+                    stderr,
+                    "Error: only `pdrive sync --once` exists for now: it syncs, then exits"
+                )
+                .map_err(RunError::Output)?;
+                return Ok(Exit::Usage);
+            }
+            let deletions = if allow_deletions {
+                DeletionAllowance::Confirmed
+            } else {
+                DeletionAllowance::AskFirst
+            };
+            sync(session_file, deletions, environment, stdout, stderr)
+        }
     }
 }
 
@@ -258,6 +328,9 @@ fn fail(stderr: &mut dyn Write, message: &str) -> Result<Exit, RunError> {
     writeln!(stderr, "{message}").map_err(RunError::Output)?;
     Ok(Exit::Failure)
 }
+
+/// Requests per second (and burst) against a server on the loopback: the tests' fake server.
+const LOOPBACK_PACE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(999);
 
 /// Opens the imported session against the API. `Err` is the message for the user.
 fn connect(
@@ -270,10 +343,19 @@ fn connect(
             "Not signed in: pass --session-file <PATH> or set PDRIVE_SESSION_FILE.".to_owned(),
         );
     };
-    let base = match &environment.api_url {
-        None => ApiBase::production(),
+    let (base, policy) = match &environment.api_url {
+        None => (ApiBase::production(), NetworkPolicy::PRODUCTION),
         Some(url) => match url.to_str().map(ApiBase::loopback) {
-            Some(Ok(base)) => base,
+            // The pace protects Proton's servers; a fake server on the loopback needs no sparing,
+            // and a sync test sends hundreds of requests.
+            Some(Ok(base)) => (
+                base,
+                NetworkPolicy {
+                    requests_per_second: LOOPBACK_PACE,
+                    burst: LOOPBACK_PACE,
+                    ..NetworkPolicy::PRODUCTION
+                },
+            ),
             Some(Err(error)) => return Err(format!("Error: {error}")),
             None => {
                 return Err(
@@ -283,11 +365,8 @@ fn connect(
         },
     };
     let store = FileSessionStore::open(path).map_err(|error| format!("Error: {error}"))?;
-    AuthenticatedClient::new(
-        ApiClient::new(base, NetworkPolicy::PRODUCTION),
-        Box::new(store),
-    )
-    .map_err(|error| format!("Error: {error}"))
+    AuthenticatedClient::new(ApiClient::new(base, policy), Box::new(store))
+        .map_err(|error| format!("Error: {error}"))
 }
 
 /// The account's keys, or the message for the user.
@@ -1033,6 +1112,365 @@ fn rm(
     Ok(exit)
 }
 
+// =============================================================================================
+// `pdrive init` and `pdrive sync --once` (ticket 014)
+// =============================================================================================
+
+/// The machine's name in conflict copies: the host name, made fit for a file name.
+fn device_name(hostname: &str) -> DeviceName {
+    let cleaned: String = hostname
+        .trim()
+        .chars()
+        .map(|character| {
+            if character == '/' || character.is_control() {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let limit = pdrive_engine::conflict_name::MAX_DEVICE_NAME_BYTES;
+    let end = (0..=limit.min(cleaned.len()))
+        .rev()
+        .find(|&index| cleaned.is_char_boundary(index))
+        .unwrap_or(0);
+    let cut = cleaned.get(..end).unwrap_or("").trim_end();
+    DeviceName::new(cut.to_owned())
+        .or_else(|_| DeviceName::new("linux".to_owned()))
+        .unwrap_or_else(|_| fallback_device())
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "`linux` is 5 bytes of letters: neither empty, nor over 64 bytes, nor holding `/` or \
+              a control character, the only refusals of DeviceName::new"
+)]
+fn fallback_device() -> DeviceName {
+    DeviceName::new("linux".to_owned()).expect("a valid device name")
+}
+
+/// The state folder of this user, from the environment.
+fn state_folder(environment: &Environment) -> Result<PathBuf, String> {
+    state::state_directory(
+        environment.state_home.as_deref(),
+        environment.home.as_deref(),
+    )
+    .map_err(|error| format!("Error: {error}"))
+}
+
+/// The state database; its errors say what to do (another pdrive running, `pdrive reset`).
+fn open_state(environment: &Environment) -> Result<StateDb, String> {
+    let folder = state_folder(environment)?;
+    StateDb::open(&folder).map_err(|error| format!("Error: {error}"))
+}
+
+/// What the user can do about a root guard that stopped the sync.
+fn root_problem_message(problem: RootProblem, settings: &Settings) -> String {
+    let local = settings.local_root.display();
+    let remote = &settings.remote_display_path;
+    let hint = match problem {
+        RootProblem::LocalRootMissing => format!("is {local} on a disk that is not mounted?"),
+        RootProblem::LocalRootReplaced
+        | RootProblem::LocalMarkerMissing
+        | RootProblem::LocalMarkerDifferent => {
+            format!("{local} is not the folder that was set up")
+        }
+        RootProblem::LocalRootEmptied => {
+            format!("is {local} on a disk that is not mounted? nothing was deleted")
+        }
+        RootProblem::RemoteRootChanged
+        | RootProblem::RemoteVolumeChanged
+        | RootProblem::RemoteRootOutsideMyFiles
+        | RootProblem::RemoteRootMissing => {
+            format!("was {remote} moved or renamed in Proton Drive?")
+        }
+        RootProblem::RemoteRootTrashed => format!("restore {remote} from Proton Drive's trash"),
+    };
+    format!("Error: {problem}; nothing was done ({hint})")
+}
+
+fn init(
+    session_file: Option<PathBuf>,
+    local: &Path,
+    remote_path: &str,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let Some(remote_path) = parse_path(remote_path, stderr)? else {
+        return Ok(Exit::Usage);
+    };
+    // The only sessions today are imported ones, which only ever write in the test folder.
+    if remote_path.segments().first().map(String::as_str) != Some(TEST_FOLDER_NAME) {
+        writeln!(
+            stderr,
+            "Error: with an imported session, pdrive only syncs /{TEST_FOLDER_NAME} or a folder \
+             inside it"
+        )
+        .map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    }
+    let local = match std::path::absolute(local) {
+        Ok(local) => local,
+        Err(error) => return fail(stderr, &format!("Error: {}: {error}", local.display())),
+    };
+    let mut db = match open_state(environment) {
+        Ok(db) => db,
+        Err(message) => return fail(stderr, &message),
+    };
+    match db.load_settings() {
+        Ok(None) => {}
+        Ok(Some(settings)) => {
+            return fail(
+                stderr,
+                &format!(
+                    "Error: pdrive is already set up: it syncs {} with {}",
+                    settings.local_root.display(),
+                    settings.remote_display_path
+                ),
+            );
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    }
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    match find_test_folder(&remote) {
+        Ok(Some(_)) => {}
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+        Err(message) => return fail(stderr, &message),
+    }
+    let folder = match folder_at(&remote, &remote_path) {
+        Ok(folder) => folder,
+        Err(message) => return fail(stderr, &message),
+    };
+    if let Err(error) = std::fs::create_dir_all(&local) {
+        return fail(stderr, &format!("Error: {}: {error}", local.display()));
+    }
+    let marker = match local::scan::create_root_marker(&local) {
+        Ok(marker) => marker,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let identity = match local::scan::root_identity(&local) {
+        Ok(identity) => identity,
+        Err(error) => return fail(stderr, &format!("Error: {}: {error}", local.display())),
+    };
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let settings = Settings {
+        local_root: local.clone(),
+        local_root_record: LocalRootRecord { identity, marker },
+        remote_root: RemoteRootRecord {
+            volume: pdrive_engine::VolumeId(remote.my_files.volume().as_str().to_owned()),
+            link: pdrive_engine::LinkId(folder.node().link_id.as_str().to_owned()),
+        },
+        share: remote.my_files.share().clone(),
+        remote_display_path: remote_path.clone(),
+        device: device_name(&hostname),
+    };
+    let saved = db
+        .begin()
+        .map_err(|error| error.to_string())
+        .and_then(|transaction| {
+            transaction
+                .save_settings(&settings)
+                .map_err(|error| error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())
+        });
+    if let Err(error) = saved {
+        return fail(
+            stderr,
+            &format!(
+                "Error: {error}; remove {}/.pdrive/root-id before trying again",
+                local.display()
+            ),
+        );
+    }
+    writeln!(
+        stdout,
+        "pdrive will sync {} with {remote_path} in Proton Drive.\nRun `pdrive sync --once` to \
+         sync now.",
+        local.display()
+    )
+    .map_err(RunError::Output)?;
+    Ok(Exit::Success)
+}
+
+/// The machine's clock, read in its own time zone.
+struct SystemClock {
+    zone: local_time::Zone,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "1970-01-01 00:00:00 is within the years 1 to 9999 with a valid month, day and time, \
+              the only refusals of ConflictTime::new"
+)]
+fn epoch() -> ConflictTime {
+    ConflictTime::new(1970, 1, 1, 0, 0, 0).expect("a valid date")
+}
+
+impl Clock for SystemClock {
+    fn now(&mut self) -> Now {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        Now {
+            unix: UnixSeconds(unix),
+            local: self.zone.local_time(unix).unwrap_or_else(epoch),
+        }
+    }
+}
+
+fn sync(
+    session_file: Option<PathBuf>,
+    deletions: DeletionAllowance,
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let mut db = match open_state(environment) {
+        Ok(db) => db,
+        Err(message) => return fail(stderr, &message),
+    };
+    let settings = match db.load_settings() {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            return fail(
+                stderr,
+                "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.",
+            );
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let data_home = match local::trash::data_home(
+        environment.data_home.as_deref(),
+        environment.home.as_deref(),
+    ) {
+        Ok(data_home) => data_home,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let remote = match open_remote(session_file, environment) {
+        Ok(remote) => remote,
+        Err(message) => return fail(stderr, &message),
+    };
+    let test_folder = match find_test_folder(&remote) {
+        Ok(Some(test_folder)) => test_folder,
+        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+        Err(message) => return fail(stderr, &message),
+    };
+    let root = match resolve_path(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        &settings.remote_display_path,
+    ) {
+        Ok(root) if root.folder().is_some() => root,
+        Ok(_) | Err(ResolvePathError::NotFound { .. } | ResolvePathError::NotAFolder { .. }) => {
+            return fail(
+                stderr,
+                &root_problem_message(RootProblem::RemoteRootMissing, &settings),
+            );
+        }
+        Err(ResolvePathError::List(ListFolderError::Request(RequestError::SessionExpired))) => {
+            return fail(stderr, SIGNED_OUT);
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    if root.node().link_id.as_str() != settings.remote_root.link.0 {
+        return fail(
+            stderr,
+            &root_problem_message(RootProblem::RemoteRootChanged, &settings),
+        );
+    }
+    let mut local = match DiskFs::open(&settings.local_root, &data_home) {
+        Ok(local) => local,
+        Err(OpenDiskFsError::Root { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return fail(
+                stderr,
+                &root_problem_message(RootProblem::LocalRootMissing, &settings),
+            );
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let mut drive = remote::proton::ProtonDrive::new(
+        &remote.client,
+        &remote.account,
+        &remote.my_files,
+        sandboxed(&remote, &test_folder),
+        root,
+    );
+    let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
+        .ok()
+        .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
+        .unwrap_or_else(local_time::Zone::utc);
+    let mut clock = SystemClock { zone };
+    // Lines are written as the sync goes; a write error is kept for the end, so that the sync
+    // itself is never cut halfway by a closed terminal.
+    let mut output: Result<(), std::io::Error> = Ok(());
+    let mut problems = 0_usize;
+    let mut report = |report: Report| {
+        let written = match report {
+            Report::Done(effect) => writeln!(stdout, "{effect}"),
+            Report::Problem(problem) => {
+                problems += 1;
+                writeln!(stderr, "Not synced: {problem}")
+            }
+        };
+        if output.is_ok() {
+            output = written;
+        }
+    };
+    let now = clock.now();
+    let outcome = sync::recover(&mut db, &mut local, now, &mut report)
+        .map_err(|error| format!("Error: {error}"))
+        .and_then(|recovery| {
+            sync::sync_once(
+                &mut db,
+                &settings,
+                &mut local,
+                &mut drive,
+                SyncOptions { deletions },
+                &recovery,
+                &mut clock,
+                &mut Uninterrupted,
+                &mut report,
+            )
+            .map_err(|error| match error {
+                SyncError::SignedOut => SIGNED_OUT.to_owned(),
+                error => format!("Error: {error}"),
+            })
+        });
+    output.map_err(RunError::Output)?;
+    match outcome {
+        Ok(Outcome::UpToDate) => {
+            writeln!(stdout, "Up to date").map_err(RunError::Output)?;
+            Ok(Exit::Success)
+        }
+        Ok(Outcome::Incomplete) => fail(
+            stderr,
+            &format!(
+                "Synced, except what is listed above ({})",
+                plural(problems, "problem")
+            ),
+        ),
+        Ok(Outcome::WaitingForConfirmation(mass)) => fail(
+            stderr,
+            &format!(
+                "Waiting: {} need confirmation, nothing was deleted (run `pdrive sync --once \
+                 --allow-deletions` to move them to the trash)",
+                plural(mass.local + mass.remote, "deletion")
+            ),
+        ),
+        Ok(Outcome::Stopped(problem)) => fail(stderr, &root_problem_message(problem, &settings)),
+        Err(message) => fail(stderr, &message),
+    }
+}
+
 /// What `pdrive ls` prints: one line per entry, and the problems to report.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Listing {
@@ -1463,6 +1901,17 @@ mod tests {
             ]
         );
         assert!(listing.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_device_name_is_the_host_name_made_fit_for_a_file_name() {
+        assert_eq!(device_name("laptop\n").as_str(), "laptop");
+        assert_eq!(device_name("a/b\tc").as_str(), "a-b-c");
+        assert_eq!(device_name("").as_str(), "linux");
+        assert_eq!(device_name(" \n").as_str(), "linux");
+        let long = "é".repeat(40);
+        let cut = device_name(&long);
+        assert_eq!(cut.as_str(), "é".repeat(32));
     }
 
     #[test]

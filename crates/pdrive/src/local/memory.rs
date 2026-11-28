@@ -6,7 +6,7 @@
 //! ([`MemoryFs::fail_next_effect`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use pdrive_engine::guards::RootMarker;
@@ -22,9 +22,9 @@ use super::scan::{HashPolicy, LocalScan, ScanError};
 use super::trash::trash_candidate;
 use super::{
     CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
-    MoveError, PARTIAL_PREFIX, PreviousVersion, PublishNewError, RenameToConflictCopyError,
-    ReplaceError, Replaced, SnapshotEntry, TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed,
-    TrashedLeftover, Unreachable, is_reserved, swapped_name,
+    MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
+    RenameToConflictCopyError, ReplaceError, Replaced, SnapshotEntry, TEMPORARY_FOLDER, TrashError,
+    TrashExpectation, Trashed, TrashedLeftover, Unreachable, is_reserved, swapped_name,
 };
 
 /// Every node of the memory tree is on this device, as the root.
@@ -111,6 +111,19 @@ impl Write for MemoryTemp {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// A file being read for an upload: its content when it was opened (an edit made while it is
+/// read is not in it, as on the disk it may or may not be).
+#[derive(Debug)]
+pub struct MemorySource {
+    content: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for MemorySource {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.content.read(buffer)
     }
 }
 
@@ -455,6 +468,43 @@ impl MemoryFs {
 
 impl LocalFs for MemoryFs {
     type Temp = MemoryTemp;
+    type Source = MemorySource;
+
+    fn open_source(
+        &mut self,
+        path: &LocalPath,
+        expected: &LocalFileState,
+    ) -> Result<MemorySource, OpenSourceError> {
+        match self.reachable(path) {
+            Ok(()) => {}
+            Err(Unreachable::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
+            Err(Unreachable::ParentChanged) => {
+                return Err(OpenSourceError::ParentChanged(path.clone()));
+            }
+            Err(Unreachable::Io(source)) => {
+                return Err(OpenSourceError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        }
+        let content = match self.nodes.get(path.components()) {
+            Some(node @ MemoryNode::File { content, .. })
+                if node.matches(&LocalExpectation::File(*expected)) =>
+            {
+                content.clone()
+            }
+            _ => return Err(OpenSourceError::SourceChanged(path.clone())),
+        };
+        // After the copy: an interference is an edit made while the file is read.
+        self.begin_effect().map_err(|source| OpenSourceError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(MemorySource {
+            content: std::io::Cursor::new(content),
+        })
+    }
 
     fn scan(&self, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
         let mut ids: HashMap<&[NodeName], LocalEntryId> = HashMap::new();

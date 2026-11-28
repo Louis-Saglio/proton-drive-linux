@@ -63,3 +63,26 @@ déduire une suppression d'une absence, et en absorbant l'écho de nos propres �
 
 `crates/proton/src/events.rs`, `crates/engine/src/remote_decision.rs`,
 `crates/pdrive/src/sync/remote_mirror.rs`, `crates/fake-proton/src/events.rs`.
+
+## Hérité du ticket 014
+
+- L'orchestrateur existe (`crates/pdrive/src/sync/mod.rs`, `sync_once`) : son observation distante
+  est `Runner::observe_remote` (listing complet par `RemoteDrive::list`, puis relecture par ID des
+  absents et de leurs parents, `RemoteDrive::read_states`) suivie de `sync/mirror.rs::build` (pur)
+  et de `replace_mirror` + `VolumeState { mode: Steady }`. C'est **ce bloc** que les événements
+  remplacent : ingestion → miroir tenu à jour → `remote_observation`. Le reste du cycle ne change
+  pas.
+- Le port `RemoteDrive` (`crates/pdrive/src/remote.rs`) aura besoin de `latest_event`,
+  `events_since` et d'une relecture **décodée** par ID (nom, révision, SHA-1 : aujourd'hui
+  `read_states` ne rend que parent et état) ; l'adaptateur Proton garde les nœuds listés
+  (`ListedNode`, clés de dossier comprises) parce que chaque écriture de `DriveClient` en prend
+  un : avec les événements, un nœud relu doit pouvoir être décodé puis gardé de même (sa clé
+  passe par celle de son parent).
+- Les transactions de résultat écrivent déjà le miroir (`Writes::mirror` : nœud envoyé, révision,
+  dossier créé, déplacement ; lignes des nœuds oubliés effacées) et l'intention porte les liens
+  (`intent.remote`) : de quoi absorber l'écho.
+- `sync/mirror.rs` ne donne qu'un verdict, `Trashed` (le nœud ou un ancêtre à la corbeille) ;
+  `LeftScope` et `ConfirmedAbsent` restent à poser ici. Un nœud synchronisé déplacé hors du
+  dossier synchronisé est aujourd'hui **gelé** (aucun verdict), jamais supprimé.
+- Le mode `Steady` est enregistré après chaque listing complet ; l'amorçage par événements doit
+  repasser par `Bootstrap` (aucune suppression locale) jusqu'au repos.

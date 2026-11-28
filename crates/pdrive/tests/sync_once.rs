@@ -1,0 +1,712 @@
+//! `pdrive init` and `pdrive sync --once` end to end (ticket 014): the real binary, the fake
+//! Proton server, a temporary home. Changes "made elsewhere" go through the binary's own
+//! diagnostic commands (`put`, `mv`, `rm`, `mkdir`), as another device would make them; the
+//! remote tree is read back independently of pdrive, by decrypting the fake server's state with
+//! `proton-rpgp` alone (`fake_proton::inspect_node`, `inspect_file`).
+
+// Makes the helpers below test code for clippy's `allow-unwrap-in-tests`, like the tests.
+#![cfg(test)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use fake_proton::{DriveBuilder, FakeProton, FakeUser, IssuedTokens, KeyMaterial};
+
+/// Locks the fake account's user key.
+const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
+const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
+
+/// The synced folder, inside the test folder (the sandbox of an imported session).
+const REMOTE: &str = "/proton-drive-linux-tests/sync";
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// What a tree holds: `None` for a folder, the content of a file.
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+struct World {
+    fake: FakeProton,
+    address_key: KeyMaterial,
+    tokens: IssuedTokens,
+    home: tempfile::TempDir,
+    session: PathBuf,
+}
+
+impl World {
+    /// An account with an empty "My files", the test folder and the synced folder in it.
+    fn new() -> Self {
+        let (user, address_key) =
+            FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE)
+                .unwrap();
+        let drive = DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+        let fake = FakeProton::start(FakeUser {
+            drive: Some(drive.build()),
+            ..user
+        })
+        .unwrap();
+        let tokens = fake.open_session();
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join("session.json");
+        std::fs::write(
+            &session,
+            format!(
+                r#"{{"client_uid":"{}","client_access_token":"{}","client_refresh_token":"{}","client_salted_key_pass":"{KEY_PASSPHRASE_BASE64}","username":"alice"}}"#,
+                tokens.uid, tokens.access_token, tokens.refresh_token
+            ),
+        )
+        .unwrap();
+        let world = Self {
+            fake,
+            address_key,
+            tokens,
+            home,
+            session,
+        };
+        world.ok(&["mkdir", "/proton-drive-linux-tests"]);
+        world.ok(&["mkdir", REMOTE]);
+        world
+    }
+
+    fn local(&self) -> PathBuf {
+        self.home.path().join("ProtonDrive")
+    }
+
+    fn trash(&self) -> PathBuf {
+        self.home.path().join("data").join("Trash")
+    }
+
+    fn pdrive(&self, args: &[&OsStr]) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdrive"))
+            .args(args)
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_DATA_HOME", self.home.path().join("data"))
+            .env("PDRIVE_SESSION_FILE", &self.session)
+            .env("PDRIVE_API_URL", self.fake.base_url())
+            .output()
+            .unwrap();
+        let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        for secret in [
+            &self.tokens.uid,
+            &self.tokens.access_token,
+            &self.tokens.refresh_token,
+        ] {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+        output
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        self.pdrive(&args)
+    }
+
+    /// Runs a command that must succeed; its standard output.
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "pdrive {args:?}\n{}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        text(&output.stdout)
+    }
+
+    fn init(&self) {
+        let local = self.local();
+        let output = self.pdrive(&[
+            OsStr::new("init"),
+            OsStr::new("--local"),
+            local.as_os_str(),
+            OsStr::new("--remote"),
+            OsStr::new(REMOTE),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+
+    fn sync(&self) -> Output {
+        self.run(&["sync", "--once"])
+    }
+
+    /// A sync that must end up to date; what it printed.
+    fn synced(&self) -> String {
+        let output = self.sync();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        let stdout = text(&output.stdout);
+        assert!(stdout.ends_with("Up to date\n"), "{stdout}");
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+        stdout
+    }
+
+    /// Writes a file in the local folder (folders created as needed).
+    fn write(&self, path: &str, content: &[u8]) {
+        let path = self.local().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// Uploads `content` to `path` below the synced folder, as another device would.
+    fn put(&self, path: &str, content: &[u8], replace: bool) {
+        let scratch = self.home.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let source = scratch.join("upload");
+        std::fs::write(&source, content).unwrap();
+        let destination = format!("{REMOTE}/{path}");
+        let mut args = vec![OsStr::new("put")];
+        if replace {
+            args.push(OsStr::new("--replace"));
+        }
+        args.push(source.as_os_str());
+        args.push(OsStr::new(&destination));
+        let output = self.pdrive(&args);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+
+    fn remote_mkdir(&self, path: &str) {
+        self.ok(&["mkdir", &format!("{REMOTE}/{path}")]);
+    }
+
+    fn remote_mv(&self, from: &str, to: &str) {
+        self.ok(&["mv", &format!("{REMOTE}/{from}"), &format!("{REMOTE}/{to}")]);
+    }
+
+    fn remote_rm(&self, path: &str) {
+        self.ok(&["rm", &format!("{REMOTE}/{path}")]);
+    }
+
+    fn local_tree(&self) -> Tree {
+        fn walk(folder: &Path, prefix: &str, tree: &mut Tree) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if prefix.is_empty() && name == ".pdrive" {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if entry.file_type().unwrap().is_dir() {
+                    tree.insert(path.clone(), None);
+                    walk(&entry.path(), &path, tree);
+                } else {
+                    tree.insert(path, Some(std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut tree = Tree::new();
+        walk(&self.local(), "", &mut tree);
+        tree
+    }
+
+    /// The synced folder as the fake server holds it: active nodes reachable from it.
+    fn remote_tree(&self) -> Tree {
+        let drive = self.fake.drive().unwrap();
+        let names: BTreeMap<&str, String> = drive
+            .links
+            .iter()
+            .filter(|link| link.link_id != drive.root_link_id)
+            .map(|link| {
+                let name = fake_proton::inspect_node(&drive, &self.address_key, &link.link_id)
+                    .unwrap()
+                    .name;
+                (link.link_id.as_str(), name)
+            })
+            .collect();
+        let by_id: BTreeMap<&str, &fake_proton::FakeLink> = drive
+            .links
+            .iter()
+            .map(|link| (link.link_id.as_str(), link))
+            .collect();
+        let mut tree = Tree::new();
+        let prefix = format!("{}/", REMOTE.trim_start_matches('/'));
+        for link in &drive.links {
+            if link.link_id == drive.root_link_id
+                || link.state != 1
+                || link
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.active_revision.is_none())
+            {
+                continue;
+            }
+            // The path from the root, through active nodes only.
+            let mut components = Vec::new();
+            let mut current = Some(link.link_id.as_str());
+            let mut active = true;
+            while let Some(id) = current {
+                if id == drive.root_link_id {
+                    break;
+                }
+                let node = by_id[id];
+                active &= node.state == 1;
+                components.push(names[id].clone());
+                current = node.parent_link_id.as_deref();
+            }
+            components.reverse();
+            let path = components.join("/");
+            let Some(relative) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !active {
+                continue;
+            }
+            let content = link.file.as_ref().map(|_| {
+                fake_proton::inspect_file(&drive, &self.address_key, &link.link_id)
+                    .unwrap()
+                    .content
+            });
+            tree.insert(relative.to_owned(), content);
+        }
+        tree
+    }
+
+    /// Names of the nodes in Proton's trash.
+    fn remote_trash(&self) -> Vec<String> {
+        let drive = self.fake.drive().unwrap();
+        let mut trashed: Vec<String> = drive
+            .links
+            .iter()
+            .filter(|link| link.state == 2)
+            .map(|link| {
+                fake_proton::inspect_node(&drive, &self.address_key, &link.link_id)
+                    .unwrap()
+                    .name
+            })
+            .collect();
+        trashed.sort();
+        trashed
+    }
+
+    /// Names in the XDG trash, and the `Path=` of each `.trashinfo`.
+    fn local_trash(&self) -> Vec<(String, String)> {
+        let files = self.trash().join("files");
+        let Ok(entries) = std::fs::read_dir(&files) else {
+            return Vec::new();
+        };
+        let mut trashed: Vec<(String, String)> = entries
+            .map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                let info = std::fs::read_to_string(
+                    self.trash().join("info").join(format!("{name}.trashinfo")),
+                )
+                .unwrap();
+                let path = info
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Path="))
+                    .unwrap()
+                    .to_owned();
+                (name, path)
+            })
+            .collect();
+        trashed.sort();
+        trashed
+    }
+}
+
+fn tree(entries: &[(&str, Option<&[u8]>)]) -> Tree {
+    entries
+        .iter()
+        .map(|(path, content)| ((*path).to_owned(), content.map(<[u8]>::to_vec)))
+        .collect()
+}
+
+/// The paths of a tree that hold a conflict copy.
+fn conflict_copies(tree: &Tree) -> Vec<&String> {
+    tree.keys()
+        .filter(|path| path.contains(" (conflicted copy "))
+        .collect()
+}
+
+#[test]
+fn a_local_tree_is_uploaded_then_nothing_more_happens() {
+    let world = World::new();
+    world.write("a.txt", b"alpha");
+    world.write("docs/b.txt", b"bravo");
+    world.write("docs/sub/c.bin", &[0, 1, 2, 3]);
+    std::fs::create_dir_all(world.local().join("empty")).unwrap();
+    world.init();
+
+    let printed = world.synced();
+
+    assert!(printed.contains("Uploaded a.txt\n"), "{printed}");
+    assert!(
+        printed.contains("Created folder docs in Proton Drive\n"),
+        "{printed}"
+    );
+    let expected = tree(&[
+        ("a.txt", Some(b"alpha")),
+        ("docs", None),
+        ("docs/b.txt", Some(b"bravo")),
+        ("docs/sub", None),
+        ("docs/sub/c.bin", Some(&[0, 1, 2, 3])),
+        ("empty", None),
+    ]);
+    assert_eq!(world.remote_tree(), expected);
+    assert_eq!(world.local_tree(), expected);
+    // A second run finds nothing to do.
+    assert_eq!(world.synced(), "Up to date\n");
+}
+
+#[test]
+fn a_remote_tree_is_downloaded() {
+    let world = World::new();
+    world.put("a.txt", b"alpha", false);
+    world.remote_mkdir("docs");
+    world.put("docs/b.txt", b"bravo", false);
+    world.remote_mkdir("docs/empty");
+    world.init();
+
+    let printed = world.synced();
+
+    assert!(printed.contains("Downloaded docs/b.txt\n"), "{printed}");
+    let expected = tree(&[
+        ("a.txt", Some(b"alpha")),
+        ("docs", None),
+        ("docs/b.txt", Some(b"bravo")),
+        ("docs/empty", None),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+    assert!(
+        std::fs::read_dir(world.local().join(".pdrive/tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn two_trees_merge_without_deleting_anything() {
+    let world = World::new();
+    world.put("same.txt", b"identical", false);
+    world.put("theirs.txt", b"remote only", false);
+    world.put("differs.txt", b"remote version", false);
+    world.remote_mkdir("shared");
+    world.put("shared/y.txt", b"remote y", false);
+    world.write("same.txt", b"identical");
+    world.write("mine.txt", b"local only");
+    world.write("differs.txt", b"local version");
+    world.write("shared/x.txt", b"local x");
+    world.init();
+
+    world.synced();
+
+    let local = world.local_tree();
+    assert_eq!(local, world.remote_tree());
+    let copies = conflict_copies(&local);
+    assert_eq!(copies.len(), 1, "{local:?}");
+    assert!(
+        copies[0].starts_with("differs (conflicted copy "),
+        "{copies:?}"
+    );
+    assert_eq!(local[copies[0]], Some(b"local version".to_vec()));
+    assert_eq!(local["differs.txt"], Some(b"remote version".to_vec()));
+    for (path, content) in [
+        ("same.txt", &b"identical"[..]),
+        ("theirs.txt", b"remote only"),
+        ("mine.txt", b"local only"),
+        ("shared/x.txt", b"local x"),
+        ("shared/y.txt", b"remote y"),
+    ] {
+        assert_eq!(local[path], Some(content.to_vec()), "{path}");
+    }
+    assert!(world.remote_trash().is_empty());
+    assert!(world.local_trash().is_empty());
+}
+
+#[test]
+fn edits_on_either_side_reach_the_other() {
+    let world = World::new();
+    world.write("local.txt", b"one");
+    world.write("remote.txt", b"one");
+    world.init();
+    world.synced();
+
+    world.write("local.txt", b"two, edited here");
+    world.put("remote.txt", b"two, edited elsewhere", true);
+    let printed = world.synced();
+
+    assert!(
+        printed.contains("Uploaded a new version of local.txt\n"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("Downloaded a new version of remote.txt\n"),
+        "{printed}"
+    );
+    let expected = tree(&[
+        ("local.txt", Some(b"two, edited here")),
+        ("remote.txt", Some(b"two, edited elsewhere")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+    // The version replaced locally was the synced one: Proton keeps it in the file's history,
+    // the XDG trash receives nothing.
+    assert!(world.local_trash().is_empty());
+}
+
+#[test]
+fn an_edit_conflict_keeps_both_versions_and_the_remote_keeps_the_name() {
+    let world = World::new();
+    world.write("report.txt", b"original");
+    world.init();
+    world.synced();
+
+    world.write("report.txt", b"edited here");
+    world.put("report.txt", b"edited elsewhere", true);
+    let printed = world.synced();
+
+    assert!(
+        printed.contains("Conflict: report.txt changed on both sides"),
+        "{printed}"
+    );
+    let local = world.local_tree();
+    assert_eq!(local, world.remote_tree());
+    assert_eq!(local["report.txt"], Some(b"edited elsewhere".to_vec()));
+    let copies = conflict_copies(&local);
+    assert_eq!(copies.len(), 1, "{local:?}");
+    assert!(copies[0].starts_with("report (conflicted copy "));
+    assert!(
+        std::path::Path::new(copies[0])
+            .extension()
+            .is_some_and(|extension| extension == "txt")
+    );
+    assert_eq!(local[copies[0]], Some(b"edited here".to_vec()));
+    assert_eq!(world.synced(), "Up to date\n");
+}
+
+#[test]
+fn renames_and_moves_on_either_side_reach_the_other() {
+    let world = World::new();
+    world.write("a.txt", b"a");
+    world.write("b.txt", b"b");
+    world.write("docs/c.txt", b"c");
+    world.write("docs/d.txt", b"d");
+    world.write("old/e.txt", b"e");
+    world.init();
+    world.synced();
+
+    // Here: a rename, a move into a folder, a folder renamed.
+    std::fs::rename(world.local().join("a.txt"), world.local().join("a2.txt")).unwrap();
+    std::fs::rename(
+        world.local().join("docs/c.txt"),
+        world.local().join("c.txt"),
+    )
+    .unwrap();
+    std::fs::rename(world.local().join("old"), world.local().join("new")).unwrap();
+    // Elsewhere: a rename, a move out of a folder.
+    world.remote_mv("b.txt", "b2.txt");
+    world.remote_mv("docs/d.txt", "d.txt");
+    let printed = world.synced();
+
+    assert!(
+        printed.contains("Moved a.txt to a2.txt in Proton Drive\n"),
+        "{printed}"
+    );
+    assert!(printed.contains("Moved b.txt to b2.txt\n"), "{printed}");
+    let expected = tree(&[
+        ("a2.txt", Some(b"a")),
+        ("b2.txt", Some(b"b")),
+        ("c.txt", Some(b"c")),
+        ("d.txt", Some(b"d")),
+        ("docs", None),
+        ("new", None),
+        ("new/e.txt", Some(b"e")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+    // A move is never a deletion and a new upload.
+    assert!(world.remote_trash().is_empty());
+    assert!(world.local_trash().is_empty());
+}
+
+#[test]
+fn deletions_go_to_the_trash_on_the_other_side() {
+    let world = World::new();
+    world.write("keep.txt", b"keep");
+    world.write("deleted-here.txt", b"here");
+    world.write("deleted-there.txt", b"there");
+    world.write("folder-there/inside.txt", b"inside");
+    world.init();
+    world.synced();
+
+    std::fs::remove_file(world.local().join("deleted-here.txt")).unwrap();
+    world.remote_rm("deleted-there.txt");
+    world.remote_rm("folder-there");
+    let printed = world.synced();
+
+    assert!(
+        printed.contains("Moved to Proton Drive's trash: deleted-here.txt (deleted here)\n"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("Moved to the trash: deleted-there.txt (deleted in Proton Drive)\n"),
+        "{printed}"
+    );
+    let expected = tree(&[("keep.txt", Some(b"keep"))]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+    assert_eq!(
+        world.remote_trash(),
+        ["deleted-here.txt", "deleted-there.txt", "folder-there"]
+    );
+    // The local copies of what was deleted elsewhere are in the XDG trash, restorable.
+    let local = world.local().canonicalize().unwrap();
+    let trashed = world.local_trash();
+    assert_eq!(
+        trashed
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["deleted-there.txt", "folder-there"]
+    );
+    assert!(trashed[0].1.ends_with("/deleted-there.txt"), "{trashed:?}");
+    assert!(
+        trashed[0]
+            .1
+            .starts_with(local.to_str().unwrap().trim_start_matches('/'))
+            || trashed[0].1.starts_with(local.to_str().unwrap()),
+        "{trashed:?}"
+    );
+    assert_eq!(
+        std::fs::read(world.trash().join("files/folder-there/inside.txt")).unwrap(),
+        b"inside"
+    );
+}
+
+#[test]
+fn an_edit_beats_a_deletion_on_either_side() {
+    let world = World::new();
+    world.write("edited-here.txt", b"one");
+    world.write("edited-there.txt", b"one");
+    world.init();
+    world.synced();
+
+    world.write("edited-here.txt", b"two, here");
+    world.remote_rm("edited-here.txt");
+    world.put("edited-there.txt", b"two, there", true);
+    std::fs::remove_file(world.local().join("edited-there.txt")).unwrap();
+    world.synced();
+
+    let expected = tree(&[
+        ("edited-here.txt", Some(b"two, here")),
+        ("edited-there.txt", Some(b"two, there")),
+    ]);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_tree(), expected);
+    assert!(world.local_trash().is_empty());
+}
+
+#[test]
+fn an_emptied_local_folder_stops_the_sync_without_deleting_anything() {
+    let world = World::new();
+    world.write("a.txt", b"a");
+    world.write("docs/b.txt", b"b");
+    world.init();
+    world.synced();
+    let before = world.remote_tree();
+
+    // What an unmounted disk looks like: the folder (and its marker) there, its content gone.
+    std::fs::remove_file(world.local().join("a.txt")).unwrap();
+    std::fs::remove_dir_all(world.local().join("docs")).unwrap();
+    let output = world.sync();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the local folder is empty while files are synced"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was done"), "{stderr}");
+    assert_eq!(world.remote_tree(), before);
+    assert!(world.remote_trash().is_empty());
+}
+
+#[test]
+fn a_hundred_local_deletions_wait_for_confirmation() {
+    let world = World::new();
+    world.write("keep.txt", b"keep");
+    for index in 0..100 {
+        world.write(
+            &format!("many/file-{index:03}.txt"),
+            format!("{index}").as_bytes(),
+        );
+    }
+    world.write("edited.txt", b"one");
+    world.init();
+    world.synced();
+
+    for index in 0..100 {
+        std::fs::remove_file(world.local().join(format!("many/file-{index:03}.txt"))).unwrap();
+    }
+    world.write("edited.txt", b"two");
+    let output = world.sync();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("Waiting: 100 deletions need confirmation, nothing was deleted"),
+        "{stderr}"
+    );
+    // The rest went on.
+    assert!(text(&output.stdout).contains("Uploaded a new version of edited.txt"));
+    assert_eq!(world.remote_tree().len(), 103);
+    assert!(world.remote_trash().is_empty());
+
+    let confirmed = world.run(&["sync", "--once", "--allow-deletions"]);
+    assert!(confirmed.status.success(), "{}", text(&confirmed.stderr));
+    let expected = tree(&[
+        ("edited.txt", Some(b"two")),
+        ("keep.txt", Some(b"keep")),
+        ("many", None),
+    ]);
+    assert_eq!(world.remote_tree(), expected);
+    assert_eq!(world.local_tree(), expected);
+    assert_eq!(world.remote_trash().len(), 100);
+}
+
+#[test]
+fn sync_needs_init_and_init_refuses_outside_the_test_folder() {
+    let world = World::new();
+    let output = world.sync();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("pdrive init"));
+
+    let local = world.local();
+    let output = world.pdrive(&[
+        OsStr::new("init"),
+        OsStr::new("--local"),
+        local.as_os_str(),
+        OsStr::new("--remote"),
+        OsStr::new("/Documents"),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!local.exists());
+
+    world.init();
+    let again = world.pdrive(&[
+        OsStr::new("init"),
+        OsStr::new("--local"),
+        local.as_os_str(),
+        OsStr::new("--remote"),
+        OsStr::new(REMOTE),
+    ]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("already set up"));
+    let without_once = world.run(&["sync"]);
+    assert_eq!(without_once.status.code(), Some(2));
+}

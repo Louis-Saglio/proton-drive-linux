@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -26,9 +26,10 @@ use super::scan::{self, Facts, HashPolicy, ListingFailure, LocalScan, ScanError}
 use super::trash::{LocateTrashError, PutError, XdgTrash};
 use super::{
     CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
-    MoveError, PARTIAL_PREFIX, PreviousVersion, PublishNewError, RenameToConflictCopyError,
-    ReplaceError, Replaced, SWAP_PREFIX, SnapshotEntry, StuckLeftover, TEMPORARY_FOLDER,
-    TrashError, TrashExpectation, Trashed, TrashedLeftover, Unreachable, is_reserved, swapped_name,
+    MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
+    RenameToConflictCopyError, ReplaceError, Replaced, SWAP_PREFIX, SnapshotEntry, StuckLeftover,
+    TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed, TrashedLeftover, Unreachable,
+    is_reserved, swapped_name,
 };
 
 /// Attempts at a free conflict-copy name when names keep appearing meanwhile.
@@ -48,6 +49,18 @@ impl Write for DiskTemp {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+
+/// A file being read for an upload, through the descriptor that was checked.
+#[derive(Debug)]
+pub struct DiskSource {
+    file: File,
+}
+
+impl Read for DiskSource {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buffer)
     }
 }
 
@@ -412,9 +425,52 @@ enum RenameFailure {
 
 impl LocalFs for DiskFs {
     type Temp = DiskTemp;
+    type Source = DiskSource;
 
     fn scan(&self, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
         scan::scan(&self.root_path, policy)
+    }
+
+    fn open_source(
+        &mut self,
+        path: &LocalPath,
+        expected: &LocalFileState,
+    ) -> Result<DiskSource, OpenSourceError> {
+        let io = |source: std::io::Error| OpenSourceError::Io {
+            path: path.clone(),
+            source,
+        };
+        let (folder, _, name) = match self.open_parent(path) {
+            Ok(parent) => parent,
+            Err(Unreachable::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
+            Err(Unreachable::ParentChanged) => {
+                return Err(OpenSourceError::ParentChanged(path.clone()));
+            }
+            Err(Unreachable::Io(source)) => return Err(io(source)),
+        };
+        // `O_NONBLOCK`: a FIFO put at this name meanwhile must not block the read forever.
+        let descriptor = match openat(
+            &folder,
+            &name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+            Mode::empty(),
+        ) {
+            Ok(descriptor) => descriptor,
+            Err(Errno::NOENT | Errno::LOOP) => {
+                return Err(OpenSourceError::SourceChanged(path.clone()));
+            }
+            Err(error) => return Err(io(error.into())),
+        };
+        // Checked on the descriptor that will be read: what is sent is the file that was checked.
+        let opened = scan::statx_of(&descriptor).map_err(|error| io(error.into()))?;
+        if !scan::facts(&opened)
+            .is_some_and(|facts| matches_expectation(&facts, &LocalExpectation::File(*expected)))
+        {
+            return Err(OpenSourceError::SourceChanged(path.clone()));
+        }
+        Ok(DiskSource {
+            file: File::from(descriptor),
+        })
     }
 
     fn create_temp(&mut self) -> Result<DiskTemp, CreateTempError> {

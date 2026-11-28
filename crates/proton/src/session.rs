@@ -675,6 +675,14 @@ impl AuthenticatedClient {
         }
     }
 
+    /// Whether the session is dead (refresh refused, or revoked): no request will ever be sent
+    /// again. Lets a caller tell "sign in again" from an error of one operation, whatever error
+    /// type carried the refusal.
+    #[must_use]
+    pub fn is_signed_out(&self) -> bool {
+        matches!(self.lock().state, State::Expired)
+    }
+
     /// Number of successful refreshes since the client was created.
     #[must_use]
     pub fn refreshes(&self) -> u32 {

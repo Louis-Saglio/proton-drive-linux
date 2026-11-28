@@ -46,3 +46,12 @@ Une CLI calquée sur `dropbox` qui interroge le démon par un socket Unix.
 
 `crates/pdrive/src/{ipc.rs,cli.rs,daemon/}`, `crates/engine/src/status.rs`,
 `crates/pdrive/tests/cli_status.rs`.
+
+## Hérité du ticket 014
+
+- Sources de `status` / `filestatus` : `Problem` (rapports `ReportUnsyncable`, échecs, chemins
+  qui ne cessent de changer, fichiers illisibles) et `Outcome` de `sync_once`, la table `retry`
+  (`load_failures` : chemin, tentatives, échéance, dernière erreur), `GuardedPlan::mass_deletion`
+  (« N deletions need confirmation »). `pdrive resume --allow-deletions` correspond à
+  `SyncOptions { deletions: DeletionAllowance::Confirmed }` (option `--allow-deletions` de
+  `sync --once` aujourd'hui).

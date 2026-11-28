@@ -55,3 +55,19 @@ le même test, pas par d'autres appareils.
 - Rythme mesuré : ~1,1–1,6 s par petit fichier (5 à 7 requêtes au limiteur de production), 2 à
   4 Mio/s en envoi et 4 à 9 Mio/s en téléchargement (profil de test non optimisé, un bloc à la
   fois) : prévoir la durée du scénario en conséquence.
+
+## Hérité du ticket 014
+
+- Commandes : `pdrive init --local <dossier> --remote /proton-drive-linux-tests/run-<heure>` (en
+  session importée, refus hors du dossier de test) puis `pdrive sync --once [--allow-deletions]`,
+  avec `XDG_STATE_HOME` et `XDG_DATA_HOME` temporaires (la base d'état et la corbeille XDG ne
+  doivent pas être celles de Louis) et `HOME` temporaire. Squelette de test : le `World` de
+  `crates/pdrive/tests/sync_once.rs` (mêmes helpers, mais `PDRIVE_API_URL` absent).
+- **Le dossier distant de l'essai doit exister avant `init`** (`pdrive mkdir`).
+- Contre le vrai serveur, le limiteur est celui de production (10 requêtes/s, rafales de 20) :
+  un `sync --once` d'un petit arbre coûte ~10 requêtes d'amorçage (utilisateur, adresses, « Mes
+  fichiers », dossier de test, chemin du dossier synchronisé), puis par cycle la relecture de la
+  racine et deux requêtes par dossier listé, puis ~7 requêtes par fichier envoyé (garde bac à
+  sable comprise).
+- Le nom d'hôte de la machine apparaît dans les copies de conflit créées sur le vrai compte
+  (`… (conflicted copy <hôte> <date>).txt`) : c'est voulu, c'est ce que Louis verra.

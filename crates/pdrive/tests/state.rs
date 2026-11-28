@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use pdrive::state::{
     AUDIT_RETENTION_SECONDS, AbsentStrikes, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent,
     DATABASE_FILE, EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName,
-    MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, SCHEMA_VERSION, Settings,
-    StateDb, UnixSeconds, VolumeState, remote_observation,
+    MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, RetrySubject, SCHEMA_VERSION,
+    Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::{
@@ -894,4 +894,66 @@ fn the_database_refuses_audit_lines_of_no_known_shape() {
     ] {
         assert!(raw.execute(refused, []).is_err(), "{refused}");
     }
+}
+
+#[test]
+fn failed_actions_count_up_wait_longer_and_are_forgotten_on_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = StateDb::open(directory.path()).unwrap();
+    let upload = RetrySubject::Local(path(&["docs", "a.txt"]));
+    let trash = RetrySubject::Synced(SyncedId(7));
+    let transaction = db.begin().unwrap();
+    let first = transaction
+        .record_failure(&upload, "docs/a.txt", "busy", UnixSeconds(1_000))
+        .unwrap();
+    let second = transaction
+        .record_failure(&upload, "docs/a.txt", "still busy", UnixSeconds(2_000))
+        .unwrap();
+    transaction
+        .record_failure(&trash, "b.txt", "refused", UnixSeconds(2_000))
+        .unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(
+        (first.attempts, first.next_attempt),
+        (1, UnixSeconds(1_060))
+    );
+    assert_eq!(
+        (second.attempts, second.next_attempt),
+        (2, UnixSeconds(2_120))
+    );
+    drop(db);
+
+    let mut db = StateDb::open(directory.path()).unwrap();
+    let stored = db.load_failures().unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.contains(&second));
+    let transaction = db.begin().unwrap();
+    transaction.clear_failure(&upload).unwrap();
+    // Clearing what never failed is fine.
+    transaction
+        .clear_failure(&RetrySubject::Remote(link("never")))
+        .unwrap();
+    transaction.commit().unwrap();
+    let left = db.load_failures().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].subject, trash);
+    assert_eq!(left[0].last_error, "refused");
+}
+
+#[test]
+fn the_mirror_is_replaced_as_a_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = StateDb::open(directory.path()).unwrap();
+    let transaction = db.begin().unwrap();
+    for node in mirror() {
+        transaction.save_mirror_node(&node).unwrap();
+    }
+    transaction.commit().unwrap();
+    let kept: Vec<MirrorNode> = mirror().into_iter().take(1).collect();
+
+    let transaction = db.begin().unwrap();
+    transaction.replace_mirror(&kept).unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(db.load_mirror().unwrap(), kept);
 }

@@ -292,6 +292,14 @@ impl HashPolicy {
         }
     }
 
+    /// Also hashes the files at `paths`: what an interrupted run touched, to verify again
+    /// (ARCHITECTURE § 9) — a download published but not recorded is recognized by its content.
+    #[must_use]
+    pub fn and_paths(mut self, paths: &[LocalPath]) -> Self {
+        self.requested.extend(paths.iter().cloned());
+        self
+    }
+
     pub(crate) fn wants(
         &self,
         identity: LocalIdentity,
@@ -943,6 +951,22 @@ pub fn create_root_marker(root: &Path) -> Result<RootMarker, CreateRootMarkerErr
         .and_then(|()| File::from(root_descriptor).sync_all())
         .map_err(write)?;
     Ok(RootMarker(marker))
+}
+
+/// The identity of the folder `root` (followed if it is a link, as the scan does), as the scan
+/// reports it: what `pdrive init` records for the root guard.
+pub fn root_identity(root: &Path) -> Result<LocalIdentity, std::io::Error> {
+    let descriptor = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    statx_of(&descriptor)
+        .ok()
+        .and_then(|stat| facts(&stat))
+        .map(|facts| facts.identity)
+        .ok_or_else(|| std::io::Error::other("cannot examine it"))
 }
 
 #[cfg(test)]

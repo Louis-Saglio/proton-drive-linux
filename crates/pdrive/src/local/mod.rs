@@ -24,7 +24,7 @@ pub mod trash;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use pdrive_engine::{
@@ -367,6 +367,22 @@ pub enum TrashError {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum OpenSourceError {
+    #[error("{0} is no longer as it was scanned")]
+    SourceChanged(LocalPath),
+    #[error("the folder of {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum CleanTemporariesError {
     #[error("cannot list .pdrive/tmp: {0}")]
     Io(#[source] std::io::Error),
@@ -379,8 +395,19 @@ pub trait LocalFs {
     /// A file in `.pdrive/tmp/` that a download is written to.
     type Temp: Write;
 
+    /// A file being read for an upload, from the descriptor opened when it was checked.
+    type Source: Read;
+
     /// The local folder as it is now.
     fn scan(&self, policy: &HashPolicy) -> Result<LocalScan, ScanError>;
+
+    /// Opens a file, still as expected, for an upload: what is read comes from the file that was
+    /// checked, whatever happens to its name meanwhile.
+    fn open_source(
+        &mut self,
+        path: &LocalPath,
+        expected: &LocalFileState,
+    ) -> Result<Self::Source, OpenSourceError>;
 
     /// A new, empty file in `.pdrive/tmp/`.
     fn create_temp(&mut self) -> Result<Self::Temp, CreateTempError>;

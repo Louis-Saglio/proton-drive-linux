@@ -120,6 +120,15 @@ Dépendances entre crates : `pdrive → pdrive-engine`, `pdrive → pdrive-proto
 `pdrive-proton` et `pdrive` → `fake-proton` en `dev-dependencies` seulement. `pdrive-engine` ne
 dépend de rien : il ne connaît ni Proton, ni SQLite, ni le disque.
 
+Posé au ticket 014 dans `pdrive` : `remote.rs` (port `RemoteDrive`, erreurs qui disent quoi
+faire : `Changed`/`NameTaken`/`RevisionChanged` = replanifier, `Busy`/`Unconfirmed`/`Failed` =
+plus tard, `SignedOut` = tout arrêter), `remote/proton.rs` (adaptateur sur `DriveClient`),
+`remote/memory.rs` (`MemoryDrive`, double de test aux règles de Proton qui comptent : noms uniques
+parmi les enfants actifs, révision seulement sur l'active, corbeille qui garde, enfants d'un
+dossier à la corbeille restés actifs dessous, toutes les révisions gardées ; pannes
+`fail_next_write`, `lose_next_answer`), `sync/` (orchestrateur, § 9 ; `sync/mirror.rs`, miroir
+pur d'un listing complet, § 7.2), `local_time.rs` (heure locale, § 8.3).
+
 Architecture hexagonale : le moteur est un ensemble de **fonctions pures**
 (`(état synchronisé, observation locale, miroir distant) → plan`). L'orchestrateur de `pdrive`
 lit l'état par deux ports — `LocalFs` (implémenté sur le vrai disque et en mémoire pour les tests)
@@ -544,6 +553,12 @@ Calqué sur le SDK (notes 02, 03, 10) :
   de pic pour 64 Mio, à l'octet près d'un essai à l'autre, faux serveur compris ; borne 6 blocs.
   Débit : un bloc à la fois ; le parallélisme (deux blocs en vol, quatre transferts) viendra avec
   le ticket 022.
+- Posé au ticket 014 : `read_link_states(client, my_files, ids) -> {LinkId: LinkState { parent,
+  state }}` (lecture seule par lots, rien de déchiffré, permise partout comme un listing : sert à
+  relire un nœud synchronisé absent du listing, § 7.2) ; `ListedNode::set_revision` (le nœud
+  listé après un envoi de révision par ce client, pour qu'une corbeille plus loin dans le plan
+  compare la bonne révision) ; `AuthenticatedClient::is_signed_out` (session morte, quel que soit
+  le type d'erreur qui l'a portée : l'orchestrateur arrête tout).
 - Événements : § 7.2.
 
 Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
@@ -583,10 +598,18 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
   ligne effacée entre-temps ne peut pas en désigner une autre). Device, inode et tailles (`u64`)
   sont stockés bit pour bit dans des entiers signés.
 - Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
-  `intent_local`, `intent_remote`), et `audit` au ticket 013 (`SCHEMA_VERSION` = 2). Les autres
-  arrivent avec le ticket qui les remplit, en incrémentant `SCHEMA_VERSION` : `retry` (014),
-  `remote_dirty` et `folder_scan` (015), `exclusion` (019) — leur forme dépend de décisions de
-  ces tickets.
+  `intent_local`, `intent_remote`), `audit` au ticket 013, `retry` au ticket 014
+  (`SCHEMA_VERSION` = 3). Les autres arrivent avec le ticket qui les remplit, en incrémentant
+  `SCHEMA_VERSION` : `remote_dirty` et `folder_scan` (015), `exclusion` (019) — leur forme
+  dépend de décisions de ces tickets.
+- `retry` (ticket 014) : `subject` (clé texte stable d'un cycle à l'autre, le plan n'ayant pas
+  d'identité : `synced:<id>` pour une ligne, `local:<chemin>` pour un nœud local pas encore
+  synchronisé, `remote:<lien>` pour un nœud distant), `path` (affichage), `attempts`,
+  `next_attempt_at` (1 min après le premier échec, doublé, plafonné à 1 h :
+  `retry_delay_seconds`), `last_error`. `record_failure` / `clear_failure` (dans la transaction
+  du succès) / `load_failures`. Le démon (017) s'en servira pour l'échéance ; `sync --once` ne
+  réessaie pas dans la même exécution ce qui a échoué, mais réessaie à l'exécution suivante.
+- `replace_mirror` (ticket 014) : le miroir entier remplacé par ce qu'un listing complet dit.
 - `audit` (ticket 013) : `at` (secondes Unix), `event` (`trashed_locally` avec sa place dans la
   corbeille XDG, `trashed_remotely`, `conflict_copy` avec le chemin de la copie), `subject` (le
   chemin relatif à la racine, en octets : un reste de `.pdrive/tmp/` peut avoir un nom non
@@ -906,6 +929,20 @@ avancer le curseur, revérifier tout le miroir, aucune suppression avant le repo
 ne naît d'une absence dans un listing. Panne du flux : on attend et on réessaie (pas de parcours de
 repli).
 
+**Avant les événements (ticket 014, `sync --once`)** : à chaque cycle, un **listing complet** du
+dossier synchronisé (tout ou rien : un dossier en échec fait échouer l'observation, jamais un
+listing partiel ; dossier dont la clé ne s'ouvre pas → `Unknown`, nœud indéchiffrable ou à clé
+illisible → `Undecryptable`, brouillons ignorés), l'état de la racine relu par ID (garde de
+racine), puis chaque nœud de `synced` absent du listing **relu par ID**, avec ses parents en
+remontant tant que la chaîne ne revient pas dans l'arbre listé (`sync/mirror.rs`, pur) : à la
+corbeille, ou sous un nœud à la corbeille (sur Proton les enfants d'un dossier mis à la corbeille
+restent actifs sous lui) → verdict `Trashed`, gardé dans le miroir ; tout le reste (sorti du
+périmètre, absent de la relecture, revenu dans l'arbre listé entre-temps, brouillon) → aucun
+verdict : le moteur gèle le nœud, et les événements (015) trancheront. Le miroir est remplacé
+entier (`replace_mirror`) et le mode enregistré `Steady` : un listing complet avec relecture de
+chaque absence est la vue la plus sûre possible sans événements, d'où des suppressions locales
+permises (vers la corbeille XDG).
+
 L'écho de nos propres écritures est absorbé par comparaison d'état : chaque opération propre est
 inscrite (`intent`) avec le `link_id` dès qu'il est connu, la relecture d'un nœud est différée tant
 qu'une opération le concerne, et le résultat est écrit dans le miroir et dans `synced` dans la même
@@ -989,6 +1026,13 @@ suivant replanifie avec l'état réel.
     téléchargé est l'heure de son écriture, pas celle de Proton (non demandé).
 - Envoi : lecture en flux depuis un descripteur ouvert ; SHA-1 calculé pendant la lecture ; contrôle
   de stabilité après (§ 7.1).
+- Posé au ticket 014 : `LocalFs::open_source(chemin, attendu)` ouvre le fichier par descripteurs
+  (`O_NOFOLLOW | O_NONBLOCK`) et vérifie **sur ce descripteur** identité, taille et `mtime` (sinon
+  `SourceChanged`) : ce qui est envoyé est le fichier vérifié. La ligne `synced` enregistre le
+  fichier **tel qu'ouvert** (B40) : modifié pendant la lecture, il diffère de la ligne au scan
+  suivant, qui le renvoie ; une taille changée arrête l'envoi (`SourceChanged`, rien de validé).
+  Limite : un fichier modifié pendant l'envoi puis remis à sa date d'origine (même taille) ne
+  serait pas renvoyé.
 
 ### 8.3 Corbeilles
 
@@ -1014,6 +1058,12 @@ suivant replanifie avec l'état réel.
   par l'appelant (`ConflictTime`, comme l'étiquette des copies de conflit). Pas de cache
   `directorysizes` (facultatif). Aucune corbeille utilisable → erreur `NoTrash`, le nœud reste en
   place : jamais de suppression à la place.
+- **Heure locale** (décision du ticket 014, héritée des tickets 010 et 013) : `local_time.rs` lit
+  la zone du système (`/etc/localtime`, `TZif` v1 à v3, RFC 8536) sans bibliothèque de dates : les
+  transitions jusqu'à la dernière, puis la règle POSIX du pied de fichier (`Mm.w.d`, `Jn`, `n`,
+  heures négatives ou au-delà de 24 h), pour les noms des copies de conflit et le
+  `DeletionDate=` de la corbeille. Zone illisible ou incomprise → UTC (les noms restent valides,
+  seule l'heure est décalée). `TZ` n'est pas lu (le service systemd ne le pose pas).
 
 ---
 
@@ -1047,6 +1097,32 @@ enregistré converge sans doublon ni perte :
 
 Les transferts ne reprennent pas au milieu d'un fichier après un redémarrage (aucun SDK ne le fait) :
 ils recommencent.
+
+Posé au ticket 014 (`crates/pdrive/src/sync/mod.rs`) :
+
+- **Orchestrateur** (`sync_once`) : jusqu'à 20 cycles « observer (scan local + § 7.2) → gardes de
+  racine → réconcilier (et, si le plan demande des hachages, hacher puis réconcilier à nouveau
+  avant d'agir) → `hold_deletions` → exécuter dans l'ordre », jusqu'à un cycle sans rien à faire.
+  Chaque action : intention dans sa propre transaction (frontière `BeforeIntent` puis
+  `BeforeEffect`), effet par les ports (préconditions vérifiées juste avant), puis **une**
+  transaction (`AfterEffect` puis `AfterTransaction`) qui écrit la ligne `synced` (insérée ou
+  réécrite, parent `CreatedBy` résolu par l'action qui l'a créée), les lignes oubliées, le miroir,
+  l'`audit`, efface l'échec `retry` du sujet et clôt l'intention. Un effet qui n'a pas eu lieu
+  clôt son intention dans une transaction (et compte un échec s'il n'est pas un simple
+  « replanifier »). Une action dont une dépendance a échoué, ou dont le sujet a échoué dans cette
+  exécution, est sautée ; un sujet replanifié 3 fois dans une exécution (il ne cesse de changer)
+  est signalé et laissé. Un `SignedOut` arrête tout.
+- **Démarrage** (`recover`) : `clean_temporaries` (une ligne `audit` par reste mis à la
+  corbeille), puis les intentions restantes : une copie de conflit dont la cible existe avec
+  l'identité attendue enregistre sa ligne « mise de côté » (et son `audit`) avant toute
+  réconciliation ; toutes les intentions sont closes, et **leurs chemins locaux sont hachés au
+  premier scan** (`Recovery::verify`, `HashPolicy::and_paths`). Trouvé par l'injection de crash :
+  sans ce hachage, un téléchargement publié mais non enregistré (crash entre `publish_new` et la
+  transaction) restait un « nouveau fichier » au SHA-1 inconnu, que le moteur ne pouvait pas
+  reconnaître comme le contenu distant (§ 6.2, appariement par place et contenu) : il en faisait
+  une copie de conflit, la version distante se retrouvait deux fois. Puis `prune_audit`.
+- Les relectures « par ID » de la reprise sont celles de chaque cycle (§ 7.2) : tant que le miroir
+  est un listing complet, rien d'autre à relire.
 
 ---
 
@@ -1102,6 +1178,32 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Un fichier existant n'est remplacé qu'avec `put --replace` (ticket 008) : nouvelle révision sur celle vue à l'instant (le nom pris est appris du refus du serveur, sans recherche préalable, ou du chemin qui désigne le fichier), refusée si le fichier change ailleurs entre-temps ; sans l'option, `already exists (pass --replace to upload a new version of a file)`. Le `ClientUID` est celui de la session (champ `pdrive_client_uid` du fichier de session). |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
+
+Posé au ticket 014 :
+
+- `pdrive init --local <dossier> [--remote </chemin>]` : base d'état ouverte (verrou), refus si
+  déjà configuré ; dossier distant résolu (dossier dont la clé s'ouvre) ; en session importée
+  (la seule connexion avant le ticket 020) **seulement `/proton-drive-linux-tests` ou un dossier
+  dedans** (sinon usage, rien créé) ; racine locale créée si absente (`create_dir_all`, une
+  racine existante est fusionnée), marqueur `.pdrive/root-id`, identité lue après lui par le même
+  `statx` que le scan (`scan::root_identity`), nom d'hôte (`/proc/sys/kernel/hostname`, `/` et
+  contrôles remplacés, ≤ 64 octets, `linux` à défaut) ; `Settings` enregistrés. Sortie :
+  `pdrive will sync <local> with </distant> in Proton Drive.`
+- `pdrive sync --once [--allow-deletions]` (sans `--once` : usage, le démon viendra) : réglages,
+  dossier distant résolu par son chemin **et** comparé au lien enregistré (renommé, déplacé,
+  autre dossier → arrêt avant tout), `DiskFs`, bac à sable du dossier de test, `recover` puis
+  `sync_once`. Une ligne par effet sur la sortie standard, à la Dropbox (`Uploaded a.txt`,
+  `Downloaded a new version of b.txt`, `Moved a.txt to b.txt in Proton Drive`, `Moved to the
+  trash: x (deleted in Proton Drive)`, `Moved to Proton Drive's trash: y (deleted here)`,
+  `Conflict: r.txt changed on both sides; this computer's version is now r (conflicted copy …).txt`),
+  `Not synced: <chemin>: <raison>` sur l'erreur, puis `Up to date` (code 0) ; sinon code 1 avec
+  `Synced, except what is listed above (N problems)`, `Waiting: N deletions need confirmation,
+  nothing was deleted (run `pdrive sync --once --allow-deletions` …)`, ou l'arrêt d'une garde de
+  racine (`Error: the local folder is empty while files are synced; nothing was done (is … on a
+  disk that is not mounted? nothing was deleted)`).
+- Contre le faux serveur (`PDRIVE_API_URL` sur `127.0.0.1`, seule surcharge acceptée), le
+  limiteur de débit passe à 1 000 requêtes/s : il protège les serveurs de Proton, et un test de
+  synchronisation en envoie des centaines.
 
 ---
 
@@ -1214,6 +1316,13 @@ tout passé, 2,4 Mio/s en envoi, 2,7 Mio/s en téléchargement pour 5 Mio. Reste
 versions), `image.png`, `aleatoire-10Mio.bin` et son `.sha256`, pour le contrôle dans
 l'application web (`docs/premier-essai.md`).
 
+Ticket 014 (28/11, `pdrive/tests/live_sync_once.rs`, une fois) : premier `pdrive sync --once`
+réel, **réussi du premier coup**, dans `sync-20261128T065047Z/` (remis à la corbeille) : envoi d'un
+petit arbre, exécution à vide, révision envoyée, révision téléchargée, fichier supprimé ailleurs
+vers la corbeille XDG (relecture par ID d'un nœud à la corbeille), suppression locale vers la
+corbeille Proton. 37 s, aucun écart, aucun CAPTCHA. L'essai complet avec événements reste le
+ticket 016.
+
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
 téléchargement aller-retour dans le dossier de test → synchronisation ponctuelle → démon.
@@ -1272,6 +1381,17 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    tenu au contrat du disque par les scénarios de `tests/local_fs.rs` lancés sur les deux, et
    ajoute deux crochets : un changement entre la précondition d'un effet et l'effet
    (`interfere_before_next_effect`), un effet qui échoue (`fail_next_effect`).
+   Mis en œuvre au ticket 014 (`crates/pdrive/tests/sync_crash.rs`) : `MemoryFs` et `MemoryDrive`
+   (le monde, qui survit au crash), la **vraie base SQLite** dans un dossier temporaire, fermée au
+   crash et rouverte ; un `Interrupt` arrête l'exécution à la n-ième frontière (avant
+   l'intention, avant l'effet, après l'effet, après la transaction), pour **chaque** n jusqu'à la
+   fin de l'exécution ; puis `recover` et des exécutions normales jusqu'à « à jour ». Invariants :
+   les deux côtés égaux, rien de perdu (chaque contenu écrit par « l'utilisateur » est dans un
+   arbre, la corbeille XDG ou l'historique Proton, corbeille comprise), aucun contenu deux fois
+   dans l'arbre (pas de doublon, pas de copie de copie), une exécution de plus ne fait rien,
+   journal d'intentions vide. Scénarios : ceux des suites d'interruption du moteur, puis des
+   perturbations aléatoires à graine (SplitMix64, `PDRIVE_CRASH_CASES`, `PDRIVE_CRASH_SEED` par
+   `cargo --config 'env.…'`), et une écriture distante qui échoue ou perd sa réponse.
 4. **Faux serveur Proton** (`fake-proton`) : HTTP réel sur `127.0.0.1`, état en mémoire, ne déchiffre
    jamais rien (comme le vrai). Il reproduit le tableau 5.1 de la note 08 — **plus strict que le vrai
    serveur là où l'on doute** (jeton de vérification exigé, index de blocs consécutifs, manifeste non
@@ -1342,6 +1462,13 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    clés), clés de compte de `proton-crypto-account/tests`. Liste précise : note 06 § 6.
 6. **Bout en bout du binaire** : `pdrive` lancé comme un processus, `HOME`/`XDG_*` dans un dossier
    temporaire, faux serveur, session en fichier ; scénarios de synchronisation complets.
+   Ticket 014 (`crates/pdrive/tests/sync_once.rs`) : premier envoi, premier téléchargement, fusion
+   de deux arbres non vides, éditions de chaque côté, conflit d'édition, renommages et
+   déplacements de chaque côté, suppressions de chaque côté (corbeille Proton, corbeille XDG
+   avec son `.trashinfo`), édition contre suppression, racine vidée, 100 suppressions en attente
+   puis confirmées. Les changements « d'ailleurs » passent par les commandes de diagnostic du
+   binaire ; l'arbre distant est relu **sans pdrive**, en déchiffrant l'état du faux serveur avec
+   `proton-rpgp` seul (`inspect_node`, `inspect_file`). Aucune sortie ne contient un jeton.
 7. **Essais réels** (§ 14), hors gate.
 
 `./gate.sh` : `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`

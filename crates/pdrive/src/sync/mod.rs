@@ -1,0 +1,2081 @@
+//! The orchestrator of a sync run (ARCHITECTURE § 6–9, ticket 014): observe both sides,
+//! reconcile, run the plan action by action, until a cycle has nothing left to do.
+//!
+//! Every action follows the order of ARCHITECTURE § 9: **(1)** its intent is journaled (a
+//! transaction of its own), **(2)** its effect is attempted, its preconditions checked by the
+//! ports just before, **(3)** one transaction records the result in `synced`, the mirror and the
+//! audit, and closes the intent. A crash anywhere leaves a state the next run converges from:
+//! the startup ([`recover`]) empties `.pdrive/tmp/` and settles the journal, and the next cycle
+//! re-observes both sides entirely; the engine absorbs an effect done but not recorded
+//! (same content on both sides, same place: adopted).
+//!
+//! The plan is disposable: a failed precondition (`Changed`, `Taken`…) is not an error but
+//! "replan from a new observation"; the next cycle does. What fails for another reason is
+//! recorded in `retry` and not tried again in the same run; its dependents are skipped, the rest
+//! goes on.
+//!
+//! The remote mirror of this ticket is a complete listing of the synced folder at every cycle,
+//! plus a read by ID of every synced node it lacks ([`mirror`]): in the trash (or below a node
+//! in the trash) is the only remote proof of a deletion here; anything else freezes the node
+//! until the remote events (ticket 015) settle it.
+
+pub mod mirror;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+
+use pdrive_engine::guards::{
+    DeletionAllowance, LocalRootState, MassDeletion, RemoteMode, RootProblem, check_roots,
+    hold_deletions,
+};
+use pdrive_engine::{
+    Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, HashRequest, LinkId,
+    LocalEntryId, LocalExpectation, LocalFileBinding, LocalFileState, LocalName, LocalObservation,
+    LocalPath, NodeName, PlannedAction, RecordKind, RemoteFolderRef, RevisionId, RowPlace, RowRef,
+    Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent,
+    SyncedParentRef, SyncedTree, UnsyncableReason, reconcile,
+};
+
+use crate::local::scan::{HashPolicy, ScanError};
+use crate::local::{
+    CreateDirError, LocalFs, MoveError, OpenSourceError, PreviousVersion, PublishNewError,
+    RenameToConflictCopyError, ReplaceError, TrashError, TrashExpectation,
+};
+use crate::remote::{self, RemoteDrive, RemoteLinkState};
+use crate::state::{
+    AUDIT_RETENTION_SECONDS, AbsentStrikes, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent,
+    Generation, Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
+    MirrorPresence, RetrySubject, Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
+};
+
+/// Cycles of one run at most: a run converges in a few (hashes asked, conflict copies sent,
+/// parked names resolved); one that does not settle stops and says so.
+pub const MAX_CYCLES: usize = 20;
+
+/// Times the same node may be replanned in one run (its precondition failed: it kept changing).
+const MAX_REPLANS: u32 = 3;
+
+/// The time of a run's actions: Unix seconds for the audit, local civil time for the names of
+/// conflict copies and the trash's `DeletionDate=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    pub unix: UnixSeconds,
+    pub local: ConflictTime,
+}
+
+pub trait Clock {
+    fn now(&mut self) -> Now;
+}
+
+/// The points of an action where a crash leaves a distinct state (ARCHITECTURE § 9, § 15.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    BeforeIntent,
+    BeforeEffect,
+    AfterEffect,
+    AfterTransaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proceed {
+    Continue,
+    /// Stop right here, as a crash would: nothing more is written.
+    Crash,
+}
+
+/// Lets the tests stop a run at any boundary; a real run never stops.
+pub trait Interrupt {
+    fn at(&mut self, boundary: Boundary) -> Proceed;
+}
+
+pub struct Uninterrupted;
+
+impl Interrupt for Uninterrupted {
+    fn at(&mut self, _boundary: Boundary) -> Proceed {
+        Proceed::Continue
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncOptions {
+    /// `--allow-deletions`: the user confirmed a mass deletion.
+    pub deletions: DeletionAllowance,
+}
+
+/// What a run did, as it does it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Uploaded(LocalPath),
+    UploadedRevision(LocalPath),
+    Downloaded(LocalPath),
+    DownloadedRevision(LocalPath),
+    CreatedLocalFolder(LocalPath),
+    CreatedRemoteFolder(LocalPath),
+    MovedLocally {
+        from: LocalPath,
+        to: LocalPath,
+    },
+    MovedRemotely {
+        from: String,
+        to: String,
+    },
+    TrashedLocally {
+        path: LocalPath,
+        trashed_as: PathBuf,
+    },
+    TrashedRemotely(String),
+    ConflictCopy {
+        path: LocalPath,
+        copy: LocalPath,
+    },
+    /// Edited here while its new version was downloading: the edit kept beside it.
+    EditKeptAsConflictCopy {
+        path: LocalPath,
+        copy: LocalPath,
+    },
+    /// The same, moved to the XDG trash because no conflict copy could be made.
+    EditTrashed {
+        path: LocalPath,
+        trashed_as: PathBuf,
+    },
+    LeftoverTrashed {
+        temporary: String,
+        trashed_as: PathBuf,
+    },
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uploaded(path) => write!(formatter, "Uploaded {path}"),
+            Self::UploadedRevision(path) => write!(formatter, "Uploaded a new version of {path}"),
+            Self::Downloaded(path) => write!(formatter, "Downloaded {path}"),
+            Self::DownloadedRevision(path) => {
+                write!(formatter, "Downloaded a new version of {path}")
+            }
+            Self::CreatedLocalFolder(path) => write!(formatter, "Created folder {path}"),
+            Self::CreatedRemoteFolder(path) => {
+                write!(formatter, "Created folder {path} in Proton Drive")
+            }
+            Self::MovedLocally { from, to } => write!(formatter, "Moved {from} to {to}"),
+            Self::MovedRemotely { from, to } => {
+                write!(formatter, "Moved {from} to {to} in Proton Drive")
+            }
+            Self::TrashedLocally { path, .. } => write!(
+                formatter,
+                "Moved to the trash: {path} (deleted in Proton Drive)"
+            ),
+            Self::TrashedRemotely(path) => write!(
+                formatter,
+                "Moved to Proton Drive's trash: {path} (deleted here)"
+            ),
+            Self::ConflictCopy { path, copy } => write!(
+                formatter,
+                "Conflict: {path} changed on both sides; this computer's version is now {copy}"
+            ),
+            Self::EditKeptAsConflictCopy { path, copy } => write!(
+                formatter,
+                "Conflict: {path} was edited while its new version downloaded; the edit is now \
+                 {copy}"
+            ),
+            Self::EditTrashed { path, trashed_as } => write!(
+                formatter,
+                "Conflict: {path} was edited while its new version downloaded; the edit is in \
+                 the trash as {}",
+                trashed_as.display()
+            ),
+            Self::LeftoverTrashed {
+                temporary,
+                trashed_as,
+            } => write!(
+                formatter,
+                "Moved to the trash: .pdrive/tmp/{temporary}, left by an interrupted download, \
+                 as {}",
+                trashed_as.display()
+            ),
+        }
+    }
+}
+
+/// Something the user should know: not synced, or not yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    Unsyncable {
+        path: String,
+        reason: UnsyncableReason,
+    },
+    Failed {
+        path: String,
+        error: String,
+    },
+    /// Its precondition kept failing: it kept changing during the run.
+    KeptChanging {
+        path: String,
+        reason: String,
+    },
+    Unreadable {
+        path: String,
+        reason: String,
+    },
+    LeftInTemporaries(LocalPath),
+    StuckLeftover {
+        temporary: String,
+        reason: String,
+    },
+    LocalKeptChanging(String),
+    NotSettled,
+}
+
+fn reason_text(reason: UnsyncableReason) -> String {
+    match reason {
+        UnsyncableReason::LocalNameNotUtf8 => "its name is not valid UTF-8".to_owned(),
+        UnsyncableReason::LocalUnsupported(kind) => {
+            format!("pdrive does not sync this kind of file ({kind:?})")
+        }
+        UnsyncableReason::LocalFolderUnreadable => "this folder cannot be read".to_owned(),
+        UnsyncableReason::RemoteNameUnsyncable(invalid) => {
+            format!("its name in Proton Drive cannot be used on Linux ({invalid})")
+        }
+        UnsyncableReason::RemoteUndecryptable => {
+            "it cannot be decrypted in Proton Drive".to_owned()
+        }
+        UnsyncableReason::ReservedName => "the name .pdrive is reserved by pdrive".to_owned(),
+        UnsyncableReason::KindChanged => {
+            "it is a file on one side and a folder on the other".to_owned()
+        }
+        UnsyncableReason::NameTaken => {
+            "its name is taken by something pdrive leaves alone".to_owned()
+        }
+        UnsyncableReason::DeletionBlocked => {
+            "deleted on one side, but the other side holds what pdrive cannot see or move"
+                .to_owned()
+        }
+        UnsyncableReason::NoConflictName => "no name is free for its conflict copy".to_owned(),
+        UnsyncableReason::Stalled => "pdrive found no order to sync it in".to_owned(),
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsyncable { path, reason } => {
+                write!(formatter, "{path}: unsyncable ({})", reason_text(*reason))
+            }
+            Self::Failed { path, error } => write!(formatter, "{path}: {error}"),
+            Self::KeptChanging { path, reason } => {
+                write!(
+                    formatter,
+                    "{path}: {reason}; it kept changing, try again later"
+                )
+            }
+            Self::Unreadable { path, reason } => {
+                write!(formatter, "{path}: cannot be read ({reason})")
+            }
+            Self::LeftInTemporaries(path) => write!(
+                formatter,
+                "{path}: the version edited during its download could not be kept beside it; it \
+                 stays in .pdrive/tmp and goes to the trash at the next start"
+            ),
+            Self::StuckLeftover { temporary, reason } => write!(
+                formatter,
+                ".pdrive/tmp/{temporary} could not be cleaned up ({reason})"
+            ),
+            Self::LocalKeptChanging(reason) => write!(formatter, "{reason}; try again later"),
+            Self::NotSettled => write!(
+                formatter,
+                "the sync did not settle in {MAX_CYCLES} cycles; run it again"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Report {
+    Done(Effect),
+    Problem(Problem),
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Both sides agree on everything pdrive can sync.
+    UpToDate,
+    /// Some things are not synced (reported).
+    Incomplete,
+    /// Deletions wait for the user's confirmation; the rest was synced.
+    WaitingForConfirmation(MassDeletion),
+    /// A root guard stopped everything: nothing was done.
+    Stopped(RootProblem),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// Stopped at a boundary by the test's [`Interrupt`], as a crash.
+    #[error("interrupted")]
+    Interrupted,
+    #[error("signed out")]
+    SignedOut,
+    #[error("state database: {0}")]
+    State(String),
+    #[error("local folder: {0}")]
+    Local(String),
+    #[error("Proton Drive: {0}")]
+    Remote(String),
+}
+
+/// Why a run stops: the errors of the runner's steps, which all stop it for the same reasons.
+enum Halt {
+    Interrupted,
+    SignedOut,
+    State(String),
+    Local(String),
+    Remote(String),
+}
+
+impl From<Halt> for SyncError {
+    fn from(halt: Halt) -> Self {
+        match halt {
+            Halt::Interrupted => Self::Interrupted,
+            Halt::SignedOut => Self::SignedOut,
+            Halt::State(message) => Self::State(message),
+            Halt::Local(message) => Self::Local(message),
+            Halt::Remote(message) => Self::Remote(message),
+        }
+    }
+}
+
+fn state(error: impl fmt::Display) -> Halt {
+    Halt::State(error.to_string())
+}
+
+/// What became of one action.
+enum Settled {
+    Done,
+    /// Its precondition failed: the plan is stale for this node.
+    Replan(String),
+    /// Failed otherwise: recorded, not tried again in this run.
+    Failed(String),
+    /// A report, no effect.
+    Reported,
+}
+
+/// The paths of an observation's entries, parents first.
+fn entry_paths(observation: &LocalObservation) -> Vec<Option<LocalPath>> {
+    let mut paths: Vec<Option<Vec<NodeName>>> = Vec::with_capacity(observation.entries().len());
+    for entry in observation.entries() {
+        let parent = match entry.parent {
+            None => Some(Vec::new()),
+            Some(parent) => paths.get(parent.0).cloned().flatten(),
+        };
+        paths.push(match (&entry.name, parent) {
+            (LocalName::Valid(name), Some(mut path)) => {
+                path.push(name.clone());
+                Some(path)
+            }
+            _ => None,
+        });
+    }
+    paths
+        .into_iter()
+        .map(|path| path.and_then(LocalPath::new))
+        .collect()
+}
+
+/// Where a row's node is locally, from the rows.
+fn row_path(rows: &HashMap<SyncedId, SyncedNode>, id: SyncedId) -> Option<LocalPath> {
+    let mut components = Vec::new();
+    let mut current = rows.get(&id)?;
+    for _ in 0..=rows.len() {
+        components.push(current.name.clone());
+        match current.parent {
+            SyncedParent::Root => {
+                components.reverse();
+                return LocalPath::new(components);
+            }
+            SyncedParent::Node(parent) => current = rows.get(&parent)?,
+        }
+    }
+    None
+}
+
+fn shown(path: Option<LocalPath>) -> String {
+    path.map_or_else(|| "(unknown path)".to_owned(), |path| path.to_string())
+}
+
+/// What a failed action is about.
+fn retry_subject(action: &Action) -> Option<RetrySubject> {
+    let row = |row: &RowRef, otherwise: RetrySubject| match row {
+        RowRef::Existing(id) => RetrySubject::Synced(*id),
+        RowRef::New => otherwise,
+    };
+    Some(match action {
+        Action::Adopt { .. } | Action::Forget { .. } | Action::ReportUnsyncable { .. } => {
+            return None;
+        }
+        Action::Upload { row: r, source, .. }
+        | Action::CreateRemoteFolder { row: r, source, .. } => {
+            row(r, RetrySubject::Local(source.clone()))
+        }
+        Action::Download { row: r, link, .. } | Action::CreateLocalFolder { row: r, link, .. } => {
+            row(r, RetrySubject::Remote(link.clone()))
+        }
+        Action::UploadRevision { node, .. }
+        | Action::DownloadRevision { node, .. }
+        | Action::MoveLocal { node, .. }
+        | Action::MoveRemote { node, .. }
+        | Action::TrashLocal { node, .. }
+        | Action::TrashRemote { node, .. } => RetrySubject::Synced(*node),
+        Action::RenameLocalToConflictCopy {
+            from, sets_aside, ..
+        } => sets_aside.map_or_else(|| RetrySubject::Local(from.clone()), RetrySubject::Synced),
+    })
+}
+
+/// What one cycle's actions share: the observations the plan was made from, and what the
+/// earlier actions of the plan created.
+struct Cycle<'c> {
+    observation: &'c LocalObservation,
+    paths: Vec<Option<LocalPath>>,
+    label: ConflictLabel,
+    now: Now,
+    generation: Generation,
+    /// Row and link written by each earlier action, for `CreatedBy` references.
+    created: HashMap<ActionId, (SyncedId, LinkId)>,
+}
+
+struct Runner<'r, L: LocalFs, R: RemoteDrive> {
+    db: &'r mut StateDb,
+    settings: &'r Settings,
+    local: &'r mut L,
+    remote: &'r mut R,
+    interrupt: &'r mut dyn Interrupt,
+    report: &'r mut dyn FnMut(Report),
+    /// The rows as committed so far, kept in step with the database.
+    rows: HashMap<SyncedId, SyncedNode>,
+    mirror: HashMap<LinkId, MirrorNode>,
+    replans: HashMap<RetrySubject, u32>,
+    exhausted: HashSet<RetrySubject>,
+    reported: HashSet<String>,
+}
+
+impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
+    fn boundary(&mut self, boundary: Boundary) -> Result<(), Halt> {
+        match self.interrupt.at(boundary) {
+            Proceed::Continue => Ok(()),
+            Proceed::Crash => Err(Halt::Interrupted),
+        }
+    }
+
+    fn done(&mut self, effect: Effect) {
+        (self.report)(Report::Done(effect));
+    }
+
+    /// Reports a problem once per run.
+    fn problem(&mut self, problem: Problem) {
+        if self.reported.insert(problem.to_string()) {
+            (self.report)(Report::Problem(problem));
+        }
+    }
+
+    fn root_link(&self) -> &LinkId {
+        &self.settings.remote_root.link
+    }
+
+    /// The local path of a remote folder: the root, or a synced folder.
+    fn remote_folder_path(&self, folder: &LinkId) -> Option<Vec<NodeName>> {
+        if folder == self.root_link() {
+            return Some(Vec::new());
+        }
+        let row = self.rows.values().find(|row| row.remote == *folder)?;
+        row_path(&self.rows, row.id).map(|path| path.components().to_vec())
+    }
+
+    fn remote_path(&self, place: &remote::RemotePlace) -> String {
+        match self.remote_folder_path(&place.parent) {
+            Some(mut components) => {
+                components.push(place.name.clone());
+                shown(LocalPath::new(components))
+            }
+            None => format!("(unknown folder)/{}", place.name),
+        }
+    }
+
+    fn subject_path(&self, subject: &Subject, cycle: &Cycle<'_>) -> String {
+        match subject {
+            Subject::Local(entry) => shown(cycle.paths.get(entry.0).cloned().flatten()),
+            Subject::Synced(id) => shown(row_path(&self.rows, *id)),
+            Subject::Remote(link) => {
+                let Some(node) = self.mirror.get(link) else {
+                    return format!("(remote node {})", link.0);
+                };
+                let name = match &node.name {
+                    MirrorName::Decrypted(name) => name.clone(),
+                    MirrorName::Undecryptable => "(name cannot be decrypted)".to_owned(),
+                };
+                match self.remote_folder_path(&node.parent) {
+                    Some(components) => components
+                        .iter()
+                        .map(NodeName::as_str)
+                        .chain(std::iter::once(name.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    None => format!("(in Proton Drive)/{name}"),
+                }
+            }
+        }
+    }
+
+    fn synced_parent(parent: &SyncedParentRef, cycle: &Cycle<'_>) -> Option<SyncedParent> {
+        match parent {
+            SyncedParentRef::Root => Some(SyncedParent::Root),
+            SyncedParentRef::Node(id) => Some(SyncedParent::Node(*id)),
+            SyncedParentRef::CreatedBy(action) => cycle
+                .created
+                .get(action)
+                .map(|(row, _)| SyncedParent::Node(*row)),
+        }
+    }
+
+    fn remote_folder(folder: &RemoteFolderRef, cycle: &Cycle<'_>) -> Option<LinkId> {
+        match folder {
+            RemoteFolderRef::Link(link) => Some(link.clone()),
+            RemoteFolderRef::CreatedBy(action) => {
+                cycle.created.get(action).map(|(_, link)| link.clone())
+            }
+        }
+    }
+
+    fn remote_place(
+        place: &pdrive_engine::RemotePlace,
+        cycle: &Cycle<'_>,
+    ) -> Option<remote::RemotePlace> {
+        Some(remote::RemotePlace {
+            parent: Self::remote_folder(&place.parent, cycle)?,
+            name: place.name.clone(),
+        })
+    }
+
+    /// The row an action writes, its parent resolved.
+    fn row_write(
+        row: RowRef,
+        place: &RowPlace,
+        link: &LinkId,
+        kind: SyncedKind,
+        cycle: &Cycle<'_>,
+    ) -> Result<RowWrite, Halt> {
+        let parent = Self::synced_parent(&place.parent, cycle)
+            .ok_or_else(|| Halt::State("an action's parent row was never written".to_owned()))?;
+        Ok(match row {
+            RowRef::New => RowWrite::New {
+                parent,
+                name: place.name.clone(),
+                link: link.clone(),
+                kind,
+            },
+            RowRef::Existing(id) => RowWrite::Replace(SyncedNode {
+                id,
+                parent,
+                name: place.name.clone(),
+                remote: link.clone(),
+                kind,
+            }),
+        })
+    }
+
+    /// The row of a synced file with new content, at its place.
+    fn file_write(&self, node: SyncedId, file: SyncedFile) -> Result<RowWrite, Halt> {
+        let current = self
+            .rows
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| Halt::State(format!("synced row {} vanished", node.0)))?;
+        Ok(RowWrite::Replace(SyncedNode {
+            kind: SyncedKind::File(file),
+            ..current
+        }))
+    }
+
+    /// Step 1 of § 9, then the effect: the intent is journaled (a transaction of its own),
+    /// `effect` runs; if it did not happen, the intent is closed and a failure counted, and the
+    /// result is what became of the action.
+    fn attempt<T>(
+        &mut self,
+        intent: &Intent,
+        subject: &RetrySubject,
+        path: &str,
+        now: Now,
+        effect: impl FnOnce(&mut Self) -> Result<T, Effecting>,
+    ) -> Result<Result<(IntentId, T), Settled>, Halt> {
+        self.boundary(Boundary::BeforeIntent)?;
+        let id = {
+            let transaction = self.db.begin().map_err(state)?;
+            let id = transaction.record_intent(intent).map_err(state)?;
+            transaction.commit().map_err(state)?;
+            id
+        };
+        self.boundary(Boundary::BeforeEffect)?;
+        let outcome = match effect(self) {
+            Ok(done) => return Ok(Ok((id, done))),
+            Err(Effecting::SignedOut) => return Err(Halt::SignedOut),
+            Err(Effecting::Replan(reason)) => Settled::Replan(reason),
+            Err(Effecting::Failed(error)) => Settled::Failed(error),
+        };
+        self.boundary(Boundary::AfterEffect)?;
+        let transaction = self.db.begin().map_err(state)?;
+        transaction.close_intent(id).map_err(state)?;
+        if let Settled::Failed(error) = &outcome {
+            transaction
+                .record_failure(subject, path, error, now.unix)
+                .map_err(state)?;
+        }
+        transaction.commit().map_err(state)?;
+        self.boundary(Boundary::AfterTransaction)?;
+        Ok(Err(outcome))
+    }
+
+    /// Step 3 of § 9 after an effect that happened (or none, for an adoption): one transaction
+    /// writes the result, closes the intent and forgets the failures of `subject`; then the
+    /// in-memory copies follow. Returns the row written, if any.
+    fn commit_result(
+        &mut self,
+        intent: Option<IntentId>,
+        subject: Option<&RetrySubject>,
+        writes: Writes,
+    ) -> Result<Option<SyncedId>, Halt> {
+        self.boundary(Boundary::AfterEffect)?;
+        let forgotten_links: Vec<LinkId> = writes
+            .forgets
+            .iter()
+            .filter_map(|id| self.rows.get(id))
+            .map(|row| row.remote.clone())
+            .filter(|link| self.mirror.contains_key(link))
+            .collect();
+        let transaction = self.db.begin().map_err(state)?;
+        let written = match &writes.row {
+            None => None,
+            Some(RowWrite::New {
+                parent,
+                name,
+                link,
+                kind,
+            }) => Some(
+                transaction
+                    .insert_synced(*parent, name, link, kind)
+                    .map_err(state)?,
+            ),
+            Some(RowWrite::Replace(node)) => {
+                transaction.replace_synced(node).map_err(state)?;
+                Some(node.id)
+            }
+        };
+        for id in &writes.forgets {
+            transaction.delete_synced(*id).map_err(state)?;
+        }
+        for link in &forgotten_links {
+            transaction.delete_mirror_node(link).map_err(state)?;
+        }
+        if let Some(audit) = &writes.audit {
+            transaction.record_audit(audit).map_err(state)?;
+        }
+        if let Some(node) = &writes.mirror {
+            transaction.save_mirror_node(node).map_err(state)?;
+        }
+        if let Some(intent) = intent {
+            transaction.close_intent(intent).map_err(state)?;
+        }
+        if let Some(subject) = subject {
+            transaction.clear_failure(subject).map_err(state)?;
+        }
+        transaction.commit().map_err(state)?;
+        match (writes.row, written) {
+            (
+                Some(RowWrite::New {
+                    parent,
+                    name,
+                    link,
+                    kind,
+                }),
+                Some(id),
+            ) => {
+                self.rows.insert(
+                    id,
+                    SyncedNode {
+                        id,
+                        parent,
+                        name,
+                        remote: link,
+                        kind,
+                    },
+                );
+            }
+            (Some(RowWrite::Replace(node)), _) => {
+                self.rows.insert(node.id, node);
+            }
+            _ => {}
+        }
+        for id in &writes.forgets {
+            self.rows.remove(id);
+        }
+        for link in forgotten_links {
+            self.mirror.remove(&link);
+        }
+        if let Some(node) = writes.mirror {
+            self.mirror.insert(node.link.clone(), node);
+        }
+        self.boundary(Boundary::AfterTransaction)?;
+        Ok(written)
+    }
+
+    /// Records the row and link an action created, for the `CreatedBy` references after it.
+    fn created(cycle: &mut Cycle<'_>, action: ActionId, row: Option<SyncedId>, link: &LinkId) {
+        if let Some(row) = row {
+            cycle.created.insert(action, (row, link.clone()));
+        }
+    }
+
+    fn mirror_node(
+        place: &remote::RemotePlace,
+        link: &LinkId,
+        kind: MirrorKind,
+        generation: Generation,
+    ) -> MirrorNode {
+        MirrorNode {
+            link: link.clone(),
+            parent: place.parent.clone(),
+            name: MirrorName::Decrypted(place.name.as_str().to_owned()),
+            kind,
+            presence: MirrorPresence::Active,
+            seen_generation: generation,
+            absent_strikes: AbsentStrikes(0),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per action of the plan, each the whole of § 9 for that action"
+    )]
+    fn run_action(
+        &mut self,
+        planned: &PlannedAction,
+        cycle: &mut Cycle<'_>,
+    ) -> Result<Settled, Halt> {
+        let now = cycle.now;
+        let subject = retry_subject(&planned.action);
+        let generation = cycle.generation;
+        match &planned.action {
+            Action::ReportUnsyncable { subject, reason } => {
+                let path = self.subject_path(subject, cycle);
+                self.problem(Problem::Unsyncable {
+                    path,
+                    reason: *reason,
+                });
+                Ok(Settled::Reported)
+            }
+            Action::Adopt { row, record } => {
+                let kind = match &record.kind {
+                    RecordKind::Folder { local } => SyncedKind::Folder { local: *local },
+                    RecordKind::File {
+                        local,
+                        sha1,
+                        revision,
+                    } => SyncedKind::File(SyncedFile {
+                        local: LocalFileBinding::Bound(*local),
+                        sha1: *sha1,
+                        revision: revision.clone(),
+                    }),
+                };
+                let row = Self::row_write(*row, &record.place, &record.remote, kind, cycle)?;
+                let written = self.commit_result(
+                    None,
+                    None,
+                    Writes {
+                        row: Some(row),
+                        ..Writes::default()
+                    },
+                )?;
+                Self::created(cycle, planned.id, written, &record.remote);
+                Ok(Settled::Done)
+            }
+            Action::Forget { node } => {
+                self.commit_result(
+                    None,
+                    None,
+                    Writes {
+                        forgets: vec![*node],
+                        ..Writes::default()
+                    },
+                )?;
+                Ok(Settled::Done)
+            }
+            Action::Upload {
+                row,
+                source,
+                expected,
+                destination,
+                place,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let Some(at) = Self::remote_place(destination, cycle) else {
+                    return Ok(Settled::Replan(NOT_THERE_YET.to_owned()));
+                };
+                let intent = Intent {
+                    kind: IntentKind::Upload,
+                    local: vec![source.clone()],
+                    remote: Vec::new(),
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &source.to_string(), now, |runner| {
+                        runner.upload(source, expected, |remote, reader| {
+                            remote
+                                .upload(
+                                    &at,
+                                    reader,
+                                    expected.signature.size,
+                                    expected.signature.modified,
+                                )
+                                .map_err(|error| match error {
+                                    remote::UploadError::NameTaken { .. }
+                                    | remote::UploadError::Changed
+                                    | remote::UploadError::SourceChanged => {
+                                        Effecting::Replan(error.to_string())
+                                    }
+                                    remote::UploadError::SignedOut => Effecting::SignedOut,
+                                    remote::UploadError::Busy
+                                    | remote::UploadError::Unconfirmed(_)
+                                    | remote::UploadError::Failed(_) => {
+                                        Effecting::Failed(error.to_string())
+                                    }
+                                })
+                        })
+                    })?;
+                let (intent, (uploaded, local)) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = Self::row_write(
+                    *row,
+                    place,
+                    &uploaded.link,
+                    SyncedKind::File(SyncedFile {
+                        local: LocalFileBinding::Bound(local),
+                        sha1: uploaded.sha1,
+                        revision: uploaded.revision.clone(),
+                    }),
+                    cycle,
+                )?;
+                let mirror = Self::mirror_node(
+                    &at,
+                    &uploaded.link,
+                    MirrorKind::File(MirrorFile {
+                        revision: uploaded.revision.clone(),
+                        previous_revision: None,
+                        size: Some(expected.signature.size),
+                        sha1: Some(uploaded.sha1),
+                    }),
+                    generation,
+                );
+                let written = self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        mirror: Some(mirror),
+                        ..Writes::default()
+                    },
+                )?;
+                Self::created(cycle, planned.id, written, &uploaded.link);
+                self.done(Effect::Uploaded(source.clone()));
+                Ok(Settled::Done)
+            }
+            Action::UploadRevision {
+                node,
+                source,
+                expected,
+                link,
+                expected_revision,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let intent = Intent {
+                    kind: IntentKind::UploadRevision,
+                    local: vec![source.clone()],
+                    remote: vec![link.clone()],
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &source.to_string(), now, |runner| {
+                        runner.upload(source, expected, |remote, reader| {
+                            remote
+                                .upload_revision(
+                                    link,
+                                    expected_revision,
+                                    reader,
+                                    expected.signature.size,
+                                    expected.signature.modified,
+                                )
+                                .map_err(|error| match error {
+                                    remote::UploadRevisionError::RevisionChanged
+                                    | remote::UploadRevisionError::Changed
+                                    | remote::UploadRevisionError::SourceChanged => {
+                                        Effecting::Replan(error.to_string())
+                                    }
+                                    remote::UploadRevisionError::SignedOut => Effecting::SignedOut,
+                                    remote::UploadRevisionError::Busy
+                                    | remote::UploadRevisionError::Unconfirmed(_)
+                                    | remote::UploadRevisionError::Failed(_) => {
+                                        Effecting::Failed(error.to_string())
+                                    }
+                                })
+                        })
+                    })?;
+                let (intent, (uploaded, local)) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = self.file_write(
+                    *node,
+                    SyncedFile {
+                        local: LocalFileBinding::Bound(local),
+                        sha1: uploaded.sha1,
+                        revision: uploaded.revision.clone(),
+                    },
+                )?;
+                let mirror = self.mirror.get(link).map(|mirrored| MirrorNode {
+                    kind: MirrorKind::File(MirrorFile {
+                        revision: uploaded.revision.clone(),
+                        previous_revision: match &mirrored.kind {
+                            MirrorKind::File(file) => Some(file.revision.clone()),
+                            MirrorKind::Folder(_) => None,
+                        },
+                        size: Some(expected.signature.size),
+                        sha1: Some(uploaded.sha1),
+                    }),
+                    ..mirrored.clone()
+                });
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        mirror,
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::UploadedRevision(source.clone()));
+                Ok(Settled::Done)
+            }
+            Action::Download {
+                row,
+                link,
+                revision,
+                destination,
+                place,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let intent = Intent {
+                    kind: IntentKind::Download,
+                    local: vec![destination.clone()],
+                    remote: vec![link.clone()],
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &destination.to_string(), now, |runner| {
+                        let (temp, sha1) = runner.download(link, revision)?;
+                        let local = runner.local.publish_new(temp, destination).map_err(
+                            |error| match error {
+                                PublishNewError::Taken(_) | PublishNewError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            },
+                        )?;
+                        Ok((local, sha1))
+                    })?;
+                let (intent, (local, sha1)) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = Self::row_write(
+                    *row,
+                    place,
+                    link,
+                    SyncedKind::File(SyncedFile {
+                        local: LocalFileBinding::Bound(local),
+                        sha1,
+                        revision: revision.clone(),
+                    }),
+                    cycle,
+                )?;
+                let written = self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        ..Writes::default()
+                    },
+                )?;
+                Self::created(cycle, planned.id, written, link);
+                self.done(Effect::Downloaded(destination.clone()));
+                Ok(Settled::Done)
+            }
+            Action::DownloadRevision {
+                node,
+                link,
+                revision,
+                destination,
+                expected,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let intent = Intent {
+                    kind: IntentKind::DownloadRevision,
+                    local: vec![destination.clone()],
+                    remote: vec![link.clone()],
+                };
+                let label = cycle.label.clone();
+                let attempt =
+                    self.attempt(&intent, &subject, &destination.to_string(), now, |runner| {
+                        let (temp, sha1) = runner.download(link, revision)?;
+                        let replaced = runner
+                            .local
+                            .replace(temp, destination, expected, &label)
+                            .map_err(|error| match error {
+                                ReplaceError::TargetChanged(_) | ReplaceError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            })?;
+                        Ok((replaced, sha1))
+                    })?;
+                let (intent, (replaced, sha1)) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let audit = match &replaced.previous {
+                    PreviousVersion::KeptAsConflictCopy { copy, .. } => {
+                        Some(AuditEvent::ConflictCopy { copy: copy.clone() })
+                    }
+                    PreviousVersion::Trashed(trashed) => Some(AuditEvent::TrashedLocally {
+                        trashed_as: trashed.trashed_as.clone(),
+                    }),
+                    PreviousVersion::Removed | PreviousVersion::LeftInTemporaries => None,
+                }
+                .map(|event| AuditEntry {
+                    at: now.unix,
+                    subject: PathBuf::from(destination.to_string()),
+                    event,
+                    cause: AuditCause::EditedDuringDownload,
+                });
+                let row = self.file_write(
+                    *node,
+                    SyncedFile {
+                        local: LocalFileBinding::Bound(replaced.state),
+                        sha1,
+                        revision: revision.clone(),
+                    },
+                )?;
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        audit,
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::DownloadedRevision(destination.clone()));
+                match replaced.previous {
+                    PreviousVersion::KeptAsConflictCopy { copy, .. } => {
+                        self.done(Effect::EditKeptAsConflictCopy {
+                            path: destination.clone(),
+                            copy,
+                        });
+                    }
+                    PreviousVersion::Trashed(trashed) => self.done(Effect::EditTrashed {
+                        path: destination.clone(),
+                        trashed_as: trashed.trashed_as,
+                    }),
+                    PreviousVersion::LeftInTemporaries => {
+                        self.problem(Problem::LeftInTemporaries(destination.clone()));
+                    }
+                    PreviousVersion::Removed => {}
+                }
+                Ok(Settled::Done)
+            }
+            Action::CreateLocalFolder {
+                row,
+                link,
+                destination,
+                place,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let intent = Intent {
+                    kind: IntentKind::CreateLocalFolder,
+                    local: vec![destination.clone()],
+                    remote: vec![link.clone()],
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &destination.to_string(), now, |runner| {
+                        runner
+                            .local
+                            .create_dir(destination)
+                            .map_err(|error| match error {
+                                CreateDirError::Taken(_) | CreateDirError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            })
+                    })?;
+                let (intent, identity) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = Self::row_write(
+                    *row,
+                    place,
+                    link,
+                    SyncedKind::Folder { local: identity },
+                    cycle,
+                )?;
+                let written = self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        ..Writes::default()
+                    },
+                )?;
+                Self::created(cycle, planned.id, written, link);
+                self.done(Effect::CreatedLocalFolder(destination.clone()));
+                Ok(Settled::Done)
+            }
+            Action::CreateRemoteFolder {
+                row,
+                source,
+                identity,
+                destination,
+                place,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let Some(at) = Self::remote_place(destination, cycle) else {
+                    return Ok(Settled::Replan(NOT_THERE_YET.to_owned()));
+                };
+                let intent = Intent {
+                    kind: IntentKind::CreateRemoteFolder,
+                    local: vec![source.clone()],
+                    remote: Vec::new(),
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &source.to_string(), now, |runner| {
+                        runner
+                            .remote
+                            .create_folder(&at)
+                            .map_err(|error| match error {
+                                remote::CreateFolderError::NameTaken { .. }
+                                | remote::CreateFolderError::Changed => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                remote::CreateFolderError::SignedOut => Effecting::SignedOut,
+                                remote::CreateFolderError::Failed(_) => {
+                                    Effecting::Failed(error.to_string())
+                                }
+                            })
+                    })?;
+                let (intent, link) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = Self::row_write(
+                    *row,
+                    place,
+                    &link,
+                    SyncedKind::Folder { local: *identity },
+                    cycle,
+                )?;
+                let mirror = Self::mirror_node(
+                    &at,
+                    &link,
+                    MirrorKind::Folder(Completeness::Complete),
+                    generation,
+                );
+                let written = self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row: Some(row),
+                        mirror: Some(mirror),
+                        ..Writes::default()
+                    },
+                )?;
+                Self::created(cycle, planned.id, written, &link);
+                self.done(Effect::CreatedRemoteFolder(source.clone()));
+                Ok(Settled::Done)
+            }
+            Action::MoveLocal {
+                node,
+                from,
+                to,
+                expected,
+                completes,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let intent = Intent {
+                    kind: IntentKind::MoveLocal,
+                    local: vec![from.clone(), to.clone()],
+                    remote: Vec::new(),
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &from.to_string(), now, |runner| {
+                        runner
+                            .local
+                            .move_node(from, to, expected)
+                            .map_err(|error| match error {
+                                MoveError::SourceChanged(_)
+                                | MoveError::Taken(_)
+                                | MoveError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            })
+                    })?;
+                let (intent, ()) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = self.moved_row(*node, completes, cycle)?;
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row,
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::MovedLocally {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                Ok(Settled::Done)
+            }
+            Action::MoveRemote {
+                node,
+                link,
+                from,
+                to,
+                completes,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let (Some(from), Some(to)) = (
+                    Self::remote_place(from, cycle),
+                    Self::remote_place(to, cycle),
+                ) else {
+                    return Ok(Settled::Replan(NOT_THERE_YET.to_owned()));
+                };
+                let shown_from = shown(row_path(&self.rows, *node));
+                let intent = Intent {
+                    kind: IntentKind::MoveRemote,
+                    local: Vec::new(),
+                    remote: vec![link.clone()],
+                };
+                let attempt = self.attempt(&intent, &subject, &shown_from, now, |runner| {
+                    runner
+                        .remote
+                        .move_node(link, &from, &to)
+                        .map_err(|error| match error {
+                            remote::MoveError::NameTaken { .. } | remote::MoveError::Changed => {
+                                Effecting::Replan(error.to_string())
+                            }
+                            remote::MoveError::SignedOut => Effecting::SignedOut,
+                            remote::MoveError::Failed(_) => Effecting::Failed(error.to_string()),
+                        })
+                })?;
+                let (intent, ()) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let shown_to = self.remote_path(&to);
+                let mirror = self.mirror.get(link).map(|mirrored| MirrorNode {
+                    parent: to.parent.clone(),
+                    name: MirrorName::Decrypted(to.name.as_str().to_owned()),
+                    ..mirrored.clone()
+                });
+                let row = self.moved_row(*node, completes, cycle)?;
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row,
+                        mirror,
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::MovedRemotely {
+                    from: shown_from,
+                    to: shown_to,
+                });
+                Ok(Settled::Done)
+            }
+            Action::TrashLocal {
+                node,
+                path,
+                expected,
+                forgets,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let Some(expectation) =
+                    TrashExpectation::for_action(expected, path, cycle.observation)
+                else {
+                    return Ok(Settled::Replan(format!(
+                        "{path} holds what pdrive cannot check before trashing it"
+                    )));
+                };
+                let intent = Intent {
+                    kind: IntentKind::TrashLocal,
+                    local: vec![path.clone()],
+                    remote: Vec::new(),
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &path.to_string(), now, |runner| {
+                        runner
+                            .local
+                            .trash(path, &expectation, now.local)
+                            .map_err(|error| match error {
+                                TrashError::Changed(_) | TrashError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            })
+                    })?;
+                let (intent, trashed) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let mut forgets = forgets.clone();
+                if !forgets.contains(node) {
+                    forgets.push(*node);
+                }
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        forgets,
+                        audit: Some(AuditEntry {
+                            at: now.unix,
+                            subject: PathBuf::from(path.to_string()),
+                            event: AuditEvent::TrashedLocally {
+                                trashed_as: trashed.trashed_as.clone(),
+                            },
+                            cause: AuditCause::DeletedRemotely,
+                        }),
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::TrashedLocally {
+                    path: path.clone(),
+                    trashed_as: trashed.trashed_as,
+                });
+                Ok(Settled::Done)
+            }
+            Action::TrashRemote {
+                node,
+                link,
+                expected,
+                expected_revision,
+                forgets,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let Some(expected) = Self::remote_place(expected, cycle) else {
+                    return Ok(Settled::Replan(NOT_THERE_YET.to_owned()));
+                };
+                let path = shown(row_path(&self.rows, *node));
+                let intent = Intent {
+                    kind: IntentKind::TrashRemote,
+                    local: Vec::new(),
+                    remote: vec![link.clone()],
+                };
+                let attempt = self.attempt(&intent, &subject, &path, now, |runner| {
+                    runner
+                        .remote
+                        .trash(link, &expected, expected_revision.as_ref())
+                        .map_err(|error| match error {
+                            remote::TrashError::Changed => Effecting::Replan(error.to_string()),
+                            remote::TrashError::SignedOut => Effecting::SignedOut,
+                            remote::TrashError::Unconfirmed(_) | remote::TrashError::Failed(_) => {
+                                Effecting::Failed(error.to_string())
+                            }
+                        })
+                })?;
+                let (intent, ()) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let mut forgets = forgets.clone();
+                if !forgets.contains(node) {
+                    forgets.push(*node);
+                }
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        forgets,
+                        audit: Some(AuditEntry {
+                            at: now.unix,
+                            subject: PathBuf::from(&path),
+                            event: AuditEvent::TrashedRemotely,
+                            cause: AuditCause::DeletedLocally,
+                        }),
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::TrashedRemotely(path));
+                Ok(Settled::Done)
+            }
+            Action::RenameLocalToConflictCopy {
+                from,
+                to,
+                expected,
+                sets_aside,
+            } => {
+                let Some(subject) = subject else {
+                    return Ok(Settled::Reported);
+                };
+                let identity = match expected {
+                    LocalExpectation::Folder(identity) => *identity,
+                    LocalExpectation::File(state) => state.identity,
+                };
+                let intent = Intent {
+                    kind: IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
+                        copy: to.clone(),
+                        identity,
+                        sets_aside: *sets_aside,
+                    }),
+                    local: vec![from.clone(), to.clone()],
+                    remote: Vec::new(),
+                };
+                let attempt =
+                    self.attempt(&intent, &subject, &from.to_string(), now, |runner| {
+                        runner
+                            .local
+                            .rename_to_conflict_copy(from, to, expected)
+                            .map_err(|error| match error {
+                                RenameToConflictCopyError::SourceChanged(_)
+                                | RenameToConflictCopyError::Taken(_)
+                                | RenameToConflictCopyError::ParentChanged(_) => {
+                                    Effecting::Replan(error.to_string())
+                                }
+                                error => Effecting::Failed(error.to_string()),
+                            })
+                    })?;
+                let (intent, ()) = match attempt {
+                    Ok(done) => done,
+                    Err(done) => return Ok(done),
+                };
+                let row = sets_aside
+                    .and_then(|id| self.rows.get(&id).cloned())
+                    .map(|row| RowWrite::Replace(set_aside_row(row)));
+                self.commit_result(
+                    Some(intent),
+                    Some(&subject),
+                    Writes {
+                        row,
+                        audit: Some(AuditEntry {
+                            at: now.unix,
+                            subject: PathBuf::from(from.to_string()),
+                            event: AuditEvent::ConflictCopy { copy: to.clone() },
+                            cause: AuditCause::EditConflict,
+                        }),
+                        ..Writes::default()
+                    },
+                )?;
+                self.done(Effect::ConflictCopy {
+                    path: from.clone(),
+                    copy: to.clone(),
+                });
+                Ok(Settled::Done)
+            }
+        }
+    }
+
+    /// The row of a moved node, at its new place when both sides are there.
+    fn moved_row(
+        &self,
+        node: SyncedId,
+        completes: &Completion,
+        cycle: &Cycle<'_>,
+    ) -> Result<Option<RowWrite>, Halt> {
+        let Completion::Records(place) = completes else {
+            return Ok(None);
+        };
+        let current = self
+            .rows
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| Halt::State(format!("synced row {} vanished", node.0)))?;
+        let parent = Self::synced_parent(&place.parent, cycle)
+            .ok_or_else(|| Halt::State("a move's parent row was never written".to_owned()))?;
+        Ok(Some(RowWrite::Replace(SyncedNode {
+            parent,
+            name: place.name.clone(),
+            ..current
+        })))
+    }
+
+    /// Opens a local file as expected and sends it with `send`. The row records the file as it
+    /// was opened: had it changed while read (ARCHITECTURE § 7.1, B40), the next scan sees it
+    /// differ from the row, and the next cycle sends the new content.
+    fn upload<T>(
+        &mut self,
+        source: &LocalPath,
+        expected: &LocalFileState,
+        send: impl FnOnce(&mut R, &mut dyn std::io::Read) -> Result<T, Effecting>,
+    ) -> Result<(T, LocalFileState), Effecting> {
+        let mut reader = self
+            .local
+            .open_source(source, expected)
+            .map_err(|error| match error {
+                OpenSourceError::SourceChanged(_) | OpenSourceError::ParentChanged(_) => {
+                    Effecting::Replan(error.to_string())
+                }
+                error => Effecting::Failed(error.to_string()),
+            })?;
+        let uploaded = send(self.remote, &mut reader)?;
+        Ok((uploaded, *expected))
+    }
+
+    /// Downloads into a new temporary file; a failure discards it.
+    fn download(
+        &mut self,
+        link: &LinkId,
+        revision: &RevisionId,
+    ) -> Result<(L::Temp, Sha1Digest), Effecting> {
+        let mut temp = self
+            .local
+            .create_temp()
+            .map_err(|error| Effecting::Failed(error.to_string()))?;
+        match self.remote.download(link, revision, &mut temp) {
+            Ok(downloaded) => Ok((temp, downloaded.sha1)),
+            Err(error) => {
+                self.local.discard_temp(temp);
+                Err(match error {
+                    remote::DownloadError::SignedOut => Effecting::SignedOut,
+                    remote::DownloadError::Changed => Effecting::Replan(error.to_string()),
+                    remote::DownloadError::Failed(_) => Effecting::Failed(error.to_string()),
+                })
+            }
+        }
+    }
+}
+
+/// A local observation, or the reason there is none this cycle.
+struct Observed {
+    root: LocalRootState,
+    observation: LocalObservation,
+    unreadable: Vec<(LocalEntryId, String)>,
+}
+
+impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
+    /// The local folder now; `None` if it kept changing (reported).
+    fn scan(
+        &mut self,
+        synced: &SyncedTree,
+        requests: &[HashRequest],
+        verify: &[LocalPath],
+    ) -> Result<Option<Observed>, Halt> {
+        match self
+            .local
+            .scan(&HashPolicy::new(synced, requests).and_paths(verify))
+        {
+            Ok(scan) => Ok(Some(Observed {
+                root: scan.root_state(),
+                unreadable: scan
+                    .hash_failures
+                    .into_iter()
+                    .map(|failure| (failure.entry, failure.reason.0))
+                    .collect(),
+                observation: scan.observation,
+            })),
+            // The root guard says it, with nothing done.
+            Err(ScanError::RootMissing(_)) => Ok(Some(Observed {
+                root: LocalRootState::Missing,
+                observation: LocalObservation::default(),
+                unreadable: Vec::new(),
+            })),
+            Err(error @ ScanError::KeptChanging { .. }) => {
+                self.problem(Problem::LocalKeptChanging(error.to_string()));
+                Ok(None)
+            }
+            Err(error) => Err(Halt::Local(error.to_string())),
+        }
+    }
+
+    /// The remote side now: a complete listing, then the synced nodes it lacks read by ID,
+    /// with their parents up the chain, until each chain ends (ticket 014, [`mirror`]).
+    fn observe_remote(
+        &mut self,
+        synced: &SyncedTree,
+    ) -> Result<(remote::RemoteListing, HashMap<LinkId, RemoteLinkState>), Halt> {
+        let listing = self.remote.list().map_err(|error| match error {
+            remote::ListError::SignedOut => Halt::SignedOut,
+            remote::ListError::Failed(message) => Halt::Remote(message),
+        })?;
+        let mut states: HashMap<LinkId, RemoteLinkState> = HashMap::new();
+        let mut asked: HashSet<LinkId> = HashSet::new();
+        let mut wanted = mirror::missing_from_listing(&listing.entries, synced);
+        for _ in 0..mirror::MAX_PARENT_CHAIN {
+            if wanted.is_empty() {
+                break;
+            }
+            asked.extend(wanted.iter().cloned());
+            let read = self
+                .remote
+                .read_states(&wanted)
+                .map_err(|error| match error {
+                    remote::ReadStatesError::SignedOut => Halt::SignedOut,
+                    remote::ReadStatesError::Failed(message) => Halt::Remote(message),
+                })?;
+            states.extend(read);
+            wanted = mirror::parents_to_read(&listing.entries, self.root_link(), &states, &asked);
+        }
+        Ok((listing, states))
+    }
+
+    /// The path an action is about, for its problems.
+    fn action_path(&self, action: &Action) -> String {
+        match action {
+            Action::Upload { source: path, .. }
+            | Action::UploadRevision { source: path, .. }
+            | Action::Download {
+                destination: path, ..
+            }
+            | Action::DownloadRevision {
+                destination: path, ..
+            }
+            | Action::CreateLocalFolder {
+                destination: path, ..
+            }
+            | Action::CreateRemoteFolder { source: path, .. }
+            | Action::MoveLocal { from: path, .. }
+            | Action::TrashLocal { path, .. }
+            | Action::RenameLocalToConflictCopy { from: path, .. } => path.to_string(),
+            Action::MoveRemote { node, .. }
+            | Action::TrashRemote { node, .. }
+            | Action::Forget { node } => shown(row_path(&self.rows, *node)),
+            Action::Adopt { record, .. } => record.place.name.to_string(),
+            Action::ReportUnsyncable { .. } => String::new(),
+        }
+    }
+
+    /// Runs the plan in order; an action whose dependency did not happen is skipped. Returns
+    /// whether anything moved forward, and how many actions are blocked (reported, failed, or
+    /// depending on one that is).
+    fn execute(
+        &mut self,
+        actions: &[PlannedAction],
+        cycle: &mut Cycle<'_>,
+    ) -> Result<(bool, usize), Halt> {
+        let mut skipped: HashSet<ActionId> = HashSet::new();
+        let mut progress = false;
+        let mut blocked = 0;
+        for planned in actions {
+            let subject = retry_subject(&planned.action);
+            if planned
+                .depends_on
+                .iter()
+                .any(|dependency| skipped.contains(dependency))
+                || subject
+                    .as_ref()
+                    .is_some_and(|subject| self.exhausted.contains(subject))
+            {
+                skipped.insert(planned.id);
+                blocked += 1;
+                continue;
+            }
+            match self.run_action(planned, cycle)? {
+                Settled::Done => progress = true,
+                Settled::Reported => blocked += 1,
+                Settled::Replan(reason) => {
+                    skipped.insert(planned.id);
+                    let Some(subject) = subject else {
+                        blocked += 1;
+                        continue;
+                    };
+                    let replans = self.replans.entry(subject.clone()).or_insert(0);
+                    *replans += 1;
+                    if *replans >= MAX_REPLANS {
+                        self.exhausted.insert(subject);
+                        let path = self.action_path(&planned.action);
+                        self.problem(Problem::KeptChanging { path, reason });
+                        blocked += 1;
+                    } else {
+                        progress = true;
+                    }
+                }
+                Settled::Failed(error) => {
+                    skipped.insert(planned.id);
+                    if let Some(subject) = subject {
+                        self.exhausted.insert(subject);
+                    }
+                    let path = self.action_path(&planned.action);
+                    self.problem(Problem::Failed { path, error });
+                    blocked += 1;
+                }
+            }
+        }
+        Ok((progress, blocked))
+    }
+
+    fn run(
+        &mut self,
+        options: SyncOptions,
+        recovery: &Recovery,
+        clock: &mut dyn Clock,
+    ) -> Result<Outcome, Halt> {
+        let mut requests: Vec<HashRequest> = Vec::new();
+        for cycle in 0..MAX_CYCLES {
+            let verify: &[LocalPath] = if cycle == 0 { &recovery.verify } else { &[] };
+            let synced = self.db.load_synced().map_err(state)?;
+            self.rows = synced
+                .nodes()
+                .iter()
+                .map(|node| (node.id, node.clone()))
+                .collect();
+            let Some(mut observed) = self.scan(&synced, &requests, verify)? else {
+                return Ok(Outcome::Incomplete);
+            };
+            let (listing, states) = self.observe_remote(&synced)?;
+            let generation = self
+                .db
+                .load_volume_state()
+                .map_err(state)?
+                .map_or(Generation(1), |volume| Generation(volume.generation.0 + 1));
+            let mirror_nodes = mirror::build(
+                &listing.entries,
+                self.root_link(),
+                &synced,
+                &states,
+                generation,
+            );
+            {
+                let transaction = self.db.begin().map_err(state)?;
+                transaction.replace_mirror(&mirror_nodes).map_err(state)?;
+                // A complete listing with a read by ID of every absence: the mirror is as
+                // trustworthy as it gets without events (ticket 015 brings them).
+                transaction
+                    .save_volume_state(&VolumeState {
+                        cursor: None,
+                        mode: RemoteMode::Steady,
+                        generation,
+                    })
+                    .map_err(state)?;
+                transaction.commit().map_err(state)?;
+            }
+            let remote_view =
+                remote_observation(self.root_link().clone(), &mirror_nodes).map_err(state)?;
+            self.mirror = mirror_nodes
+                .into_iter()
+                .map(|node| (node.link.clone(), node))
+                .collect();
+            let check = |observed: &Observed| {
+                check_roots(
+                    &self.settings.local_root_record,
+                    &observed.root,
+                    &observed.observation,
+                    &self.settings.remote_root,
+                    &listing.root,
+                    &synced,
+                )
+            };
+            if let Err(problem) = check(&observed) {
+                return Ok(Outcome::Stopped(problem));
+            }
+            let now = clock.now();
+            let label = ConflictLabel {
+                device: self.settings.device.clone(),
+                time: now.local,
+            };
+            let mut plan = reconcile(&synced, &observed.observation, &remote_view, &label);
+            // Hash what the decisions need, then decide again before acting.
+            if !plan.hash_requests.is_empty() {
+                let Some(rescanned) = self.scan(&synced, &plan.hash_requests, verify)? else {
+                    return Ok(Outcome::Incomplete);
+                };
+                if let Err(problem) = check(&rescanned) {
+                    return Ok(Outcome::Stopped(problem));
+                }
+                observed = rescanned;
+                plan = reconcile(&synced, &observed.observation, &remote_view, &label);
+            }
+            let paths = entry_paths(&observed.observation);
+            for (entry, reason) in &observed.unreadable {
+                let path = shown(paths.get(entry.0).cloned().flatten());
+                self.problem(Problem::Unreadable {
+                    path,
+                    reason: reason.clone(),
+                });
+            }
+            requests.clone_from(&plan.hash_requests);
+            let guarded = hold_deletions(plan, &synced, RemoteMode::Steady, options.deletions);
+            let mut cycle = Cycle {
+                observation: &observed.observation,
+                paths,
+                label,
+                now,
+                generation,
+                created: HashMap::new(),
+            };
+            let (progress, blocked) = self.execute(&guarded.plan.actions, &mut cycle)?;
+            if !progress && requests.is_empty() {
+                return Ok(match guarded.mass_deletion {
+                    Some(mass) => Outcome::WaitingForConfirmation(mass),
+                    None if blocked > 0 || !guarded.held.is_empty() => Outcome::Incomplete,
+                    None => Outcome::UpToDate,
+                });
+            }
+        }
+        self.problem(Problem::NotSettled);
+        Ok(Outcome::Incomplete)
+    }
+}
+
+/// Runs cycles (observe both sides, reconcile, run the plan) until one has nothing left to do,
+/// at most [`MAX_CYCLES`]. [`recover`] runs first, once per process, and gives `recovery`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's ports and its outside world, each passed explicitly"
+)]
+pub fn sync_once<L: LocalFs, R: RemoteDrive>(
+    db: &mut StateDb,
+    settings: &Settings,
+    local: &mut L,
+    remote: &mut R,
+    options: SyncOptions,
+    recovery: &Recovery,
+    clock: &mut dyn Clock,
+    interrupt: &mut dyn Interrupt,
+    report: &mut dyn FnMut(Report),
+) -> Result<Outcome, SyncError> {
+    let mut runner = Runner {
+        db,
+        settings,
+        local,
+        remote,
+        interrupt,
+        report,
+        rows: HashMap::new(),
+        mirror: HashMap::new(),
+        replans: HashMap::new(),
+        exhausted: HashSet::new(),
+        reported: HashSet::new(),
+    };
+    runner
+        .run(options, recovery, clock)
+        .map_err(SyncError::from)
+}
+
+/// Why an effect did not happen.
+enum Effecting {
+    Replan(String),
+    Failed(String),
+    SignedOut,
+}
+
+/// A row an action writes.
+enum RowWrite {
+    New {
+        parent: SyncedParent,
+        name: NodeName,
+        link: LinkId,
+        kind: SyncedKind,
+    },
+    Replace(SyncedNode),
+}
+
+/// What step 3 of § 9 writes for one action, in one transaction.
+#[derive(Default)]
+struct Writes {
+    row: Option<RowWrite>,
+    /// Rows gone from both sides, with their mirror lines.
+    forgets: Vec<SyncedId>,
+    audit: Option<AuditEntry>,
+    mirror: Option<MirrorNode>,
+}
+
+/// The reason given when an action needs a folder an earlier action did not create.
+const NOT_THERE_YET: &str = "its folder is not in Proton Drive yet";
+
+/// The row of a file whose local version pdrive renamed away as a conflict copy.
+fn set_aside_row(row: SyncedNode) -> SyncedNode {
+    match row.kind {
+        SyncedKind::File(file) => SyncedNode {
+            kind: SyncedKind::File(SyncedFile {
+                local: LocalFileBinding::SetAside,
+                ..file
+            }),
+            ..row
+        },
+        SyncedKind::Folder { .. } => row,
+    }
+}
+
+// =============================================================================================
+// Startup (ARCHITECTURE § 9)
+// =============================================================================================
+
+/// What the startup leaves to the first cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// The local places the intents of an interrupted run touched: hashed by the first scan,
+    /// so that an effect done but not recorded is recognized (a download published, a file
+    /// renamed) instead of being taken for a new file (ARCHITECTURE § 9).
+    pub verify: Vec<LocalPath>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecoverError {
+    #[error("state database: {0}")]
+    State(String),
+    #[error("local folder: {0}")]
+    Local(String),
+    /// A scan was needed to settle a conflict copy and the folder kept changing.
+    #[error("{0}")]
+    KeptChanging(String),
+}
+
+/// Before any cycle: `.pdrive/tmp/` emptied (its leftovers to the XDG trash, each with an audit
+/// line), old audit lines pruned, and the journal settled. A conflict copy whose rename happened
+/// but was not recorded records its set-aside row now — otherwise the engine would see the copy
+/// as the synced file moved and edited, and copy it again — and its audit line; every other
+/// intent is closed: the next cycle observes both sides entirely.
+pub fn recover<L: LocalFs>(
+    db: &mut StateDb,
+    local: &mut L,
+    now: Now,
+    report: &mut dyn FnMut(Report),
+) -> Result<Recovery, RecoverError> {
+    let failed = |error: &dyn fmt::Display| RecoverError::State(error.to_string());
+    let cleanup = local
+        .clean_temporaries(now.local)
+        .map_err(|error| RecoverError::Local(error.to_string()))?;
+    let intents = db.load_intents().map_err(|error| failed(&error))?;
+    let copies: Vec<&ConflictCopyIntent> = intents
+        .iter()
+        .filter_map(|recorded| match &recorded.intent.kind {
+            IntentKind::RenameLocalToConflictCopy(copy) if copy.sets_aside.is_some() => Some(copy),
+            _ => None,
+        })
+        .collect();
+    // The row to set aside, the copy, and where the row's file was (the audit's subject).
+    let mut set_aside: Vec<(SyncedNode, &ConflictCopyIntent, String)> = Vec::new();
+    if !copies.is_empty() {
+        let synced = db.load_synced().map_err(|error| failed(&error))?;
+        let rows: HashMap<SyncedId, SyncedNode> = synced
+            .nodes()
+            .iter()
+            .map(|node| (node.id, node.clone()))
+            .collect();
+        let scan = match local.scan(&HashPolicy::default()) {
+            Ok(scan) => scan,
+            Err(error @ ScanError::KeptChanging { .. }) => {
+                return Err(RecoverError::KeptChanging(error.to_string()));
+            }
+            Err(error) => return Err(RecoverError::Local(error.to_string())),
+        };
+        let paths = entry_paths(&scan.observation);
+        for copy in copies {
+            let found = scan
+                .observation
+                .entries()
+                .iter()
+                .zip(&paths)
+                .any(|(entry, path)| {
+                    path.as_ref() == Some(&copy.copy) && entry.identity == copy.identity
+                });
+            let row = copy.sets_aside.and_then(|id| synced.get(id));
+            if let (true, Some(row)) = (found, row)
+                && matches!(
+                    row.kind,
+                    SyncedKind::File(SyncedFile {
+                        local: LocalFileBinding::Bound(state),
+                        ..
+                    }) if state.identity == copy.identity
+                )
+            {
+                set_aside.push((row.clone(), copy, shown(row_path(&rows, row.id))));
+            }
+        }
+    }
+    let transaction = db.begin().map_err(|error| failed(&error))?;
+    for leftover in &cleanup.trashed {
+        let name = leftover.temporary.to_string_lossy().into_owned();
+        transaction
+            .record_audit(&AuditEntry {
+                at: now.unix,
+                subject: PathBuf::from(".pdrive/tmp").join(&leftover.temporary),
+                event: AuditEvent::TrashedLocally {
+                    trashed_as: leftover.trashed.trashed_as.clone(),
+                },
+                cause: AuditCause::LeftByInterruptedReplacement,
+            })
+            .map_err(|error| failed(&error))?;
+        report(Report::Done(Effect::LeftoverTrashed {
+            temporary: name,
+            trashed_as: leftover.trashed.trashed_as.clone(),
+        }));
+    }
+    for (row, copy, original) in &set_aside {
+        transaction
+            .replace_synced(&set_aside_row(row.clone()))
+            .map_err(|error| failed(&error))?;
+        transaction
+            .record_audit(&AuditEntry {
+                at: now.unix,
+                subject: PathBuf::from(original),
+                event: AuditEvent::ConflictCopy {
+                    copy: copy.copy.clone(),
+                },
+                cause: AuditCause::EditConflict,
+            })
+            .map_err(|error| failed(&error))?;
+    }
+    for recorded in &intents {
+        transaction
+            .close_intent(recorded.id)
+            .map_err(|error| failed(&error))?;
+    }
+    transaction
+        .prune_audit(UnixSeconds(
+            now.unix.0.saturating_sub(AUDIT_RETENTION_SECONDS),
+        ))
+        .map_err(|error| failed(&error))?;
+    transaction.commit().map_err(|error| failed(&error))?;
+    for stuck in cleanup.stuck {
+        report(Report::Problem(Problem::StuckLeftover {
+            temporary: stuck.temporary.to_string_lossy().into_owned(),
+            reason: stuck.reason,
+        }));
+    }
+    let mut verify: Vec<LocalPath> = intents
+        .into_iter()
+        .flat_map(|recorded| recorded.intent.local)
+        .collect();
+    verify.sort_by_key(ToString::to_string);
+    verify.dedup();
+    Ok(Recovery { verify })
+}
