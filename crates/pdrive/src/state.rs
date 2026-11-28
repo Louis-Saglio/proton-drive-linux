@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -152,6 +152,21 @@ CREATE TABLE intent_remote (
     link_id TEXT NOT NULL,
     PRIMARY KEY (intent_id, position)
 ) STRICT, WITHOUT ROWID;
+
+-- One line per destructive or conflict effect, kept 90 days. Paths are bytes: a leftover of
+-- .pdrive/tmp may have a name that is not UTF-8.
+CREATE TABLE audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('trashed_locally', 'trashed_remotely', 'conflict_copy')),
+    subject BLOB NOT NULL CHECK (length(subject) > 0),
+    destination BLOB,
+    cause TEXT NOT NULL CHECK (cause IN (
+        'deleted_remotely', 'deleted_locally', 'edit_conflict', 'edited_during_download',
+        'left_by_interrupted_replacement')),
+    CHECK ((event = 'trashed_remotely') = (destination IS NULL))
+) STRICT;
+CREATE INDEX audit_at ON audit (at);
 ";
 
 // =============================================================================================
@@ -1850,6 +1865,203 @@ impl StateDb {
             });
         }
         Ok(intents)
+    }
+}
+
+// =============================================================================================
+// audit: one line per destructive or conflict effect (ARCHITECTURE § 5, § 8.3)
+// =============================================================================================
+
+/// How long audit lines are kept: 90 days.
+pub const AUDIT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
+
+/// Seconds since the Unix epoch (UTC), as the audit dates its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnixSeconds(pub i64);
+
+/// What happened to the subject of an audit line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditEvent {
+    /// Moved to the XDG trash, where it is now.
+    TrashedLocally { trashed_as: PathBuf },
+    /// Moved to Proton's trash.
+    TrashedRemotely,
+    /// Renamed out of the way as a conflict copy.
+    ConflictCopy { copy: LocalPath },
+}
+
+/// Why it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditCause {
+    /// Deleted on Proton: the local copy goes to the XDG trash.
+    DeletedRemotely,
+    /// Deleted here: the remote node goes to Proton's trash.
+    DeletedLocally,
+    /// Edited on both sides (or created under the same name): the plan's conflict copy.
+    EditConflict,
+    /// Edited here while its new remote version was downloading: the exchanged-out version.
+    EditedDuringDownload,
+    /// Found in `.pdrive/tmp/` at startup, exchanged out by a replacement that stopped halfway.
+    LeftByInterruptedReplacement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub at: UnixSeconds,
+    /// Relative to the local root: where the node was (`.pdrive/tmp/…` for a leftover).
+    pub subject: PathBuf,
+    pub event: AuditEvent,
+    pub cause: AuditCause,
+}
+
+fn stored_audit_cause(cause: AuditCause) -> &'static str {
+    match cause {
+        AuditCause::DeletedRemotely => "deleted_remotely",
+        AuditCause::DeletedLocally => "deleted_locally",
+        AuditCause::EditConflict => "edit_conflict",
+        AuditCause::EditedDuringDownload => "edited_during_download",
+        AuditCause::LeftByInterruptedReplacement => "left_by_interrupted_replacement",
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordAuditError {
+    #[error("the audit line has no subject")]
+    NoSubject,
+    #[error("cannot record an audit line: {0}")]
+    Write(#[source] rusqlite::Error),
+}
+
+impl StateTransaction<'_> {
+    /// In the transaction that closes the effect's intent.
+    pub fn record_audit(&self, entry: &AuditEntry) -> Result<(), RecordAuditError> {
+        let subject = entry.subject.as_os_str().as_bytes();
+        if subject.is_empty() {
+            return Err(RecordAuditError::NoSubject);
+        }
+        let (event, destination): (&str, Option<Vec<u8>>) = match &entry.event {
+            AuditEvent::TrashedLocally { trashed_as } => (
+                "trashed_locally",
+                Some(trashed_as.as_os_str().as_bytes().to_vec()),
+            ),
+            AuditEvent::TrashedRemotely => ("trashed_remotely", None),
+            AuditEvent::ConflictCopy { copy } => {
+                ("conflict_copy", Some(stored_path(copy).into_bytes()))
+            }
+        };
+        self.transaction
+            .execute(
+                "INSERT INTO audit (at, event, subject, destination, cause)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    entry.at.0,
+                    event,
+                    subject,
+                    destination,
+                    stored_audit_cause(entry.cause)
+                ],
+            )
+            .map(|_| ())
+            .map_err(RecordAuditError::Write)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot prune the audit lines: {0}")]
+pub struct PruneAuditError(#[source] rusqlite::Error);
+
+impl StateTransaction<'_> {
+    /// Deletes the lines older than `before` (now minus [`AUDIT_RETENTION_SECONDS`]); returns
+    /// how many.
+    pub fn prune_audit(&self, before: UnixSeconds) -> Result<usize, PruneAuditError> {
+        self.transaction
+            .execute("DELETE FROM audit WHERE at < ?1", params![before.0])
+            .map_err(PruneAuditError)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidAuditRow {
+    #[error(transparent)]
+    Path(#[from] InvalidStoredPath),
+    #[error("its columns do not describe an audit line")]
+    Shape,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadAuditError {
+    #[error("cannot read the audit lines: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("audit line {id} is invalid: {problem}")]
+    Row {
+        id: i64,
+        #[source]
+        problem: InvalidAuditRow,
+    },
+}
+
+/// One row of `audit`, as stored.
+struct StoredAudit {
+    at: i64,
+    event: String,
+    subject: Vec<u8>,
+    destination: Option<Vec<u8>>,
+    cause: String,
+}
+
+fn loaded_audit(stored: StoredAudit) -> Result<AuditEntry, InvalidAuditRow> {
+    let event = match (stored.event.as_str(), stored.destination) {
+        ("trashed_locally", Some(destination)) => AuditEvent::TrashedLocally {
+            trashed_as: PathBuf::from(std::ffi::OsString::from_vec(destination)),
+        },
+        ("trashed_remotely", None) => AuditEvent::TrashedRemotely,
+        ("conflict_copy", Some(destination)) => AuditEvent::ConflictCopy {
+            copy: loaded_path(String::from_utf8(destination).map_err(|_| InvalidAuditRow::Shape)?)?,
+        },
+        _ => return Err(InvalidAuditRow::Shape),
+    };
+    let cause = match stored.cause.as_str() {
+        "deleted_remotely" => AuditCause::DeletedRemotely,
+        "deleted_locally" => AuditCause::DeletedLocally,
+        "edit_conflict" => AuditCause::EditConflict,
+        "edited_during_download" => AuditCause::EditedDuringDownload,
+        "left_by_interrupted_replacement" => AuditCause::LeftByInterruptedReplacement,
+        _ => return Err(InvalidAuditRow::Shape),
+    };
+    Ok(AuditEntry {
+        at: UnixSeconds(stored.at),
+        subject: PathBuf::from(std::ffi::OsString::from_vec(stored.subject)),
+        event,
+        cause,
+    })
+}
+
+impl StateDb {
+    /// Every audit line, oldest first.
+    pub fn load_audit(&self) -> Result<Vec<AuditEntry>, LoadAuditError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, at, event, subject, destination, cause FROM audit ORDER BY id")
+            .map_err(LoadAuditError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    StoredAudit {
+                        at: row.get(1)?,
+                        event: row.get(2)?,
+                        subject: row.get(3)?,
+                        destination: row.get(4)?,
+                        cause: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(LoadAuditError::Read)?;
+        rows.map(|row| {
+            let (id, stored) = row.map_err(LoadAuditError::Read)?;
+            loaded_audit(stored).map_err(|problem| LoadAuditError::Row { id, problem })
+        })
+        .collect()
     }
 }
 

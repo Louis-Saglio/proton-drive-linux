@@ -124,6 +124,38 @@ impl ConflictTime {
             Err(InvalidConflictTime)
         }
     }
+
+    // The same civil time dates the entries of the XDG trash (`DeletionDate`, local time too).
+
+    #[must_use]
+    pub fn year(self) -> u16 {
+        self.year
+    }
+
+    #[must_use]
+    pub fn month(self) -> u8 {
+        self.month
+    }
+
+    #[must_use]
+    pub fn day(self) -> u8 {
+        self.day
+    }
+
+    #[must_use]
+    pub fn hour(self) -> u8 {
+        self.hour
+    }
+
+    #[must_use]
+    pub fn minute(self) -> u8 {
+        self.minute
+    }
+
+    #[must_use]
+    pub fn second(self) -> u8 {
+        self.second
+    }
 }
 
 /// Who and when, for every conflict copy of one reconciliation.

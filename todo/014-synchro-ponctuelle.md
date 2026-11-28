@@ -99,4 +99,43 @@ distant configuré, dans les deux sens, avec conflits, corbeilles, garde-fous et
   Un nœud relu par ID et trouvé à la corbeille reste dans le miroir avec
   `MirrorPresence::Gone(RemoteGone::Trashed)` tant qu'une ligne `synced` le nomme (c'est la preuve
   de suppression du moteur) ; sa ligne de miroir s'efface quand la ligne `synced` est oubliée.
-- La table `retry` n'existe pas encore : l'ajouter (et incrémenter `SCHEMA_VERSION`).
+- La table `retry` n'existe pas encore : l'ajouter (et incrémenter `SCHEMA_VERSION`, à 3 : la 2
+  a ajouté `audit`).
+
+## Hérité du ticket 013
+
+- Port local : `pdrive::local::LocalFs` ; disque `local::fs::DiskFs::open(racine absolue,
+  data_home)` avec `data_home = local::trash::data_home(XDG_DATA_HOME, HOME)?` (à lire dans
+  `main.rs` et passer par `Environment`, comme `XDG_STATE_HOME`) ; mémoire
+  `local::memory::MemoryFs::new()` (aides : `create_folder`, `write_file`,
+  `save_file_atomically`, `create_symlink`, `remove`, `rename`, `read`, `file_state`, `tree`,
+  `trashed`, `temporaries`, `put_temporary`, `interfere_before_next_effect`, `fail_next_effect`).
+  L'observation locale passe par le port : `fs.scan(&HashPolicy::new(&synced, &requêtes))`
+  (le `DiskFs` appelle `local::scan::scan`).
+- Correspondance des actions du plan :
+  - `Download` : `create_temp` → téléchargement vérifié dans le temporaire (`Temp: Write`) →
+    `publish_new(temp, destination)` → la ligne reçoit **l'état rendu** (lu avant le renommage),
+    jamais un `stat` après coup. Téléchargement en échec : `discard_temp`. `Taken` → replanifier
+    (le cycle suivant voit un conflit de création).
+  - `DownloadRevision` : `replace(temp, destination, &expected, &label)` → ligne avec
+    `Replaced::state` ; `PreviousVersion::KeptAsConflictCopy` → ligne `audit` (`ConflictCopy`,
+    `EditedDuringDownload`) — la copie est un nouveau fichier local que le cycle suivant envoie ;
+    `Trashed` → `audit` (`TrashedLocally`, `EditedDuringDownload`) ; `LeftInTemporaries` → le
+    signaler (le nettoyage du démarrage le mettra à la corbeille). `TargetChanged` → replanifier.
+  - `CreateLocalFolder` : `create_dir` → identité pour la ligne.
+  - `MoveLocal` : `move_node(from, to, &expected)`.
+  - `RenameLocalToConflictCopy` : `rename_to_conflict_copy(from, to, &expected)` (le nom choisi
+    par le plan ; `Taken` → replanifier, jamais un autre nom : l'intention a enregistré celui-là)
+    puis `audit` (`ConflictCopy`, `EditConflict`).
+  - `TrashLocal` : `TrashExpectation::for_action(&expected, &path, &observation_du_plan)` ;
+    `None` → ne pas mettre à la corbeille (replanifier) ; sinon `trash(path, &attente, maintenant)`
+    → `audit` (`TrashedLocally { trashed_as }`, `DeletedRemotely`) puis oubli des lignes
+    `forgets`, même transaction que la clôture de l'intention. `NoTrash` → l'élément reste, erreur
+    signalée (`status`), jamais de suppression.
+  - `TrashRemote` réussi → `audit` (`TrashedRemotely`, `DeletedLocally`).
+- Démarrage : `clean_temporaries(maintenant)` **avant** tout cycle ; chaque `TrashedLeftover` →
+  `audit` (`TrashedLocally`, `LeftByInterruptedReplacement`, sujet `.pdrive/tmp/<nom>`) ; les
+  `stuck` sont signalés. Purge `prune_audit(maintenant − AUDIT_RETENTION_SECONDS)` au démarrage.
+- Heure locale : le port prend un `ConflictTime` (date civile locale) pour `DeletionDate` et pour
+  l'étiquette des copies ; la décision TZif ou UTC (héritée du ticket 010) vaut pour les deux.
+  L'`audit` est daté en secondes Unix (`state::UnixSeconds`).

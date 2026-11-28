@@ -1,15 +1,452 @@
-//! The local side: the scan of the synced folder ([`scan`]), and the files written by the
-//! commands — a download goes to a part file beside its target, and takes the target's name only
-//! once it has verified, never over a file that exists (ARCHITECTURE § 8.2).
+//! The local side: the scan of the synced folder ([`scan`]), the effects of the plan's local
+//! actions behind the [`LocalFs`] port ([`fs::DiskFs`] on the disk, [`memory::MemoryFs`] for the
+//! orchestrator's tests), the XDG trash ([`trash`]), and the part file of `pdrive get`.
+//!
+//! What the port guarantees, whatever the implementation (ARCHITECTURE § 8):
+//! - **nothing is ever replaced nor deleted**: a name is taken only if free
+//!   (`renameat2(RENAME_NOREPLACE)`, `mkdirat`), a file is replaced only by an exchange
+//!   (`RENAME_EXCHANGE`) whose outgoing version is checked afterwards, what goes away goes to the
+//!   XDG trash. The only removals are of pdrive's own files in `.pdrive/tmp/`: a download not
+//!   published, or a version that left by exchange and was exactly the synced one (which Proton
+//!   keeps in the file's history);
+//! - **preconditions checked just before the effect**: identity and signature of what an action
+//!   moves or trashes, whole content of a folder sent to the trash;
+//! - **paths resolved by descriptors**, from the root, never through a symbolic link nor into
+//!   another file system;
+//! - **durable**: the content of a file before its name, every folder touched by a rename
+//!   (`fsync`).
 
+pub mod fs;
+pub mod memory;
 pub mod scan;
+pub mod trash;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use pdrive_engine::{
+    ConflictLabel, ConflictTime, LocalEntryKind, LocalExpectation, LocalFileState, LocalIdentity,
+    LocalName, LocalObservation, LocalPath, NodeName, RESERVED_ROOT_NAME,
+};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+use scan::{HashPolicy, LocalScan, ScanError};
+
+// =============================================================================================
+// The port
+// =============================================================================================
+
+/// pdrive's temporary folder, `.pdrive/tmp/`: on the root's file system, so that a download
+/// takes its name by a rename; 0700.
+pub const TEMPORARY_FOLDER: &str = "tmp";
+
+/// A download being written: removed by the startup cleanup (the remote still has it).
+pub(crate) const PARTIAL_PREFIX: &str = "part-";
+
+/// A download about to be exchanged with its target; after the exchange, the version that left.
+/// Never removed by the startup cleanup: it goes to the XDG trash. Followed by 16 hexadecimal
+/// digits, `-` and the target's name, which the trash entry takes.
+pub(crate) const SWAP_PREFIX: &str = "swap-";
+
+/// The target's name in a swap file's name, for its trash entry.
+pub(crate) fn swapped_name(temporary: &str) -> Option<&str> {
+    let rest = temporary.strip_prefix(SWAP_PREFIX)?;
+    let (random, name) = rest.split_at_checked(16)?;
+    let name = name.strip_prefix('-')?;
+    (random.bytes().all(|byte| byte.is_ascii_hexdigit()) && !name.is_empty()).then_some(name)
+}
+
+/// An entry below a folder about to be trashed, as the scan saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotEntry {
+    Folder(LocalIdentity),
+    File(LocalFileState),
+    /// A link, a FIFO, a mount point…: never followed, its identity suffices.
+    Other(LocalIdentity),
+}
+
+/// What a folder held when it was scanned: the engine only carries the folder's identity, and
+/// a folder that received or changed anything since must not go to the trash on the strength of
+/// an older observation (ticket 010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSnapshot {
+    identity: LocalIdentity,
+    /// By path relative to the folder.
+    entries: BTreeMap<Vec<NodeName>, SnapshotEntry>,
+}
+
+impl FolderSnapshot {
+    pub(crate) fn new(
+        identity: LocalIdentity,
+        entries: BTreeMap<Vec<NodeName>, SnapshotEntry>,
+    ) -> Self {
+        Self { identity, entries }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> LocalIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &BTreeMap<Vec<NodeName>, SnapshotEntry> {
+        &self.entries
+    }
+}
+
+/// What a node must still be, just before it goes to the trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashExpectation {
+    File(LocalFileState),
+    Folder(FolderSnapshot),
+}
+
+impl TrashExpectation {
+    /// Pure: from a `TrashLocal` action's expectation and the observation the plan came from.
+    /// `None` when the observation does not show that node, or holds below it something a
+    /// snapshot cannot pin down (a name that is not UTF-8, a folder that could not be read): the
+    /// trash is then refused, never done on a guess.
+    #[must_use]
+    pub fn for_action(
+        expected: &LocalExpectation,
+        path: &LocalPath,
+        observation: &LocalObservation,
+    ) -> Option<Self> {
+        let identity = match expected {
+            LocalExpectation::File(state) => return Some(Self::File(*state)),
+            LocalExpectation::Folder(identity) => *identity,
+        };
+        // Paths of every entry, parents first (the observation's order).
+        let entries = observation.entries();
+        let mut paths: Vec<Option<Vec<NodeName>>> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let parent = match entry.parent {
+                None => Some(Vec::new()),
+                Some(parent) => paths.get(parent.0).cloned().flatten(),
+            };
+            let path = match (&entry.name, parent) {
+                (LocalName::Valid(name), Some(mut parent)) => {
+                    parent.push(name.clone());
+                    Some(parent)
+                }
+                _ => None,
+            };
+            paths.push(path);
+        }
+        let wanted = path.components();
+        let (folder, _) = entries.iter().zip(&paths).find(|(entry, entry_path)| {
+            entry_path.as_deref() == Some(wanted) && matches!(entry.kind, LocalEntryKind::Folder(_))
+        })?;
+        if folder.identity != identity
+            || folder.kind != LocalEntryKind::Folder(pdrive_engine::Completeness::Complete)
+        {
+            return None;
+        }
+        // Below the folder: every entry whose ancestors lead to it. An entry without a path
+        // (below a name that is not UTF-8) is found through its parent chain.
+        let mut below = vec![false; entries.len()];
+        let mut snapshot = BTreeMap::new();
+        for (index, (entry, entry_path)) in entries.iter().zip(&paths).enumerate() {
+            let inside = match entry.parent {
+                None => false,
+                Some(parent) => {
+                    below.get(parent.0).copied().unwrap_or(false)
+                        || paths.get(parent.0).and_then(Option::as_deref) == Some(wanted)
+                }
+            };
+            if !inside {
+                continue;
+            }
+            if let Some(flag) = below.get_mut(index) {
+                *flag = true;
+            }
+            let relative = entry_path.as_ref()?.get(wanted.len()..)?.to_vec();
+            let recorded = match &entry.kind {
+                LocalEntryKind::Folder(pdrive_engine::Completeness::Complete) => {
+                    SnapshotEntry::Folder(entry.identity)
+                }
+                LocalEntryKind::Folder(pdrive_engine::Completeness::Unknown(_)) => return None,
+                LocalEntryKind::File(file) => SnapshotEntry::File(LocalFileState {
+                    identity: entry.identity,
+                    signature: file.signature,
+                }),
+                LocalEntryKind::Unsupported(_) => SnapshotEntry::Other(entry.identity),
+            };
+            snapshot.insert(relative, recorded);
+        }
+        Some(Self::Folder(FolderSnapshot::new(identity, snapshot)))
+    }
+}
+
+/// Where a node went in the XDG trash: `…/Trash/files/<name>` (its `.trashinfo` beside, in
+/// `info/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trashed {
+    pub trashed_as: PathBuf,
+}
+
+/// What became of the version a replacement exchanged out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousVersion {
+    /// It was exactly the synced version, which Proton keeps in the file's history: removed.
+    Removed,
+    /// It was edited meanwhile: kept beside the file under a conflict-copy name.
+    KeptAsConflictCopy {
+        copy: LocalPath,
+        identity: LocalIdentity,
+    },
+    /// It was edited meanwhile and no conflict copy could be made: in the XDG trash.
+    Trashed(Trashed),
+    /// Neither could be done (or the removal failed): left in `.pdrive/tmp/`, where the next
+    /// startup cleanup sends it to the XDG trash.
+    LeftInTemporaries,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// The new file as written, before it took the name: an edit made right after the exchange
+    /// differs from it, and is seen as an edit.
+    pub state: LocalFileState,
+    pub previous: PreviousVersion,
+}
+
+/// A leftover of `.pdrive/tmp/` sent to the XDG trash at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashedLeftover {
+    pub temporary: OsString,
+    pub trashed: Trashed,
+}
+
+/// A leftover that stays in `.pdrive/tmp/` (tried again at the next startup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckLeftover {
+    pub temporary: OsString,
+    pub reason: String,
+}
+
+/// What the startup cleanup of `.pdrive/tmp/` did (ARCHITECTURE § 9).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Cleanup {
+    /// Downloads that were never published: removed.
+    pub removed_partial: usize,
+    /// Versions exchanged out by an interrupted replacement, and anything pdrive does not know.
+    pub trashed: Vec<TrashedLeftover>,
+    pub stuck: Vec<StuckLeftover>,
+}
+
+/// Why a path cannot be reached from the root (internal to the implementations).
+#[derive(Debug)]
+pub(crate) enum Unreachable {
+    /// The path is in `.pdrive/`, pdrive's own folder: never the object of an action.
+    Reserved,
+    /// A folder on the way is missing, a link, not a folder, or on another file system.
+    ParentChanged,
+    Io(std::io::Error),
+}
+
+/// Whether `path` is in `.pdrive/` at the root.
+pub(crate) fn is_reserved(path: &LocalPath) -> bool {
+    path.components()
+        .first()
+        .is_some_and(|first| first.as_str() == RESERVED_ROOT_NAME)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateTempError {
+    #[error("cannot create a temporary file in .pdrive/tmp: {0}")]
+    Io(#[source] std::io::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PublishNewError {
+    /// Something took the name meanwhile: left untouched (the next cycle sees a conflict).
+    #[error("{0} appeared meanwhile; it was left untouched")]
+    Taken(LocalPath),
+    #[error("the folder of {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot write {path}: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    /// Gone, or no longer a file: nothing was exchanged.
+    #[error("{0} is no longer the file to replace")]
+    TargetChanged(LocalPath),
+    #[error("the folder of {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot replace {path}: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RenameToConflictCopyError {
+    #[error("{0} is no longer as it was scanned")]
+    SourceChanged(LocalPath),
+    #[error("{0} appeared meanwhile; it was left untouched")]
+    Taken(LocalPath),
+    #[error("a folder on the way to {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot rename {path} to a conflict copy: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateDirError {
+    #[error("{0} appeared meanwhile; it was left untouched")]
+    Taken(LocalPath),
+    #[error("the folder of {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot create the folder {path}: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MoveError {
+    #[error("{0} is no longer as it was scanned")]
+    SourceChanged(LocalPath),
+    #[error("{0} appeared meanwhile; it was left untouched")]
+    Taken(LocalPath),
+    #[error("a folder on the way to {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    #[error("cannot move {path}: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TrashError {
+    /// Not as scanned (for a folder: its content either): left where it is.
+    #[error("{0} changed since it was scanned; it was left where it is")]
+    Changed(LocalPath),
+    #[error("the folder of {0} is not as planned (missing, moved or a link)")]
+    ParentChanged(LocalPath),
+    #[error("{0} is in pdrive's own folder")]
+    Reserved(LocalPath),
+    /// No trash can receive it: it stays where it is (never deleted instead).
+    #[error("no trash can receive {path}: {reason}")]
+    NoTrash { path: LocalPath, reason: String },
+    #[error("cannot move {path} to the trash: {source}")]
+    Io {
+        path: LocalPath,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CleanTemporariesError {
+    #[error("cannot list .pdrive/tmp: {0}")]
+    Io(#[source] std::io::Error),
+}
+
+/// The local side of the sync, as the orchestrator acts on it (ARCHITECTURE § 3, § 8). Each
+/// effect checks its precondition just before acting; a failed precondition is an error the
+/// orchestrator treats as "replan", never as a reason to force.
+pub trait LocalFs {
+    /// A file in `.pdrive/tmp/` that a download is written to.
+    type Temp: Write;
+
+    /// The local folder as it is now.
+    fn scan(&self, policy: &HashPolicy) -> Result<LocalScan, ScanError>;
+
+    /// A new, empty file in `.pdrive/tmp/`.
+    fn create_temp(&mut self) -> Result<Self::Temp, CreateTempError>;
+
+    /// Removes a temporary file that will not be published (a download that failed to
+    /// verify). Best effort: a leftover is removed by the next startup cleanup.
+    fn discard_temp(&mut self, temp: Self::Temp);
+
+    /// Gives a verified download its name, which must be free: a file that took it meanwhile is
+    /// never replaced. Consumes the temporary file, published or removed.
+    fn publish_new(
+        &mut self,
+        temp: Self::Temp,
+        target: &LocalPath,
+    ) -> Result<LocalFileState, PublishNewError>;
+
+    /// Replaces the file at `target` by a verified download, by an exchange of the two names;
+    /// the version that left is then compared with `expected` (the synced one): equal, it is
+    /// removed; different (edited during the download), it is kept as a conflict copy named
+    /// with `label`. Consumes the temporary file.
+    fn replace(
+        &mut self,
+        temp: Self::Temp,
+        target: &LocalPath,
+        expected: &LocalFileState,
+        label: &ConflictLabel,
+    ) -> Result<Replaced, ReplaceError>;
+
+    /// Renames a local version out of the way, to the conflict-copy name the plan chose, which
+    /// must be free.
+    fn rename_to_conflict_copy(
+        &mut self,
+        from: &LocalPath,
+        to: &LocalPath,
+        expected: &LocalExpectation,
+    ) -> Result<(), RenameToConflictCopyError>;
+
+    /// Creates a folder at a free name.
+    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalIdentity, CreateDirError>;
+
+    /// Moves or renames a node, still as expected, to a free name.
+    fn move_node(
+        &mut self,
+        from: &LocalPath,
+        to: &LocalPath,
+        expected: &LocalExpectation,
+    ) -> Result<(), MoveError>;
+
+    /// Sends a node, still as expected (a folder with all its content), to the XDG trash,
+    /// dated `now` (local time).
+    fn trash(
+        &mut self,
+        path: &LocalPath,
+        expected: &TrashExpectation,
+        now: ConflictTime,
+    ) -> Result<Trashed, TrashError>;
+
+    /// At startup, before any sync: empties `.pdrive/tmp/`. Unpublished downloads are removed;
+    /// everything else (a version exchanged out by an interrupted replacement) goes to the XDG
+    /// trash, dated `now`.
+    fn clean_temporaries(&mut self, now: ConflictTime) -> Result<Cleanup, CleanTemporariesError>;
+}
+
+// =============================================================================================
+// `pdrive get`: the part file beside its target
+// =============================================================================================
 
 /// Suffix of the file a download is written to before it is verified.
 pub(crate) const PART_SUFFIX: &str = ".pdrive-part";
@@ -69,8 +506,14 @@ impl PartFile {
     /// failed removal is refused by the next download, never published.
     pub(crate) fn discard(self) {
         drop(self.file);
-        let _ = std::fs::remove_file(&self.path);
+        remove_part(&self.path);
     }
+}
+
+/// The only removal outside `.pdrive/tmp/`: the part file this process created (`O_EXCL`) and
+/// that holds an unverified or unpublished download, never anything of the user's.
+fn remove_part(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +544,7 @@ impl PartFile {
         if let Err(error) =
             renameat_with(CWD, &self.path, CWD, &self.target, RenameFlags::NOREPLACE)
         {
-            let _ = std::fs::remove_file(&self.path);
+            remove_part(&self.path);
             return Err(if error == rustix::io::Errno::EXIST {
                 PublishError::TargetExists(self.target)
             } else {
@@ -176,5 +619,17 @@ mod tests {
             std::fs::read(directory.path().join("a.bin.pdrive-part")).unwrap(),
             b"leftover"
         );
+    }
+
+    #[test]
+    fn the_target_name_is_read_back_from_a_swap_file_name() {
+        assert_eq!(
+            swapped_name("swap-0123456789abcdef-report.pdf"),
+            Some("report.pdf")
+        );
+        assert_eq!(swapped_name("swap-0123456789abcdef-"), None);
+        assert_eq!(swapped_name("swap-0123456789abcdeg-report.pdf"), None);
+        assert_eq!(swapped_name("swap-0123-report.pdf"), None);
+        assert_eq!(swapped_name("part-0123456789abcdef"), None);
     }
 }

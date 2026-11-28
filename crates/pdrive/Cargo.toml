@@ -25,8 +25,10 @@ getrandom = "0.4"
 clap = { version = "4", features = ["derive"] }
 # `renameat2(RENAME_NOREPLACE)` without `unsafe` on our side: a download is published under its
 # name only if nothing has taken that name meanwhile, atomically (the standard library's
-# `rename` replaces). Already in the tree through `tempfile`, same version.
-rustix = { version = "1", features = ["fs"] }
+# `rename` replaces); `RENAME_EXCHANGE` for a replacement, `openat`/`statx`/`unlinkat` relative to
+# a folder's descriptor. `process`: `getuid`, for the XDG trash of another file system
+# (`$topdir/.Trash-$uid`). Already in the tree through `tempfile`, same version.
+rustix = { version = "1", features = ["fs", "process"] }
 # A type of error per fallible function without writing `Display` by hand.
 thiserror = "2"
 

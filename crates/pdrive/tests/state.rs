@@ -5,13 +5,16 @@
 #![cfg(test)]
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pdrive::state::{
-    AbsentStrikes, ConflictCopyIntent, DATABASE_FILE, EventCursor, Generation, Intent, IntentKind,
-    MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence, OpenStateError, SCHEMA_VERSION,
-    Settings, StateDb, VolumeState, remote_observation,
+    AUDIT_RETENTION_SECONDS, AbsentStrikes, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent,
+    DATABASE_FILE, EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName,
+    MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, SCHEMA_VERSION, Settings,
+    StateDb, UnixSeconds, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::{
@@ -792,4 +795,103 @@ fn a_database_whose_pages_are_damaged_is_refused() {
     let error = StateDb::open(home.path()).unwrap_err();
     assert!(matches!(error, OpenStateError::Damaged { .. }), "{error}");
     assert_eq!(file_bytes(&database), bytes);
+}
+
+fn audit_entries() -> Vec<AuditEntry> {
+    vec![
+        AuditEntry {
+            at: UnixSeconds(1_800_000_000),
+            subject: PathBuf::from("docs/old.txt"),
+            event: AuditEvent::TrashedLocally {
+                trashed_as: PathBuf::from("/home/l/.local/share/Trash/files/old.txt"),
+            },
+            cause: AuditCause::DeletedRemotely,
+        },
+        AuditEntry {
+            at: UnixSeconds(1_800_000_100),
+            subject: PathBuf::from("gone.txt"),
+            event: AuditEvent::TrashedRemotely,
+            cause: AuditCause::DeletedLocally,
+        },
+        AuditEntry {
+            at: UnixSeconds(1_800_000_200),
+            subject: PathBuf::from("a.txt"),
+            event: AuditEvent::ConflictCopy {
+                copy: path(&["a (conflicted copy laptop 2026-11-28 143005).txt"]),
+            },
+            cause: AuditCause::EditedDuringDownload,
+        },
+        AuditEntry {
+            at: UnixSeconds(1_800_000_300),
+            subject: PathBuf::from("b.txt"),
+            event: AuditEvent::ConflictCopy {
+                copy: path(&["b (conflicted copy laptop 2026-11-28 143005).txt"]),
+            },
+            cause: AuditCause::EditConflict,
+        },
+        AuditEntry {
+            at: UnixSeconds(1_800_000_400),
+            // A leftover's name need not be UTF-8.
+            subject: PathBuf::from(OsStr::from_bytes(b".pdrive/tmp/\xff")),
+            event: AuditEvent::TrashedLocally {
+                trashed_as: PathBuf::from("/t/files/\u{fffd}"),
+            },
+            cause: AuditCause::LeftByInterruptedReplacement,
+        },
+    ]
+}
+
+#[test]
+fn audit_lines_round_trip_in_order_and_are_pruned_after_their_retention() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let transaction = state.begin().unwrap();
+    for entry in audit_entries() {
+        transaction.record_audit(&entry).unwrap();
+    }
+    transaction.commit().unwrap();
+    drop(state);
+    let mut state = StateDb::open(home.path()).unwrap();
+    assert_eq!(state.load_audit().unwrap(), audit_entries());
+
+    let transaction = state.begin().unwrap();
+    assert_eq!(
+        transaction.prune_audit(UnixSeconds(1_800_000_200)).unwrap(),
+        2
+    );
+    transaction.commit().unwrap();
+    assert_eq!(state.load_audit().unwrap(), audit_entries()[2..].to_vec());
+    assert_eq!(AUDIT_RETENTION_SECONDS, 90 * 86_400);
+
+    let transaction = state.begin().unwrap();
+    assert!(matches!(
+        transaction.record_audit(&AuditEntry {
+            subject: PathBuf::new(),
+            ..audit_entries()[0].clone()
+        }),
+        Err(RecordAuditError::NoSubject)
+    ));
+}
+
+#[test]
+fn the_database_refuses_audit_lines_of_no_known_shape() {
+    let home = tempfile::tempdir().unwrap();
+    drop(StateDb::open(home.path()).unwrap());
+    let raw = rusqlite::Connection::open(home.path().join(DATABASE_FILE)).unwrap();
+    for refused in [
+        // Proton's trash has no local destination.
+        "INSERT INTO audit (at, event, subject, destination, cause)
+         VALUES (1, 'trashed_remotely', x'61', x'62', 'deleted_locally')",
+        // The XDG trash always has one.
+        "INSERT INTO audit (at, event, subject, destination, cause)
+         VALUES (1, 'trashed_locally', x'61', NULL, 'deleted_remotely')",
+        "INSERT INTO audit (at, event, subject, destination, cause)
+         VALUES (1, 'deleted', x'61', NULL, 'deleted_locally')",
+        "INSERT INTO audit (at, event, subject, destination, cause)
+         VALUES (1, 'trashed_remotely', x'61', NULL, 'because')",
+        "INSERT INTO audit (at, event, subject, destination, cause)
+         VALUES (1, 'trashed_remotely', x'', NULL, 'deleted_locally')",
+    ] {
+        assert!(raw.execute(refused, []).is_err(), "{refused}");
+    }
 }

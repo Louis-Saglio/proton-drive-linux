@@ -27,16 +27,16 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use pdrive_engine::guards::{LocalRootState, RootMarker};
 use pdrive_engine::{
     Completeness, ContentSignature, FileSize, HardLinks, HashRequest, LocalEntry, LocalEntryId,
-    LocalEntryKind, LocalFile, LocalFileBinding, LocalIdentity, LocalName, LocalObservation,
-    LocalPath, ModificationTime, NodeName, RESERVED_ROOT_NAME, Sha1Digest, SyncedFile, SyncedKind,
-    SyncedTree, UnknownReason, UnsupportedKind,
+    LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalIdentity, LocalName,
+    LocalObservation, LocalPath, ModificationTime, NodeName, RESERVED_ROOT_NAME, Sha1Digest,
+    SyncedFile, SyncedKind, SyncedTree, UnknownReason, UnsupportedKind,
 };
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, Statx, StatxAttributes, StatxFlags, makedev,
@@ -64,24 +64,39 @@ const REQUIRED_STATX: StatxFlags = StatxFlags::TYPE
 
 /// A timestamp of `statx`, to the nanosecond.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Instant {
-    seconds: i64,
-    nanoseconds: u32,
+pub(crate) struct Instant {
+    pub(crate) seconds: i64,
+    pub(crate) nanoseconds: u32,
 }
 
 /// What the scan learns about one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Facts {
-    identity: LocalIdentity,
-    file_type: FileType,
-    links: u32,
-    size: u64,
-    modified: Instant,
-    changed: Instant,
-    mount_root: bool,
+pub(crate) struct Facts {
+    pub(crate) identity: LocalIdentity,
+    pub(crate) file_type: FileType,
+    pub(crate) links: u32,
+    pub(crate) size: u64,
+    pub(crate) modified: Instant,
+    pub(crate) changed: Instant,
+    pub(crate) mount_root: bool,
 }
 
-fn facts(stat: &Statx) -> Option<Facts> {
+impl Facts {
+    /// What a file is, as the engine and the actions' preconditions compare it.
+    pub(crate) fn file_state(&self) -> Option<LocalFileState> {
+        ModificationTime::new(self.modified.seconds, self.modified.nanoseconds)
+            .ok()
+            .map(|modified| LocalFileState {
+                identity: self.identity,
+                signature: ContentSignature {
+                    size: FileSize(self.size),
+                    modified,
+                },
+            })
+    }
+}
+
+pub(crate) fn facts(stat: &Statx) -> Option<Facts> {
     if !StatxFlags::from_bits_retain(stat.stx_mask).contains(REQUIRED_STATX) {
         return None;
     }
@@ -111,11 +126,11 @@ fn facts(stat: &Statx) -> Option<Facts> {
     })
 }
 
-fn statx_at(folder: &OwnedFd, name: &CStr) -> Result<Statx, Errno> {
+pub(crate) fn statx_at(folder: &OwnedFd, name: &CStr) -> Result<Statx, Errno> {
     statx(folder, name, AtFlags::SYMLINK_NOFOLLOW, REQUIRED_STATX)
 }
 
-fn statx_of(descriptor: &OwnedFd) -> Result<Statx, Errno> {
+pub(crate) fn statx_of(descriptor: impl AsFd) -> Result<Statx, Errno> {
     statx(descriptor, c"", AtFlags::EMPTY_PATH, REQUIRED_STATX)
 }
 
@@ -151,15 +166,15 @@ fn classify(facts: &Facts, root_device: u64) -> Option<Classified> {
 // =============================================================================================
 
 /// One entry of a folder, as listed.
-struct Child {
-    name: CString,
-    facts: Facts,
+pub(crate) struct Child {
+    pub(crate) name: CString,
+    pub(crate) facts: Facts,
 }
 
 /// A folder as it was when listed: if it is still so when the whole scan is done, its listing
 /// held all along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     identity: LocalIdentity,
     modified: Instant,
     changed: Instant,
@@ -176,7 +191,7 @@ impl Stamp {
 }
 
 /// Why a folder has no listing.
-enum ListingFailure {
+pub(crate) enum ListingFailure {
     /// It cannot be read (permissions, I/O, an entry the engine cannot hold): a lasting state,
     /// reported as `Unknown`.
     Unreadable(UnknownReason),
@@ -185,7 +200,7 @@ enum ListingFailure {
 }
 
 /// Reads a whole folder, consistently: see the module's documentation.
-fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListingFailure> {
+pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListingFailure> {
     let unreadable = |what: &str, error: Errno| {
         ListingFailure::Unreadable(UnknownReason(format!(
             "{what}: {}",
@@ -277,7 +292,7 @@ impl HashPolicy {
         }
     }
 
-    fn wants(
+    pub(crate) fn wants(
         &self,
         identity: LocalIdentity,
         signature: ContentSignature,
@@ -566,7 +581,7 @@ fn entries_of(
     Ok(listed)
 }
 
-fn open_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errno> {
     openat(
         parent,
         name,

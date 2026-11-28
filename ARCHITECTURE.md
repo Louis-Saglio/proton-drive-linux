@@ -583,9 +583,18 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
   ligne effacée entre-temps ne peut pas en désigner une autre). Device, inode et tailles (`u64`)
   sont stockés bit pour bit dans des entiers signés.
 - Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
-  `intent_local`, `intent_remote`). Les autres arrivent avec le ticket qui les remplit, en
-  incrémentant `SCHEMA_VERSION` : `audit` (013), `retry` (014), `remote_dirty` et `folder_scan`
-  (015), `exclusion` (019) — leur forme dépend de décisions de ces tickets.
+  `intent_local`, `intent_remote`), et `audit` au ticket 013 (`SCHEMA_VERSION` = 2). Les autres
+  arrivent avec le ticket qui les remplit, en incrémentant `SCHEMA_VERSION` : `retry` (014),
+  `remote_dirty` et `folder_scan` (015), `exclusion` (019) — leur forme dépend de décisions de
+  ces tickets.
+- `audit` (ticket 013) : `at` (secondes Unix), `event` (`trashed_locally` avec sa place dans la
+  corbeille XDG, `trashed_remotely`, `conflict_copy` avec le chemin de la copie), `subject` (le
+  chemin relatif à la racine, en octets : un reste de `.pdrive/tmp/` peut avoir un nom non
+  UTF-8), `destination`, `cause` (`deleted_remotely`, `deleted_locally`, `edit_conflict`,
+  `edited_during_download`, `left_by_interrupted_replacement`) ; la forme est vérifiée par la base
+  (une destination exactement pour les deux événements locaux). `record_audit` dans la
+  transaction qui clôt l'intention, `prune_audit(maintenant − AUDIT_RETENTION_SECONDS)` (90 jours),
+  `load_audit`.
 
 | Table | Contenu |
 | --- | --- |
@@ -921,7 +930,7 @@ suivant replanifie avec l'état réel.
 
 - Téléchargement dans `<racine>/.pdrive/tmp/` (même système de fichiers), `fsync`, vérification
   complète (taille, SHA-256 des blocs, signature du manifeste, SHA-1 du clair).
-- Posé au ticket 006 pour `pdrive get /distant <local>` (`pdrive/src/local.rs`, `PartFile`) : le
+- Posé au ticket 006 pour `pdrive get /distant <local>` (`pdrive/src/local/mod.rs`, `PartFile`) : le
   téléchargement s'écrit dans `<local>.pdrive-part`, créé en `O_EXCL` (un reste d'un essai
   interrompu est refusé, jamais réutilisé ni écrasé), supprimé à la moindre erreur ; s'il a
   vérifié : `fsync`, `renameat2(RENAME_NOREPLACE)` vers `<local>` (un fichier apparu entre-temps
@@ -937,6 +946,47 @@ suivant replanifie avec l'état réel.
   fenêtre « vérification puis remplacement » est ainsi fermée.
 - `fsync` du dossier après chaque renommage. Les copies de conflit sont créées avec `O_EXCL` /
   `RENAME_NOREPLACE`.
+- Posé au ticket 013 : le port `LocalFs` (`crates/pdrive/src/local/mod.rs`), son implémentation
+  disque `DiskFs` (`local/fs.rs`) et son double en mémoire `MemoryFs` (`local/memory.rs`), tenus
+  au même contrat par les mêmes scénarios (`tests/local_fs.rs`, chacun lancé sur les deux).
+  Méthodes : `scan`, `create_temp` / `discard_temp`, `publish_new`, `replace`,
+  `rename_to_conflict_copy`, `create_dir`, `move_node`, `trash`, `clean_temporaries`. Chemins
+  parcourus depuis le descripteur de la racine, dossier par dossier (`openat(O_NOFOLLOW |
+  O_DIRECTORY)`, même système de fichiers exigé, `.pdrive/` refusé) ; préconditions par `statx`
+  sans suivre les liens, juste avant l'effet ; un écart est une erreur typée (`SourceChanged`,
+  `Taken`, `ParentChanged`, `TargetChanged`, `Changed`) que l'orchestrateur traite en
+  « replanifier », jamais en « forcer ».
+  - Temporaires : `.pdrive/tmp/` (créé 0700 à l'ouverture, refusé si c'est un lien ou un autre
+    système de fichiers), `part-<16 hex>` créé `O_EXCL`, mode 0666 moins l'umask.
+  - `publish_new` : `fsync` du contenu, état du fichier lu **sur son descripteur avant** le
+    renommage (une édition juste après la publication diffère donc de ce que `synced`
+    enregistre : elle est vue), `renameat2(RENAME_NOREPLACE)`, `fsync` des deux dossiers.
+  - `replace` : la cible doit être un fichier régulier ; le temporaire est d'abord renommé
+    `swap-<16 hex>-<nom>` (`fsync`), puis échangé avec la cible (`RENAME_EXCHANGE`) : après un
+    crash, un `swap-` est toujours une version sortie (ou un téléchargement vérifié) et part à la
+    corbeille, un `part-` toujours un téléchargement et est supprimé. Ce qui est sorti est
+    comparé à l'attendu (fichier régulier, identité, taille, `mtime` à la nanoseconde) : égal →
+    supprimé (version présente dans l'historique Proton) ; différent (édition en place, ou
+    enregistrement atomique d'un éditeur = nouvel inode) → renommé en copie de conflit à côté
+    (`conflict_copy_name` avec l'étiquette fournie, noms du dossier relus, `RENAME_NOREPLACE`,
+    nom suivant si pris) ; à défaut, corbeille XDG ; à défaut, laissé dans `.pdrive/tmp/` pour le
+    nettoyage du démarrage. Le résultat (`PreviousVersion`) dit lequel, pour la ligne `audit`.
+  - Le dossier mis à la corbeille est revérifié **contenu compris** : `TrashExpectation::for_action`
+    (pur) fait, depuis l'observation du plan, l'instantané du sous-arbre (chemins relatifs,
+    identités, signatures des fichiers) ; il est refusé (`None`, donc pas de corbeille) si le
+    sous-arbre contient un nom non UTF-8 ou un dossier illisible. Juste avant l'effet, le
+    sous-arbre est relu par descripteurs et doit être identique.
+  - Seules trois fonctions de production suppriment quoi que ce soit, vérifié par un test qui lit
+    les sources (`tests/no_deletion.rs`) : `DiskFs::remove_temporary` (`unlinkat` relatif au
+    descripteur de `.pdrive/tmp/`, jamais un dossier), `XdgTrash::release_reservation` (le
+    `.trashinfo` que l'appel vient de créer, quand l'entrée n'a pas pu prendre sa place), et
+    `remove_part` (le `.pdrive-part` de `pdrive get`, créé `O_EXCL` par le même processus).
+  - Limites connues : la fenêtre entre la précondition et le renommage n'est pas fermée (un
+    fichier remplacé pendant ces microsecondes serait déplacé à sa place : rien n'est perdu, le
+    scan suivant le voit) ; une application qui garde le fichier ouvert et y écrit **après**
+    l'échange écrit dans la version sortie, supprimée si elle était encore conforme à l'attendu
+    au moment du contrôle (comme tout remplacement par renommage) ; le `mtime` d'un fichier
+    téléchargé est l'heure de son écriture, pas celle de Proton (non demandé).
 - Envoi : lecture en flux depuis un descripteur ouvert ; SHA-1 calculé pendant la lecture ; contrôle
   de stabilité après (§ 7.1).
 
@@ -947,6 +997,23 @@ suivant replanifie avec l'état réel.
   avec `.trashinfo`, ou `$topdir/.Trash-$uid` si la racine est sur un autre système de fichiers que
   le dossier personnel) ; jamais `unlink`. Restaurable depuis Nautilus.
 - Chaque mise à la corbeille, de chaque côté, écrit une ligne `audit` avec sa cause.
+- Posé au ticket 013 (`crates/pdrive/src/local/trash.rs`, spécification freedesktop 1.0) :
+  corbeille du dossier personnel (`$XDG_DATA_HOME/Trash`, ou `$HOME/.local/share/Trash`) si elle
+  est sur le système de fichiers de la racine (périphérique du plus proche ancêtre existant, puis
+  des dossiers `files/` et `info/` ouverts) ; sinon celle du `$topdir` de la racine (ancêtre le
+  plus haut sur le même périphérique, ou racine d'un montage) : `$topdir/.Trash/$uid` si
+  `$topdir/.Trash` est un vrai dossier avec le bit collant, sinon `$topdir/.Trash-$uid` (créé
+  0700, refusé si c'est un lien ou s'il n'est pas à nous). Une entrée : `info/NOM.trashinfo`
+  créé `O_EXCL` (0600), écrit, `fsync` du fichier et du dossier, **puis** le nœud renommé dans
+  `files/NOM` avec `RENAME_NOREPLACE` (nom pris → réservation relâchée, `NOM.2`, `NOM.3`… ;
+  jamais rien d'écrasé dans la corbeille), `fsync` de `files/` et du dossier d'origine. Un crash
+  entre les deux laisse au pire un `.trashinfo` sans fichier, ignoré des navigateurs de
+  corbeille, jamais un fichier sans information. `Path=` : chemin canonique d'origine (relatif à
+  `$topdir` dans une corbeille de `$topdir`), octets hors de l'ensemble non réservé de la
+  RFC 3986 et de `/` encodés `%XX` ; `DeletionDate=` : heure locale `AAAA-MM-JJThh:mm:ss`, fournie
+  par l'appelant (`ConflictTime`, comme l'étiquette des copies de conflit). Pas de cache
+  `directorysizes` (facultatif). Aucune corbeille utilisable → erreur `NoTrash`, le nœud reste en
+  place : jamais de suppression à la place.
 
 ---
 
@@ -957,7 +1024,11 @@ transaction qui met à jour `synced` et le miroir et clôt l'intention.** Le pla
 persisté.
 
 Au démarrage : nettoyage de `.pdrive/tmp/` (les fichiers « sortis » par un `RENAME_EXCHANGE`
-interrompu vont dans la corbeille XDG, jamais à la poubelle), puis chaque intention restante marque
+interrompu vont dans la corbeille XDG, jamais à la poubelle ; `LocalFs::clean_temporaries`,
+ticket 013 : `part-*` supprimés, `swap-<hex>-<nom>` à la corbeille sous `<nom>`, tout autre nom
+à la corbeille aussi — pdrive ne supprime jamais ce qu'il n'a pas nommé ; chaque entrée mise à
+la corbeille donne une ligne `audit` `left_by_interrupted_replacement`, écrite par l'appelant),
+puis chaque intention restante marque
 ses nœuds à revérifier des deux côtés (rescan local, relecture par ID) et est supprimée. Le cycle
 suivant replanifie à partir de l'état observé. Comme la réconciliation compare des états et que les
 pseudo-conflits (même contenu, même dossier) sont absorbés, un effet de bord réalisé mais non
@@ -1197,7 +1268,10 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    rien » attend les exclusions (ticket 019).
 3. **Injection de crash** (`pdrive`, ports en mémoire) : interrompre l'orchestrateur à chaque frontière
    (avant/après effet de bord, avant/après transaction), recharger depuis la base, continuer, et
-   revérifier les invariants du point 2.
+   revérifier les invariants du point 2. Le port local en mémoire (`MemoryFs`, ticket 013) est
+   tenu au contrat du disque par les scénarios de `tests/local_fs.rs` lancés sur les deux, et
+   ajoute deux crochets : un changement entre la précondition d'un effet et l'effet
+   (`interfere_before_next_effect`), un effet qui échoue (`fail_next_effect`).
 4. **Faux serveur Proton** (`fake-proton`) : HTTP réel sur `127.0.0.1`, état en mémoire, ne déchiffre
    jamais rien (comme le vrai). Il reproduit le tableau 5.1 de la note 08 — **plus strict que le vrai
    serveur là où l'on doute** (jeton de vérification exigé, index de blocs consécutifs, manifeste non
