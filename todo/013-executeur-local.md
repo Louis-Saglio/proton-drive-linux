@@ -47,3 +47,23 @@ suppressions vers la corbeille XDG.
 ## Fichiers concernés
 
 `crates/pdrive/src/local/{mod.rs,fs.rs,trash.rs,memory.rs}`, `crates/pdrive/src/state.rs`.
+
+## Hérité du ticket 010
+
+Sémantique des actions locales du plan (`pdrive_engine::Action`) :
+- `Download` / `CreateLocalFolder` : destination libre (`RENAME_NOREPLACE`) ; la ligne écrite est
+  `RowRef::New` (nouvelle) ou `RowRef::Existing(id)` (réécrite : nouvelle identité locale), à la
+  place `place` — qui peut être un nom caché `.pdrive-swap-N-…` quand une autre ligne tient encore
+  le nom : ce n'est pas le nom sur le disque, c'est l'état transitoire de la ligne.
+- `DownloadRevision` : remplacement par `RENAME_EXCHANGE` contre l'état attendu (`expected`).
+- `MoveLocal` : contrôle de l'identité (`LocalExpectation`) ; la place n'est écrite dans la ligne
+  que si `completes` vaut `Completion::Records(place)`.
+- `TrashLocal` : corbeille XDG, puis suppression des lignes `forgets` (toutes, même transaction).
+  Pour un dossier, revérifier juste avant que son contenu n'a pas changé depuis le scan (le moteur
+  ne porte que l'identité du dossier).
+- `RenameLocalToConflictCopy` : nom créé sans écraser ; avec `sets_aside: Some(id)`, la ligne `id`
+  passe en `LocalFileBinding::SetAside` **dans la transaction qui clôt l'intention** ; à la reprise,
+  une intention de ce type dont la cible existe avec l'identité attendue enregistre la mise de côté
+  (ARCHITECTURE § 9).
+- Les tests de l'exécuteur peuvent réutiliser les scénarios du moteur : l'exécuteur strict de
+  `crates/engine/tests/common/mod.rs` dit, action par action, ce qui est attendu.

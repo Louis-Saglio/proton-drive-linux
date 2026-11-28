@@ -1,0 +1,578 @@
+//! Pairing and deltas (ARCHITECTURE § 6.2): which observed local entry and which remote node are
+//! each synced node now, and what changed on each side since the last sync.
+//!
+//! Locally, a node is found again by its inode (renames and moves keep it). Two fallbacks go by
+//! path: a file whose inode vanished while a new inode took its place is the same file edited
+//! (an editor saving through a temporary file and `rename`), and a hard-linked file (`nlink > 1`)
+//! is identified by its path only. Remotely, a node is its link.
+
+use std::collections::HashMap;
+
+use crate::model::{
+    Completeness, HardLinks, InvalidName, LinkId, LocalEntryKind, LocalFileBinding, LocalName,
+    LocalObservation, NodeKind, RESERVED_ROOT_NAME, RemoteGone, RemoteKind, RemoteName,
+    RemoteObservation, SyncedId, SyncedKind, SyncedParent, SyncedTree,
+};
+
+/// Why a node counts as deleted on one side. Never an inference from a mere absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeletionProof {
+    /// Absent from the local folder that held it, whose listing is complete.
+    AbsentFromCompleteFolder,
+    /// The verdict of a remote read by ID.
+    Remote(RemoteGone),
+    /// Not observed, under a synced folder itself deleted on the same side.
+    AncestorDeleted,
+}
+
+/// Why the engine cannot tell what happened to a node on one side: the node is frozen (no action
+/// touches it, its synced row is kept) until the cause goes away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnknownCause {
+    /// Not observed, without proof of deletion (under an unreadable folder, a mirror not yet
+    /// up to date).
+    NotObserved,
+    /// The local signature changed: only the SHA-1 says whether the content did.
+    NeedsHash,
+    /// Renamed locally to a name that is not UTF-8.
+    LocalNameNotUtf8,
+    /// Renamed remotely to a name Linux cannot hold.
+    RemoteNameUnsyncable(InvalidName),
+    /// `.pdrive` directly under the root.
+    ReservedName,
+    Undecryptable,
+    /// Its remote parent is not in the mirror.
+    Orphan,
+    /// The node on this side is not of the synced kind (a reused inode).
+    KindChanged,
+}
+
+/// What happened to a synced node on one side. A sum type: the combinations that cannot exist
+/// (a deleted node that moved, a folder edited) cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Delta {
+    Unchanged,
+    /// Renamed, or moved to another folder, or both.
+    Moved,
+    /// A file whose content changed (proved by its SHA-1, or by a new remote revision whose
+    /// SHA-1 differs or is unknown).
+    Edited,
+    MovedAndEdited,
+    Deleted(DeletionProof),
+    /// Local side only: pdrive renamed the local version away as a conflict copy.
+    SetAside,
+    Unknown(UnknownCause),
+}
+
+impl Delta {
+    pub(crate) fn moved(self) -> bool {
+        matches!(self, Self::Moved | Self::MovedAndEdited)
+    }
+
+    pub(crate) fn edited(self) -> bool {
+        matches!(self, Self::Edited | Self::MovedAndEdited)
+    }
+
+    fn from_changes(moved: bool, edited: bool) -> Self {
+        match (moved, edited) {
+            (false, false) => Self::Unchanged,
+            (true, false) => Self::Moved,
+            (false, true) => Self::Edited,
+            (true, true) => Self::MovedAndEdited,
+        }
+    }
+}
+
+/// Whether a remote node hangs, through its parents, from the synced root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Anchoring {
+    Rooted,
+    Orphan,
+}
+
+/// The result of pairing: positions in the synced tree (parents first), local entries and
+/// remote nodes, linked both ways, and the delta of each synced node on each side.
+#[derive(Debug, Clone)]
+pub struct Pairing {
+    pub(crate) local_of_synced: Vec<Option<usize>>,
+    pub(crate) synced_of_local: Vec<Option<usize>>,
+    pub(crate) remote_of_synced: Vec<Option<usize>>,
+    pub(crate) synced_of_remote: Vec<Option<usize>>,
+    pub(crate) local_delta: Vec<Delta>,
+    pub(crate) remote_delta: Vec<Delta>,
+    pub(crate) anchoring: Vec<Anchoring>,
+    positions: HashMap<SyncedId, usize>,
+}
+
+impl Pairing {
+    /// The local and remote deltas of a synced node.
+    #[must_use]
+    pub fn deltas(&self, id: SyncedId) -> Option<(Delta, Delta)> {
+        let position = *self.positions.get(&id)?;
+        Some((
+            *self.local_delta.get(position)?,
+            *self.remote_delta.get(position)?,
+        ))
+    }
+
+    /// Whether a synced node's local version was found again, and where.
+    #[must_use]
+    pub fn local_entry(&self, id: SyncedId) -> Option<crate::model::LocalEntryId> {
+        let position = *self.positions.get(&id)?;
+        self.local_of_synced
+            .get(position)
+            .copied()
+            .flatten()
+            .map(crate::model::LocalEntryId)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    Proven,
+    NotProven,
+}
+
+/// Links a synced position and an observed index, both ways.
+fn bind(
+    position: usize,
+    index: usize,
+    synced_side: &mut [Option<usize>],
+    observed_side: &mut [Option<usize>],
+) {
+    if let Some(slot) = synced_side.get_mut(position) {
+        *slot = Some(index);
+    }
+    if let Some(slot) = observed_side.get_mut(index) {
+        *slot = Some(position);
+    }
+}
+
+/// Whether a local entry and a remote node hold the same thing for a synced node: two folders,
+/// or two files whose SHA-1 are known and equal.
+fn same_node(
+    synced: Option<&SyncedKind>,
+    local: Option<&LocalEntryKind>,
+    remote: Option<&RemoteKind>,
+) -> bool {
+    match (synced, local, remote) {
+        (
+            Some(SyncedKind::Folder { .. }),
+            Some(LocalEntryKind::Folder(_)),
+            Some(RemoteKind::Folder(_)),
+        ) => true,
+        (
+            Some(SyncedKind::File(_)),
+            Some(LocalEntryKind::File(file)),
+            Some(RemoteKind::File(remote_file)),
+        ) => file.sha1.is_some() && file.sha1 == remote_file.sha1,
+        _ => false,
+    }
+}
+
+fn kind_of_entry(kind: &LocalEntryKind) -> Option<NodeKind> {
+    match kind {
+        LocalEntryKind::Folder(_) => Some(NodeKind::Folder),
+        LocalEntryKind::File(_) => Some(NodeKind::File),
+        LocalEntryKind::Unsupported(_) => None,
+    }
+}
+
+/// Pairs the three states and computes the deltas. Pure and total: whatever cannot be decided
+/// is a [`Delta::Unknown`].
+#[must_use]
+pub fn pair(synced: &SyncedTree, local: &LocalObservation, remote: &RemoteObservation) -> Pairing {
+    let nodes = synced.nodes();
+    let entries = local.entries();
+    let remote_nodes = remote.nodes();
+    let mut local_of_synced: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut synced_of_local: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut remote_of_synced: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut synced_of_remote: Vec<Option<usize>> = vec![None; remote_nodes.len()];
+
+    // 1. Remote, by link.
+    for (position, node) in nodes.iter().enumerate() {
+        if let Some(index) = remote.position(&node.remote) {
+            bind(
+                position,
+                index,
+                &mut remote_of_synced,
+                &mut synced_of_remote,
+            );
+        }
+    }
+    let anchoring = anchor_remote(remote);
+    // Remotely gone for sure: proven, or absent under a node gone for sure.
+    let mut remote_gone: Vec<Gone> = Vec::with_capacity(nodes.len());
+    for (position, node) in nodes.iter().enumerate() {
+        let absent = remote_of_synced.get(position) == Some(&None);
+        let parent_gone = match node.parent {
+            SyncedParent::Root => false,
+            SyncedParent::Node(parent) => {
+                synced
+                    .position(parent)
+                    .and_then(|parent| remote_gone.get(parent))
+                    == Some(&Gone::Proven)
+            }
+        };
+        remote_gone.push(
+            if absent && (remote.gone(&node.remote).is_some() || parent_gone) {
+                Gone::Proven
+            } else {
+                Gone::NotProven
+            },
+        );
+    }
+
+    // 2. Local, by inode, for folders and singly linked files of the synced kind.
+    let by_identity: HashMap<_, usize> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, node)| node.local_identity().map(|identity| (identity, position)))
+        .collect();
+    for (index, entry) in entries.iter().enumerate() {
+        let identifies = match &entry.kind {
+            LocalEntryKind::Folder(_) => true,
+            LocalEntryKind::File(file) => file.links == HardLinks::Single,
+            LocalEntryKind::Unsupported(_) => false,
+        };
+        if !identifies {
+            continue;
+        }
+        if let Some(&position) = by_identity.get(&entry.identity)
+            && nodes.get(position).map(super::model::SyncedNode::node_kind)
+                == kind_of_entry(&entry.kind)
+            && local_of_synced.get(position) == Some(&None)
+        {
+            bind(position, index, &mut local_of_synced, &mut synced_of_local);
+        }
+    }
+
+    // 3. Local, by place, parents first.
+    //    a. Under the synced name: hard-linked files, and the editor's save (a new inode under
+    //       the synced name of a file whose inode is gone). Never for a set-aside file: its
+    //       place is vacant by pdrive's doing.
+    //    b. Under the remote name, with the remote content (same SHA-1, or both folders): the
+    //       node pdrive was restoring locally when it stopped before recording it (§ 9).
+    let mut synced_children: HashMap<(SyncedParent, &str), usize> = HashMap::new();
+    for (position, node) in nodes.iter().enumerate() {
+        synced_children.insert((node.parent, node.name.as_str()), position);
+    }
+    let mut remote_children: HashMap<(&LinkId, &str), usize> = HashMap::new();
+    for (index, node) in remote_nodes.iter().enumerate() {
+        if let RemoteName::Valid(name) = &node.name {
+            remote_children.insert((&node.parent, name.as_str()), index);
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if synced_of_local.get(index).copied().flatten().is_some() {
+            continue;
+        }
+        let LocalName::Valid(name) = &entry.name else {
+            continue;
+        };
+        let parent_position = match entry.parent {
+            None => None,
+            Some(parent) => match synced_of_local.get(parent.0).copied().flatten() {
+                Some(position) => Some(position),
+                None => continue,
+            },
+        };
+        let parent = parent_position
+            .and_then(|position| nodes.get(position))
+            .map_or(SyncedParent::Root, |node| SyncedParent::Node(node.id));
+        if let LocalEntryKind::File(_) = entry.kind
+            && let Some(&position) = synced_children.get(&(parent, name.as_str()))
+            && matches!(
+                nodes.get(position).map(|node| &node.kind),
+                Some(SyncedKind::File(file)) if matches!(file.local, LocalFileBinding::Bound(_))
+            )
+            && local_of_synced.get(position) == Some(&None)
+        {
+            bind(position, index, &mut local_of_synced, &mut synced_of_local);
+            continue;
+        }
+        let parent_link = match parent_position {
+            None => Some(remote.root()),
+            Some(position) => remote_of_synced
+                .get(position)
+                .copied()
+                .flatten()
+                .and_then(|remote_index| remote_nodes.get(remote_index))
+                .map(|node| &node.link),
+        };
+        let Some(&remote_index) =
+            parent_link.and_then(|parent_link| remote_children.get(&(parent_link, name.as_str())))
+        else {
+            continue;
+        };
+        let Some(position) = synced_of_remote.get(remote_index).copied().flatten() else {
+            continue;
+        };
+        let same = same_node(
+            nodes.get(position).map(|node| &node.kind),
+            Some(&entry.kind),
+            remote_nodes.get(remote_index).map(|node| &node.kind),
+        );
+        if same && local_of_synced.get(position) == Some(&None) {
+            bind(position, index, &mut local_of_synced, &mut synced_of_local);
+        }
+    }
+
+    // 4. Remote, by place, parents first: under the local name, with the local content, a new
+    //    node where the synced one is gone for sure is the node pdrive was restoring remotely
+    //    when it stopped before recording it (§ 9).
+    let mut entries_by_place: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let LocalName::Valid(name) = &entry.name {
+            entries_by_place.insert((entry.parent.map(|parent| parent.0), name.as_str()), index);
+        }
+    }
+    let mut by_parent: HashMap<&LinkId, Vec<usize>> = HashMap::new();
+    for (index, node) in remote_nodes.iter().enumerate() {
+        by_parent.entry(&node.parent).or_default().push(index);
+    }
+    let mut frontier: Vec<(&LinkId, Option<usize>)> = vec![(remote.root(), None)];
+    while let Some((parent_link, local_parent)) = frontier.pop() {
+        for &index in by_parent.get(parent_link).into_iter().flatten() {
+            let Some(node) = remote_nodes.get(index) else {
+                continue;
+            };
+            if synced_of_remote.get(index).copied().flatten().is_none()
+                && let RemoteName::Valid(name) = &node.name
+                && let Some(&entry_index) = entries_by_place.get(&(local_parent, name.as_str()))
+                && let Some(position) = synced_of_local.get(entry_index).copied().flatten()
+                && remote_gone.get(position) == Some(&Gone::Proven)
+                && remote_of_synced.get(position) == Some(&None)
+                && same_node(
+                    nodes.get(position).map(|synced_node| &synced_node.kind),
+                    entries.get(entry_index).map(|entry| &entry.kind),
+                    Some(&node.kind),
+                )
+            {
+                bind(
+                    position,
+                    index,
+                    &mut remote_of_synced,
+                    &mut synced_of_remote,
+                );
+            }
+            if matches!(node.kind, RemoteKind::Folder(_))
+                && let Some(local_here) = synced_of_remote
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|position| local_of_synced.get(position).copied().flatten())
+            {
+                frontier.push((&node.link, Some(local_here)));
+            }
+        }
+    }
+
+    // Deltas, parents first (a child's proof of deletion may come from its parent's).
+    let mut local_delta: Vec<Delta> = Vec::with_capacity(nodes.len());
+    let mut remote_delta: Vec<Delta> = Vec::with_capacity(nodes.len());
+    for (position, node) in nodes.iter().enumerate() {
+        let parent_position = match node.parent {
+            SyncedParent::Root => None,
+            SyncedParent::Node(parent) => synced.position(parent),
+        };
+
+        let local_change = if let Some(index) = local_of_synced.get(position).copied().flatten() {
+            match entries.get(index) {
+                None => Delta::Unknown(UnknownCause::NotObserved),
+                Some(entry) => match &entry.name {
+                    LocalName::NotUtf8 => Delta::Unknown(UnknownCause::LocalNameNotUtf8),
+                    LocalName::Valid(name) => {
+                        let parent_matches = match (entry.parent, parent_position) {
+                            (None, None) => true,
+                            (Some(parent), Some(parent_position)) => {
+                                synced_of_local.get(parent.0).copied().flatten()
+                                    == Some(parent_position)
+                            }
+                            _ => false,
+                        };
+                        let moved = !parent_matches || *name != node.name;
+                        match (&node.kind, &entry.kind) {
+                            (SyncedKind::File(synced_file), LocalEntryKind::File(file)) => {
+                                match synced_file.local {
+                                    LocalFileBinding::Bound(state)
+                                        if state.signature == file.signature =>
+                                    {
+                                        Delta::from_changes(moved, false)
+                                    }
+                                    _ => match file.sha1 {
+                                        Some(sha1) => {
+                                            Delta::from_changes(moved, sha1 != synced_file.sha1)
+                                        }
+                                        None => Delta::Unknown(UnknownCause::NeedsHash),
+                                    },
+                                }
+                            }
+                            (SyncedKind::Folder { .. }, LocalEntryKind::Folder(_)) => {
+                                Delta::from_changes(moved, false)
+                            }
+                            _ => Delta::Unknown(UnknownCause::KindChanged),
+                        }
+                    }
+                },
+            }
+        } else {
+            let set_aside = matches!(
+                &node.kind,
+                SyncedKind::File(file) if file.local == LocalFileBinding::SetAside
+            );
+            if set_aside {
+                Delta::SetAside
+            } else {
+                match parent_position {
+                    None => Delta::Deleted(DeletionProof::AbsentFromCompleteFolder),
+                    Some(parent_position) => {
+                        match local_of_synced.get(parent_position).copied().flatten() {
+                            Some(parent_index) => {
+                                match entries.get(parent_index).map(|e| &e.kind) {
+                                    Some(LocalEntryKind::Folder(Completeness::Complete)) => {
+                                        Delta::Deleted(DeletionProof::AbsentFromCompleteFolder)
+                                    }
+                                    _ => Delta::Unknown(UnknownCause::NotObserved),
+                                }
+                            }
+                            None => match local_delta.get(parent_position) {
+                                Some(Delta::Deleted(_)) => {
+                                    Delta::Deleted(DeletionProof::AncestorDeleted)
+                                }
+                                _ => Delta::Unknown(UnknownCause::NotObserved),
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        local_delta.push(local_change);
+
+        let remote_change = match remote_of_synced
+            .get(position)
+            .copied()
+            .flatten()
+            .and_then(|index| remote_nodes.get(index).map(|found| (index, found)))
+        {
+            Some((index, found)) => {
+                let kind_matches = matches!(
+                    (&node.kind, &found.kind),
+                    (SyncedKind::File(_), RemoteKind::File(_))
+                        | (SyncedKind::Folder { .. }, RemoteKind::Folder(_))
+                );
+                if !kind_matches {
+                    Delta::Unknown(UnknownCause::KindChanged)
+                } else if anchoring.get(index) != Some(&Anchoring::Rooted) {
+                    Delta::Unknown(UnknownCause::Orphan)
+                } else {
+                    match &found.name {
+                        RemoteName::Undecryptable => Delta::Unknown(UnknownCause::Undecryptable),
+                        RemoteName::Unsyncable(invalid) => {
+                            Delta::Unknown(UnknownCause::RemoteNameUnsyncable(*invalid))
+                        }
+                        RemoteName::Valid(name)
+                            if found.parent == *remote.root()
+                                && name.as_str() == RESERVED_ROOT_NAME =>
+                        {
+                            Delta::Unknown(UnknownCause::ReservedName)
+                        }
+                        RemoteName::Valid(name) => {
+                            let parent_matches = match parent_position {
+                                None => found.parent == *remote.root(),
+                                Some(parent_position) => {
+                                    remote
+                                        .position(&found.parent)
+                                        .and_then(|parent| synced_of_remote.get(parent))
+                                        .copied()
+                                        .flatten()
+                                        == Some(parent_position)
+                                }
+                            };
+                            let moved = !parent_matches || *name != node.name;
+                            let edited = match (&node.kind, &found.kind) {
+                                (SyncedKind::File(synced_file), RemoteKind::File(file)) => {
+                                    file.revision != synced_file.revision
+                                        && file.sha1 != Some(synced_file.sha1)
+                                }
+                                _ => false,
+                            };
+                            Delta::from_changes(moved, edited)
+                        }
+                    }
+                }
+            }
+            None => match remote.gone(&node.remote) {
+                Some(gone) => Delta::Deleted(DeletionProof::Remote(gone)),
+                None => match parent_position.and_then(|parent| remote_delta.get(parent)) {
+                    Some(Delta::Deleted(_)) => Delta::Deleted(DeletionProof::AncestorDeleted),
+                    _ => Delta::Unknown(UnknownCause::NotObserved),
+                },
+            },
+        };
+        remote_delta.push(remote_change);
+    }
+
+    let positions = nodes
+        .iter()
+        .enumerate()
+        .map(|(position, node)| (node.id, position))
+        .collect();
+    Pairing {
+        local_of_synced,
+        synced_of_local,
+        remote_of_synced,
+        synced_of_remote,
+        local_delta,
+        remote_delta,
+        anchoring,
+        positions,
+    }
+}
+
+/// Follows each remote node's parents up to the synced root; a missing parent or a cycle (which
+/// a consistent mirror never has) makes the node an orphan.
+fn anchor_remote(remote: &RemoteObservation) -> Vec<Anchoring> {
+    let nodes = remote.nodes();
+    let mut anchoring: Vec<Option<Anchoring>> = vec![None; nodes.len()];
+    for start in 0..nodes.len() {
+        let mut chain: Vec<usize> = Vec::new();
+        let mut current = start;
+        let verdict = loop {
+            if let Some(known) = anchoring.get(current).copied().flatten() {
+                break known;
+            }
+            if chain.len() > nodes.len() {
+                break Anchoring::Orphan;
+            }
+            chain.push(current);
+            let Some(node) = nodes.get(current) else {
+                break Anchoring::Orphan;
+            };
+            if node.parent == *remote.root() {
+                break Anchoring::Rooted;
+            }
+            match remote.position(&node.parent) {
+                Some(parent)
+                    if matches!(
+                        nodes.get(parent).map(|parent| &parent.kind),
+                        Some(RemoteKind::Folder(_))
+                    ) =>
+                {
+                    current = parent;
+                }
+                _ => break Anchoring::Orphan,
+            }
+        };
+        for index in chain {
+            if let Some(slot) = anchoring.get_mut(index) {
+                *slot = Some(verdict);
+            }
+        }
+    }
+    anchoring
+        .into_iter()
+        .map(|verdict| verdict.unwrap_or(Anchoring::Orphan))
+        .collect()
+}

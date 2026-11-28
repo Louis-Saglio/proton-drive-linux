@@ -43,3 +43,18 @@ prouvé / inconnu).
 ## Fichiers concernés
 
 `crates/pdrive/Cargo.toml` (rusqlite, rustix), `crates/pdrive/src/{state.rs,local/scan.rs}`.
+
+## Hérité du ticket 010
+
+- Types à persister et à produire : ceux de `pdrive_engine::model`. Ligne `synced` d'un fichier :
+  soit liée (`LocalFileBinding::Bound` : `dev`, `ino`, taille, `mtime` en secondes **et**
+  nanosecondes), soit **mise de côté** (`SetAside`, sans identité locale) ; `sha1`, `revision_id`.
+- Contrat de `LocalObservation::new` : entrées **en préordre** (parent avant enfants), la racine
+  n'est pas une entrée (racine illisible → erreur du scan), `.pdrive` à la racine jamais listé,
+  noms non UTF-8 en `LocalName::NotUtf8`, types spéciaux et points de montage en `Unsupported`,
+  dossier illisible en `Folder(Unknown(raison))` sans ses enfants, `HardLinks::Multiple` si
+  `nlink > 1`. SHA-1 : calculé quand la signature diffère de celle de `synced` pour le même inode
+  **ou** quand le plan précédent l'a demandé (`Plan::hash_requests`, chemin et état attendu) ;
+  sinon `None` (le moteur demande ce qui lui manque).
+- `RemoteObservation::new(racine, nœuds, disparus)` : chaque nœud disparu porte sa preuve
+  (`RemoteGone`) ; un nœud absent sans preuve n'est jamais une suppression.

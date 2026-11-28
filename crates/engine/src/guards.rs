@@ -1,0 +1,258 @@
+//! Safety guards (ARCHITECTURE § 6.7), pure and tested as such. They stop or hold what a plan
+//! would destroy when the inputs look like an accident rather than the user's intent: a root
+//! that disappeared or was replaced (an unmounted disk, a recreated folder), a wave of
+//! deletions, a remote mirror that is not settled yet.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use crate::model::{LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
+use crate::reconcile::{Action, ActionId, Plan, PlannedAction};
+
+/// More deletions than this on one side in one cycle is a mass deletion.
+pub const MASS_DELETION_COUNT: usize = 50;
+
+/// More than this share of the synced nodes (in percent) is a mass deletion too…
+pub const MASS_DELETION_PERCENT: usize = 10;
+
+/// …but never for this many deletions or fewer: deleting 2 files out of 5 is daily life, and
+/// both trashes keep them anyway.
+pub const MASS_DELETION_FLOOR: usize = 10;
+
+/// The random identifier written in `.pdrive/root-id` at `pdrive init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootMarker(pub String);
+
+/// The local root as recorded at `pdrive init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRootRecord {
+    pub identity: LocalIdentity,
+    pub marker: RootMarker,
+}
+
+/// The local root as found now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalRootState {
+    Missing,
+    Present {
+        identity: LocalIdentity,
+        marker: Option<RootMarker>,
+    },
+}
+
+/// The synced remote folder as recorded at `pdrive init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRootRecord {
+    pub volume: VolumeId,
+    pub link: LinkId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRootStatus {
+    Active,
+    Trashed,
+    /// Moved out of "My files".
+    OutsideMyFiles,
+    Missing,
+}
+
+/// The synced remote folder as found now (the link resolved from the recorded path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRootObservation {
+    pub volume: VolumeId,
+    pub link: LinkId,
+    pub status: RemoteRootStatus,
+}
+
+/// Why nothing may be done this cycle: the daemon stops and asks for intervention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootProblem {
+    LocalRootMissing,
+    /// Another folder (another inode) stands at the root's path.
+    LocalRootReplaced,
+    LocalMarkerMissing,
+    LocalMarkerDifferent,
+    /// Empty while nodes are synced: an unmounted disk looks exactly like this (note 12 B54).
+    LocalRootEmptied,
+    RemoteRootChanged,
+    RemoteVolumeChanged,
+    RemoteRootTrashed,
+    RemoteRootOutsideMyFiles,
+    RemoteRootMissing,
+}
+
+impl fmt::Display for RootProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::LocalRootMissing => "the local folder is missing",
+            Self::LocalRootReplaced => "the local folder was replaced by another folder",
+            Self::LocalMarkerMissing => "the local folder lost its .pdrive marker",
+            Self::LocalMarkerDifferent => "the local folder belongs to another pdrive setup",
+            Self::LocalRootEmptied => "the local folder is empty while files are synced",
+            Self::RemoteRootChanged => "the remote folder is not the one set up",
+            Self::RemoteVolumeChanged => "the remote folder moved to another volume",
+            Self::RemoteRootTrashed => "the remote folder is in the trash",
+            Self::RemoteRootOutsideMyFiles => "the remote folder left My files",
+            Self::RemoteRootMissing => "the remote folder is missing",
+        })
+    }
+}
+
+impl std::error::Error for RootProblem {}
+
+/// Checks both roots before anything is planned.
+pub fn check_roots(
+    expected_local: &LocalRootRecord,
+    local: &LocalRootState,
+    observation: &LocalObservation,
+    expected_remote: &RemoteRootRecord,
+    remote: &RemoteRootObservation,
+    synced: &SyncedTree,
+) -> Result<(), RootProblem> {
+    match local {
+        LocalRootState::Missing => return Err(RootProblem::LocalRootMissing),
+        LocalRootState::Present { identity, marker } => {
+            if *identity != expected_local.identity {
+                return Err(RootProblem::LocalRootReplaced);
+            }
+            match marker {
+                None => return Err(RootProblem::LocalMarkerMissing),
+                Some(marker) if *marker != expected_local.marker => {
+                    return Err(RootProblem::LocalMarkerDifferent);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if observation.is_empty() && !synced.is_empty() {
+        return Err(RootProblem::LocalRootEmptied);
+    }
+    if remote.volume != expected_remote.volume {
+        return Err(RootProblem::RemoteVolumeChanged);
+    }
+    if remote.link != expected_remote.link {
+        return Err(RootProblem::RemoteRootChanged);
+    }
+    match remote.status {
+        RemoteRootStatus::Active => Ok(()),
+        RemoteRootStatus::Trashed => Err(RootProblem::RemoteRootTrashed),
+        RemoteRootStatus::OutsideMyFiles => Err(RootProblem::RemoteRootOutsideMyFiles),
+        RemoteRootStatus::Missing => Err(RootProblem::RemoteRootMissing),
+    }
+}
+
+/// The remote event consumer's mode (note 10): only `Steady` trusts the mirror enough to delete
+/// local files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteMode {
+    Bootstrap,
+    Steady,
+    Resync,
+}
+
+/// Whether the user confirmed the pending deletions (`pdrive resume --allow-deletions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionAllowance {
+    AskFirst,
+    Confirmed,
+}
+
+/// How many synced nodes a plan would trash on each side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MassDeletion {
+    pub local: usize,
+    pub remote: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldCause {
+    MassDeletion,
+    RemoteNotSteady,
+    /// Needs a held action.
+    DependsOnHeld(ActionId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAction {
+    pub action: PlannedAction,
+    pub cause: HoldCause,
+}
+
+/// A plan with its held actions taken out; the rest (creations, edits) goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedPlan {
+    pub plan: Plan,
+    pub held: Vec<HeldAction>,
+    /// Set when the deletions wait for the user's confirmation.
+    pub mass_deletion: Option<MassDeletion>,
+}
+
+fn is_mass(count: usize, synced: usize) -> bool {
+    count > MASS_DELETION_COUNT
+        || (count > MASS_DELETION_FLOOR && count * 100 > synced * MASS_DELETION_PERCENT)
+}
+
+/// Holds the trashes a cycle must not carry out on its own: all of them on both sides when one
+/// side would lose too many nodes (unless confirmed), local ones while the remote mirror is not
+/// settled; and whatever depends on a held action.
+#[must_use]
+pub fn hold_deletions(
+    plan: Plan,
+    synced: &SyncedTree,
+    mode: RemoteMode,
+    allowance: DeletionAllowance,
+) -> GuardedPlan {
+    let mut counts = MassDeletion {
+        local: 0,
+        remote: 0,
+    };
+    for planned in &plan.actions {
+        match &planned.action {
+            Action::TrashLocal { forgets, .. } => counts.local += forgets.len().max(1),
+            Action::TrashRemote { forgets, .. } => counts.remote += forgets.len().max(1),
+            _ => {}
+        }
+    }
+    let mass = (is_mass(counts.local, synced.len()) || is_mass(counts.remote, synced.len()))
+        && allowance == DeletionAllowance::AskFirst;
+    let Plan {
+        actions,
+        hash_requests,
+    } = plan;
+    let mut kept = Vec::with_capacity(actions.len());
+    let mut held: Vec<HeldAction> = Vec::new();
+    let mut held_ids: HashSet<ActionId> = HashSet::new();
+    for planned in actions {
+        let trash_local = matches!(planned.action, Action::TrashLocal { .. });
+        let trash_remote = matches!(planned.action, Action::TrashRemote { .. });
+        let cause = if mass && (trash_local || trash_remote) {
+            Some(HoldCause::MassDeletion)
+        } else if trash_local && mode != RemoteMode::Steady {
+            Some(HoldCause::RemoteNotSteady)
+        } else {
+            planned
+                .depends_on
+                .iter()
+                .find(|dependency| held_ids.contains(dependency))
+                .map(|&dependency| HoldCause::DependsOnHeld(dependency))
+        };
+        match cause {
+            Some(cause) => {
+                held_ids.insert(planned.id);
+                held.push(HeldAction {
+                    action: planned,
+                    cause,
+                });
+            }
+            None => kept.push(planned),
+        }
+    }
+    GuardedPlan {
+        plan: Plan {
+            actions: kept,
+            hash_requests,
+        },
+        held,
+        mass_deletion: mass.then_some(counts),
+    }
+}

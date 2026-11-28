@@ -562,7 +562,7 @@ recrée la base (et donc impose une resynchronisation par fusion, sans suppressi
 | Table | Contenu |
 | --- | --- |
 | `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
-| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime_ns` local, `sha1` du clair, `revision_id` distant. Contrainte `UNIQUE(parent_id, name)`. |
+| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). |
 | `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `state` (actif/corbeille), `name` (ou erreur de déchiffrement), `revision_id`, `previous_revision_id`, `size`, `sha1`, `seen_generation`, `absent_strikes`. Aucun chemin stocké. |
 | `volume_state` | curseur d'événements, mode (`Bootstrap`/`Steady`/`Resync`/`Stopped(raison)`), génération. |
 | `remote_dirty`, `folder_scan` | nœuds distants à relire et dossiers à lister (note 10). |
@@ -614,11 +614,30 @@ enum Delta { Unchanged, Created, Deleted(Proof), Changed { content: bool, moved:
   révision différente compte comme un changement de contenu (on ne déduit jamais « même
   contenu » d'une absence).
 - `Deleted` exige une preuve : local = absent d'un dossier `Complete` ; distant = verdict de
-  relecture par ID (corbeille explicite, sortie de périmètre, ou absence constatée deux fois).
+  relecture par ID (corbeille explicite, sortie de périmètre, ou absence constatée deux fois) ;
+  des deux côtés, absent sous un dossier lui-même supprimé du même côté (`AncestorDeleted` : le
+  miroir n'a besoin de la preuve que pour le dossier mis à la corbeille — il doit donc avoir relu
+  ce qui en est sorti avant de l'affirmer). Sans preuve : `Unknown`, le nœud est gelé.
+
+Mis en œuvre au ticket 010 (`crates/engine/src/delta.rs`), avec en plus :
+
+- l'ordre d'appariement : distant par `link_id` ; local par inode ; puis local par place, parents
+  d'abord (sous le nom synchronisé : enregistrement d'éditeur et liens multiples ; **sous le nom
+  et avec le contenu distants** : le nœud que pdrive restaurait localement quand il s'est arrêté
+  avant de l'enregistrer, § 9) ; puis distant par place (sous le nom et avec le contenu locaux, à
+  la place d'un nœud synchronisé dont la disparition distante est prouvée : le nœud que pdrive
+  restaurait à distance). « Même contenu » = deux dossiers, ou deux SHA-1 connus et égaux ;
+- signature locale différente et SHA-1 local inconnu : `Unknown(NeedsHash)`, le nœud attend ; le
+  plan porte une **demande de hachage** (`Plan::hash_requests`) que l'observateur satisfait avant la
+  réconciliation suivante (le hachage reste fait à la demande, jamais pour un fichier inchangé) ;
+- nom local non UTF-8, nom distant inapplicable, indéchiffrable, parent distant inconnu (orphelin),
+  inode réutilisé par un autre type : `Unknown` avec sa cause, gelé et signalé.
 
 ### 6.3 Réconciliation
 
-Fonction pure `reconcile(synced, local, remote, exclusions, hostname, now) -> Plan`. Le plan est
+Fonction pure `reconcile(synced, local, remote, label) -> Plan` (ticket 010 ; `label` = nom de
+l'appareil et date-heure locale des copies de conflit, fournis par l'appelant : le moteur ne lit
+pas l'horloge ; les exclusions arriveront avec le ticket 019). Le plan est
 **jetable** : recalculé à chaque cycle, jamais persisté (seul le journal d'intentions l'est, § 9).
 
 | Local \ Distant | inchangé | créé | contenu changé | déplacé/renommé | supprimé |
@@ -647,7 +666,9 @@ Règles générales (inspirées du moteur Windows et de Dropbox, note 07 § 5 et
 - **Nom de la copie** (à la Dropbox, avec l'hôte pour départager deux machines, et l'heure pour deux
   conflits le même jour) : `rapport (conflicted copy machine 2026-11-28 143005).pdf` ; extension
   conservée ; nom tronqué à une frontière de caractère pour rester ≤ 255 octets ; collision → suffixe
-  ` 2`, ` 3`…
+  ` 2`, ` 3`… dans la parenthèse (`rapport (conflicted copy machine 2026-11-28 143005 2).pdf`).
+  Pas d'extension pour un dossier, un fichier caché (`.bashrc`), un nom qui finit par un point, ni
+  au-delà de 64 octets (`crates/engine/src/conflict_name.rs`).
 - **Déplacement/déplacement** différents, **cycles** de déplacements : le distant gagne, le
   déplacement local est annulé (aucune donnée en jeu).
 - **Création/création de dossiers** de même nom et même parent : fusion (le dossier local adopte le
@@ -659,6 +680,46 @@ Règles générales (inspirées du moteur Windows et de Dropbox, note 07 § 5 et
   sous-arbre gelé, jamais supprimé à distance. Un nom local non UTF-8 est inappliquable de la même
   façon. Liens symboliques, tubes, sockets, périphériques, et tout ce qui est sur un autre système de
   fichiers que la racine : ignorés et signalés, jamais suivis.
+- **Mise en œuvre (ticket 010, `crates/engine/src/reconcile.rs`)** en deux temps. (1) Un **arbre
+  cible** : chaque nœud (synchronisé, nouveau d'un côté, ou paire fusionnée) reçoit un sort —
+  gardé (place et contenu attendus des deux côtés), parti (à mettre à la corbeille de l'autre côté),
+  oublié (supprimé des deux côtés), en attente (suppression impossible sans risque :
+  `DeletionBlocked`) ou gelé. Les règles ci-dessus s'y appliquent dans l'ordre : gel de ce qui ne
+  peut être connu (et de tout ce qui pend dessous, dans l'arbre synchronisé, local, distant ou
+  cible), fusion des créations, matrice, cycles (le distant gagne : les déplacements locaux du cycle
+  sont annulés), vie des suppressions (de bas en haut ; un dossier supprimé d'un côté et déplacé de
+  l'autre revient **avec tout ce qu'il contenait** ; un dossier dont une ligne synchronisée
+  descendante est gelée n'est ni mis à la corbeille ni oublié), collisions de noms. (2) Un **plan
+  ordonné**, obtenu en simulant les deux côtés action par action : chaque action nomme ses chemins
+  tels qu'ils seront quand elle s'exécutera, porte l'état attendu (§ 8.1) et la liste
+  `depends_on` des actions antérieures dont elle a besoin (parent créé ou déplacé, nom libéré,
+  sous-arbre vidé de ce qui en sort) ; l'exécuteur saute les dépendantes d'une action échouée et
+  continue le reste. Le plan est valide exécuté dans l'ordre, une action à la fois.
+- **Actions** : `Adopt` (ligne `synced` complète, sans effet de bord), `Forget`, `Upload`,
+  `UploadRevision`, `Download`, `DownloadRevision`, `CreateLocalFolder`, `CreateRemoteFolder`,
+  `MoveLocal`, `MoveRemote`, `TrashLocal`, `TrashRemote` (avec les lignes qu'elles oublient),
+  `RenameLocalToConflictCopy` (avec, pour un conflit d'édition, la ligne qui passe en « mis de
+  côté »), `ReportUnsyncable`. Une création écrit une ligne neuve (`RowRef::New`) ou réécrit celle
+  du nœud restauré (`RowRef::Existing`) ; un parent créé plus tôt dans le plan est désigné par
+  l'action qui le crée (`CreatedBy`). Un déplacement n'écrit la place dans la ligne que quand les
+  deux côtés y sont (`Completion::Records`) ; quand l'autre côté bouge plus loin dans le plan,
+  rien (`RecordsNothing`) : un échec entre les deux replanifie depuis la vérité.
+- **Contrainte d'unicité des lignes** : aucune action ne donne à une ligne une place qu'une autre
+  ligne tient encore (échange de deux noms en cours) ; la ligne prend alors un nom caché libre
+  (`.pdrive-swap-N-nom`), que le cycle suivant remplace par adoption (les deux côtés y sont).
+- **Interblocages** (deux noms échangés, un nœud qui prend la place du dossier qui le contient, un
+  dossier créé là où est assis un fichier qui doit y entrer) : un des nœuds est garé sous un nom
+  caché libre `.pdrive-swap-N-nom`, puis rejoint sa place. La ligne d'un nœud garé dont l'autre côté
+  est déjà à sa place enregistre la place de garage : un arrêt entre les deux laisse au cycle
+  suivant un simple déplacement du côté garé.
+- **Copies de conflit** : conflit d'édition → le distant garde son nom et sa place ; la version
+  locale devient la copie **là où l'utilisateur l'a laissée** (son dossier local), puis est envoyée.
+  Collision de noms → gagne le nœud déjà à cette place à distance, sinon celui déjà là localement ;
+  un perdant local devient une copie de conflit (dossier compris, sans extension) ; un perdant
+  distant face à quelque chose que pdrive ne déplace pas (lien symbolique, nœud gelé) est gelé et
+  signalé (`NameTaken`), jamais renommé à distance.
+- **`.pdrive`** directement sous la racine distante : réservé (la racine locale y garde les fichiers
+  de pdrive), signalé, jamais téléchargé.
 - **Ordre du plan** : créations de dossiers parent d'abord ; déplacements avant créations et
   suppressions ; mises à la corbeille du nœud le plus haut seulement ; un échec élague la descendance
   de l'action, le reste du plan continue.
@@ -703,8 +764,17 @@ de périmètre, lecture périmée → replanifier, brouillon → replanifier, in
   de 50 éléments ou plus de 10 % des éléments synchronisés, rien n'est supprimé ; le démon se met en
   attente (« N suppressions en attente de confirmation ») jusqu'à `pdrive resume --allow-deletions`
   ou disparition de la cause. Le reste de la synchronisation (créations, éditions) continue.
+  Précisé au ticket 010 : on compte les **lignes** que les mises à la corbeille emportent (un dossier
+  de 60 fichiers compte 61) ; la règle des 10 % ne joue qu'au-delà de **10 suppressions** (sinon
+  supprimer 2 fichiers sur 5 demanderait confirmation ; les deux corbeilles les gardent de toute
+  façon) ; ce qui dépend d'une action retenue est retenu aussi (`DependsOnHeld`, par exemple une
+  création qui attendait le nom libéré).
 - Tant que le mode distant n'est pas `Steady` (amorçage, `Refresh`), aucune suppression locale n'est
   exécutée.
+- Mise en œuvre : `crates/engine/src/guards.rs` — `check_roots` (racine locale : présence, inode,
+  marqueur, vidée alors que `synced` ne l'est pas ; dossier distant : volume, lien, corbeille,
+  sortie de « Mes fichiers ») et `hold_deletions(plan, synced, mode, autorisation)`, qui rend le
+  plan sans les actions retenues et la liste de celles-ci avec leur cause.
 
 ---
 
@@ -812,6 +882,9 @@ enregistré converge sans doublon ni perte :
 | création d'un dossier distant et (3) | création/création de même nom → fusion |
 | `RENAME_EXCHANGE` et (3) | contenu local = révision distante → adoption ; l'ancien contenu sorti → corbeille XDG |
 | mise à la corbeille et (3) | relecture par ID : `Trashed` → la ligne est oubliée |
+| restauration (nœud retéléchargé ou renvoyé du côté qui l'avait supprimé) et (3) | retrouvé par l'appariement à la place et avec le contenu de l'autre côté (§ 6.2) → adoption |
+| déplacement et (3) | les deux côtés à la même place → adoption |
+| renommage en copie de conflit et (3) | **à fermer par l'exécuteur** : sans la ligne « mise de côté », le moteur voit la copie comme le fichier déplacé et édité, et fait une copie de la copie (rien n'est perdu, mais le nom est laid). À la reprise, une intention de renommage en copie dont la cible existe avec l'identité attendue enregistre la mise de côté avant toute réconciliation (ticket 014). |
 | envoi partiel | brouillon resté côté serveur : supprimé au prochain envoi (même `ClientUID`) |
 
 Les transferts ne reprennent pas au milieu d'un fichier après un redémarrage (aucun SDK ne le fait) :
@@ -994,7 +1067,14 @@ téléchargement aller-retour dans le dossier de test → synchronisation ponctu
 Rien dans la gate ne touche le réseau, le vrai trousseau, ni le dossier personnel : tout passe par des
 dossiers temporaires, le faux serveur et des magasins en mémoire.
 
-1. **Unitaires purs** (`pdrive-engine`) : une table de scénarios nommés par cas de la matrice § 6.3,
+1. **Unitaires purs** (`pdrive-engine`, ticket 010 : `crates/engine/tests/`) : un monde en mémoire
+   (`tests/common/mod.rs` : arbres local et distant, lignes `synced`, perturbations de chaque côté,
+   exécuteur **strict** qui panique sur toute précondition violée) ; chaque scénario vérifie le plan
+   puis l'exécute jusqu'au repos (deux côtés égaux, aucun contenu perdu — corbeilles et historique des
+   révisions compris —, un cycle de plus ne fait rien). Les suites d'interruption arrêtent chaque
+   plan après chaque action, font échouer chaque action (ses dépendantes sautées), et simulent un
+   crash entre l'effet de chaque action et l'écriture de sa ligne : tout converge sans perte. Une
+   table de scénarios nommés par cas de la matrice § 6.3,
    par conflit, par garde-fou, par règle de nom.
 2. **Propriétés à graine** (`proptest`), à la manière de CanopyCheck : on engendre un arbre
    synchronisé, on le perturbe des deux côtés (créations, éditions, renommages, déplacements y compris

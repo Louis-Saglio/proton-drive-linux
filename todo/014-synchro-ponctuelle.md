@@ -61,3 +61,22 @@ distant configuré, dans les deux sens, avec conflits, corbeilles, garde-fous et
   (B250/B254).
 - Création distante : `UploadError::DraftByOtherClient` (un autre client envoie le même nom) →
   réessayer plus tard ; `AlreadyExists` → fusion ou conflit selon § 6.4.
+
+## Hérité du ticket 010
+
+- Un cycle : `guards::check_roots` → observation (avec les hachages demandés au cycle précédent) →
+  `reconcile` → `guards::hold_deletions(plan, synced, mode, autorisation)` → exécution **dans
+  l'ordre**, en sautant toute action dont une dépendance (`depends_on`) a échoué ou a été retenue.
+  Un plan avec des `hash_requests` : hacher, puis réconcilier à nouveau avant d'exécuter (les nœuds
+  concernés sont absents du plan).
+- `UploadRevision.expected_revision` est la révision de `synced`, ou la révision courante quand
+  le moteur a prouvé (même SHA-1) qu'elle porte le contenu synchronisé — jamais une autre.
+- `ConflictLabel` : nom d'hôte (`DeviceName`, ≤ 64 octets, sans `/`) et date-heure **locale**
+  (`ConflictTime`) fournis par l'orchestrateur ; sans bibliothèque de dates : lire le fuseau
+  (`/etc/localtime`, format TZif) ou écrire l'heure UTC — décision à prendre et noter ici.
+- Lignes « mises de côté » et lignes à nom caché `.pdrive-swap-N-…` : états transitoires normaux
+  de `synced`, que le cycle suivant résorbe ; ne pas les « réparer ».
+- `ReportUnsyncable` alimente `status` / `filestatus` (« unsyncable », « deletion blocked »,
+  « name taken ») ; `GuardedPlan::mass_deletion` alimente « N suppressions en attente ».
+- Les suites d'interruption du moteur (`crates/engine/tests/interruptions.rs`) sont le modèle de
+  l'injection de crash demandée ici : mêmes scénarios, avec la vraie base et les ports en mémoire.

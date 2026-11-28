@@ -45,3 +45,20 @@ termine et ne perd jamais de données, à la manière de CanopyCheck (Dropbox).
 
 `crates/engine/Cargo.toml` (proptest en dev), `crates/engine/tests/properties.rs`,
 `crates/engine/src/`.
+
+## Hérité du ticket 010
+
+- Le monde en mémoire existe déjà : `crates/engine/tests/common/mod.rs` (arbres local et distant,
+  lignes `synced`, perturbations, exécuteur **strict** qui panique sur toute précondition violée,
+  `sync()` jusqu'au repos, `assert_converged`, `assert_nothing_lost` qui compte les corbeilles et
+  l'historique des révisions, `apply_crashing` pour un crash entre un effet et sa ligne). Les
+  générateurs `proptest` n'ont qu'à produire des suites de perturbations de ce monde ; les suites
+  d'interruption (`tests/interruptions.rs`) donnent les trois modes d'échec à reprendre en
+  propriétés (arrêt après une action, échec d'une action, crash avant l'écriture de sa ligne).
+- Le harnais hache tout d'avance (`sync()` refuse un plan avec demandes de hachage) : engendrer
+  aussi des fichiers non hachés et satisfaire `Plan::hash_requests` dans la boucle.
+- Invariants déjà vérifiés par le harnais, à garder : lignes `synced` uniques par `(parent, nom)`
+  après chaque action (`SyncedTree::new` à chaque plan), aucun rapport `Stalled` ni
+  `NoConflictName`.
+- Les noms de perturbation du harnais (`local_*`, `remote_*`) supposent des chemins existants ;
+  les générateurs doivent choisir parmi les chemins présents.

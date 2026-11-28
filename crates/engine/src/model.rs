@@ -1,0 +1,754 @@
+//! The engine's vocabulary: names, identities, and the three states it reconciles (ARCHITECTURE
+//! § 6.1): the last synced state, the local observation and the remote mirror.
+//!
+//! Every input is validated once, by its constructor, so that `reconcile` can rely on a few
+//! structural facts (parents exist and come first, names are unique per folder) and never fail.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// Linux (`NAME_MAX`) and the engine's own limit for a name on either side.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// The folder at the root of the local tree where pdrive keeps its marker and temporary files
+/// (ARCHITECTURE § 7.1, § 8.2): never scanned locally, so never applicable from the remote side.
+pub const RESERVED_ROOT_NAME: &str = ".pdrive";
+
+/// A name both sides can hold: valid UTF-8 (Proton's names are UTF-8), between 1 and 255 bytes,
+/// neither `.` nor `..`, without `/` nor NUL. Compared byte for byte: Linux and Proton's name
+/// hash are case-sensitive and do not normalize Unicode (NFC and NFD are two names, note 12 B36).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeName(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InvalidName {
+    Empty,
+    TooLong,
+    DotOrDotDot,
+    ContainsSlash,
+    ContainsNul,
+}
+
+impl fmt::Display for InvalidName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "the name is empty",
+            Self::TooLong => "the name is longer than 255 bytes",
+            Self::DotOrDotDot => "the name is `.` or `..`",
+            Self::ContainsSlash => "the name contains `/`",
+            Self::ContainsNul => "the name contains a NUL character",
+        })
+    }
+}
+
+impl std::error::Error for InvalidName {}
+
+impl NodeName {
+    pub fn new(name: String) -> Result<Self, InvalidName> {
+        if name.is_empty() {
+            Err(InvalidName::Empty)
+        } else if name.len() > MAX_NAME_BYTES {
+            Err(InvalidName::TooLong)
+        } else if name == "." || name == ".." {
+            Err(InvalidName::DotOrDotDot)
+        } else if name.contains('/') {
+            Err(InvalidName::ContainsSlash)
+        } else if name.contains('\0') {
+            Err(InvalidName::ContainsNul)
+        } else {
+            Ok(Self(name))
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for NodeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}", self.0)
+    }
+}
+
+/// A path below the local root, as the plan's local actions name their targets. Never empty: the
+/// root itself is never the object of an action.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LocalPath(Vec<NodeName>);
+
+impl LocalPath {
+    /// `None` for an empty list of components.
+    #[must_use]
+    pub fn new(components: Vec<NodeName>) -> Option<Self> {
+        if components.is_empty() {
+            None
+        } else {
+            Some(Self(components))
+        }
+    }
+
+    #[must_use]
+    pub fn components(&self) -> &[NodeName] {
+        &self.0
+    }
+}
+
+impl fmt::Display for LocalPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        for component in &self.0 {
+            write!(formatter, "{separator}{component}")?;
+            separator = "/";
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for LocalPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "LocalPath({self})")
+    }
+}
+
+/// What identifies a local file or folder across renames and moves: its `(st_dev, st_ino)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// The key of a row of the `synced` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SyncedId(pub u64);
+
+/// A remote node (file or folder). Opaque: the remote adapter validated it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LinkId(pub String);
+
+/// A revision of a remote file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RevisionId(pub String);
+
+/// A remote volume (for the root guard).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VolumeId(pub String);
+
+/// SHA-1 of a file's plaintext: what Proton's extended attributes carry, and what pdrive computes
+/// on every byte it reads or writes. The only content identity the engine trusts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Sha1Digest(pub [u8; 20]);
+
+impl fmt::Debug for Sha1Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Sha1Digest(")?;
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        formatter.write_str(")")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileSize(pub u64);
+
+/// A local modification time at the nanosecond: two edits in the same second with the same size
+/// are two edits (note 12 B25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModificationTime {
+    seconds: i64,
+    nanoseconds: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidModificationTime;
+
+impl fmt::Display for InvalidModificationTime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("nanoseconds must be below one billion")
+    }
+}
+
+impl std::error::Error for InvalidModificationTime {}
+
+impl ModificationTime {
+    pub fn new(seconds: i64, nanoseconds: u32) -> Result<Self, InvalidModificationTime> {
+        if nanoseconds < 1_000_000_000 {
+            Ok(Self {
+                seconds,
+                nanoseconds,
+            })
+        } else {
+            Err(InvalidModificationTime)
+        }
+    }
+
+    #[must_use]
+    pub fn seconds(self) -> i64 {
+        self.seconds
+    }
+
+    #[must_use]
+    pub fn nanoseconds(self) -> u32 {
+        self.nanoseconds
+    }
+}
+
+/// The fast signature of a local file. Equal to the synced one: unchanged, without hashing.
+/// Different: the content *may* have changed, and only its SHA-1 says (a `touch` is no edit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentSignature {
+    pub size: FileSize,
+    pub modified: ModificationTime,
+}
+
+/// What a local file was, as an action expects to find it again before acting (ARCHITECTURE
+/// § 8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalFileState {
+    pub identity: LocalIdentity,
+    pub signature: ContentSignature,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    File,
+    Folder,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synced state
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SyncedParent {
+    Root,
+    Node(SyncedId),
+}
+
+/// The local side of a synced file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFileBinding {
+    /// The local file that held the synced content, as it was then.
+    Bound(LocalFileState),
+    /// pdrive itself renamed the local version away as a conflict copy: the place is vacant by
+    /// pdrive's doing, which is never a deletion by the user (note 12 B19) — the remote version
+    /// is fetched again.
+    SetAside,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedFile {
+    pub local: LocalFileBinding,
+    pub sha1: Sha1Digest,
+    pub revision: RevisionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncedKind {
+    Folder { local: LocalIdentity },
+    File(SyncedFile),
+}
+
+/// One row of `synced`: what both sides had in common the last time this node was synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedNode {
+    pub id: SyncedId,
+    pub parent: SyncedParent,
+    pub name: NodeName,
+    pub remote: LinkId,
+    pub kind: SyncedKind,
+}
+
+impl SyncedNode {
+    #[must_use]
+    pub fn node_kind(&self) -> NodeKind {
+        match self.kind {
+            SyncedKind::Folder { .. } => NodeKind::Folder,
+            SyncedKind::File(_) => NodeKind::File,
+        }
+    }
+
+    #[must_use]
+    pub fn local_identity(&self) -> Option<LocalIdentity> {
+        match &self.kind {
+            SyncedKind::Folder { local } => Some(*local),
+            SyncedKind::File(SyncedFile {
+                local: LocalFileBinding::Bound(state),
+                ..
+            }) => Some(state.identity),
+            SyncedKind::File(SyncedFile {
+                local: LocalFileBinding::SetAside,
+                ..
+            }) => None,
+        }
+    }
+}
+
+/// The synced state, parents before children.
+#[derive(Debug, Clone, Default)]
+pub struct SyncedTree {
+    nodes: Vec<SyncedNode>,
+    positions: HashMap<SyncedId, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidSyncedTree {
+    DuplicateId(SyncedId),
+    MissingParent(SyncedId),
+    ParentNotFolder(SyncedId),
+    /// Some rows never reach the root (a cycle of parents).
+    Cycle(SyncedId),
+    DuplicateName(SyncedId),
+    DuplicateLocalIdentity(SyncedId),
+    DuplicateLink(SyncedId),
+}
+
+impl fmt::Display for InvalidSyncedTree {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateId(id) => write!(formatter, "synced row {} appears twice", id.0),
+            Self::MissingParent(id) => {
+                write!(formatter, "the parent of synced row {} is missing", id.0)
+            }
+            Self::ParentNotFolder(id) => {
+                write!(
+                    formatter,
+                    "the parent of synced row {} is not a folder",
+                    id.0
+                )
+            }
+            Self::Cycle(id) => write!(formatter, "synced row {} never reaches the root", id.0),
+            Self::DuplicateName(id) => {
+                write!(formatter, "synced row {} has the name of a sibling", id.0)
+            }
+            Self::DuplicateLocalIdentity(id) => {
+                write!(formatter, "synced row {} shares its local identity", id.0)
+            }
+            Self::DuplicateLink(id) => write!(formatter, "synced row {} shares its link", id.0),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSyncedTree {}
+
+impl SyncedTree {
+    /// Accepts the rows in any order; keeps them parents first.
+    pub fn new(rows: Vec<SyncedNode>) -> Result<Self, InvalidSyncedTree> {
+        let mut by_id: HashMap<SyncedId, usize> = HashMap::with_capacity(rows.len());
+        for (position, row) in rows.iter().enumerate() {
+            if by_id.insert(row.id, position).is_some() {
+                return Err(InvalidSyncedTree::DuplicateId(row.id));
+            }
+        }
+        let mut identities = HashSet::new();
+        let mut links = HashSet::new();
+        let mut names = HashSet::new();
+        let mut children: HashMap<SyncedParent, Vec<usize>> = HashMap::new();
+        for (position, row) in rows.iter().enumerate() {
+            if let SyncedParent::Node(parent) = row.parent {
+                let parent_row = by_id
+                    .get(&parent)
+                    .and_then(|&index| rows.get(index))
+                    .ok_or(InvalidSyncedTree::MissingParent(row.id))?;
+                if parent_row.node_kind() != NodeKind::Folder {
+                    return Err(InvalidSyncedTree::ParentNotFolder(row.id));
+                }
+            }
+            if !names.insert((row.parent, row.name.clone())) {
+                return Err(InvalidSyncedTree::DuplicateName(row.id));
+            }
+            if let Some(identity) = row.local_identity()
+                && !identities.insert(identity)
+            {
+                return Err(InvalidSyncedTree::DuplicateLocalIdentity(row.id));
+            }
+            if !links.insert(row.remote.clone()) {
+                return Err(InvalidSyncedTree::DuplicateLink(row.id));
+            }
+            children.entry(row.parent).or_default().push(position);
+        }
+        // Breadth-first from the root: whatever is not reached hangs on a cycle.
+        let mut order: Vec<usize> = Vec::with_capacity(rows.len());
+        let mut frontier = vec![SyncedParent::Root];
+        while let Some(parent) = frontier.pop() {
+            for &child in children.get(&parent).map_or(&[][..], Vec::as_slice) {
+                order.push(child);
+                if let Some(row) = rows.get(child) {
+                    frontier.push(SyncedParent::Node(row.id));
+                }
+            }
+        }
+        if order.len() != rows.len() {
+            let reached: HashSet<usize> = order.iter().copied().collect();
+            let stranded = rows
+                .iter()
+                .enumerate()
+                .find(|(position, _)| !reached.contains(position))
+                .map_or(SyncedId(0), |(_, row)| row.id);
+            return Err(InvalidSyncedTree::Cycle(stranded));
+        }
+        let mut slots: Vec<Option<SyncedNode>> = rows.into_iter().map(Some).collect();
+        let nodes: Vec<SyncedNode> = order
+            .into_iter()
+            .filter_map(|position| slots.get_mut(position).and_then(Option::take))
+            .collect();
+        let positions = nodes
+            .iter()
+            .enumerate()
+            .map(|(position, node)| (node.id, position))
+            .collect();
+        Ok(Self { nodes, positions })
+    }
+
+    /// Parents before children.
+    #[must_use]
+    pub fn nodes(&self) -> &[SyncedNode] {
+        &self.nodes
+    }
+
+    #[must_use]
+    pub fn get(&self, id: SyncedId) -> Option<&SyncedNode> {
+        self.positions
+            .get(&id)
+            .and_then(|&position| self.nodes.get(position))
+    }
+
+    pub(crate) fn position(&self, id: SyncedId) -> Option<usize> {
+        self.positions.get(&id).copied()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local observation
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a folder's listing is entirely known. `Unknown` freezes what is below it: nothing
+/// there is deleted, nothing is deduced from an absence (note 12 B55, B196).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Completeness {
+    Complete,
+    Unknown(UnknownReason),
+}
+
+/// Why a listing is unknown, as the observer saw it (an I/O error, a listing not yet done).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownReason(pub String);
+
+/// Index of an entry in its [`LocalObservation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalEntryId(pub usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalName {
+    Valid(NodeName),
+    /// A Linux name that is not UTF-8: Proton cannot hold it.
+    NotUtf8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HardLinks {
+    Single,
+    /// `nlink > 1`: the inode is not a node's identity, its path is (ARCHITECTURE § 6.2).
+    Multiple,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFile {
+    pub signature: ContentSignature,
+    pub links: HardLinks,
+    /// Hashed by the observer only when needed (the signature differs from the synced one, or
+    /// the plan asked for it).
+    pub sha1: Option<Sha1Digest>,
+}
+
+/// Never followed, never synced, reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnsupportedKind {
+    Symlink,
+    Fifo,
+    Socket,
+    Device,
+    /// A mount point: another file system than the root's.
+    OtherFileSystem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalEntryKind {
+    Folder(Completeness),
+    File(LocalFile),
+    Unsupported(UnsupportedKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+    /// `None`: directly under the local root.
+    pub parent: Option<LocalEntryId>,
+    pub name: LocalName,
+    pub identity: LocalIdentity,
+    pub kind: LocalEntryKind,
+}
+
+/// The scanned local tree. The root itself is not an entry: the observer fails when the root
+/// cannot be read, so it is always complete here.
+#[derive(Debug, Clone, Default)]
+pub struct LocalObservation {
+    entries: Vec<LocalEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidLocalObservation {
+    /// Parents must come before their children (a scan in preorder does).
+    ParentNotBefore(LocalEntryId),
+    ParentNotFolder(LocalEntryId),
+    DuplicateName(LocalEntryId),
+    /// Only hard-linked files share an inode.
+    DuplicateIdentity(LocalEntryId),
+    /// `.pdrive` at the root belongs to pdrive and is never observed.
+    ReservedName(LocalEntryId),
+}
+
+impl fmt::Display for InvalidLocalObservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ParentNotBefore(id) => {
+                write!(formatter, "local entry {} comes before its parent", id.0)
+            }
+            Self::ParentNotFolder(id) => {
+                write!(
+                    formatter,
+                    "the parent of local entry {} is not a folder",
+                    id.0
+                )
+            }
+            Self::DuplicateName(id) => {
+                write!(formatter, "local entry {} has the name of a sibling", id.0)
+            }
+            Self::DuplicateIdentity(id) => {
+                write!(formatter, "local entry {} shares its inode", id.0)
+            }
+            Self::ReservedName(id) => write!(formatter, "local entry {} is `.pdrive`", id.0),
+        }
+    }
+}
+
+impl std::error::Error for InvalidLocalObservation {}
+
+impl LocalObservation {
+    pub fn new(entries: Vec<LocalEntry>) -> Result<Self, InvalidLocalObservation> {
+        let mut names = HashSet::new();
+        let mut identities = HashSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let id = LocalEntryId(index);
+            if let Some(parent) = entry.parent {
+                if parent.0 >= index {
+                    return Err(InvalidLocalObservation::ParentNotBefore(id));
+                }
+                if !matches!(
+                    entries.get(parent.0).map(|parent| &parent.kind),
+                    Some(LocalEntryKind::Folder(_))
+                ) {
+                    return Err(InvalidLocalObservation::ParentNotFolder(id));
+                }
+            }
+            if let LocalName::Valid(name) = &entry.name {
+                if entry.parent.is_none() && name.as_str() == RESERVED_ROOT_NAME {
+                    return Err(InvalidLocalObservation::ReservedName(id));
+                }
+                if !names.insert((entry.parent, name.clone())) {
+                    return Err(InvalidLocalObservation::DuplicateName(id));
+                }
+            }
+            let shared = matches!(
+                &entry.kind,
+                LocalEntryKind::File(LocalFile {
+                    links: HardLinks::Multiple,
+                    ..
+                })
+            );
+            if !shared && !identities.insert(entry.identity) {
+                return Err(InvalidLocalObservation::DuplicateIdentity(id));
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[LocalEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn get(&self, id: LocalEntryId) -> Option<&LocalEntry> {
+        self.entries.get(id.0)
+    }
+
+    /// Whether nothing at all was found under the root.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote mirror
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteName {
+    Valid(NodeName),
+    /// Decrypted, but Linux cannot hold it (`/`, `..`, more than 255 bytes…): the node is
+    /// reported and frozen, never deleted (note 12 B215).
+    Unsyncable(InvalidName),
+    /// Never treated as absent (note 12 B212).
+    Undecryptable,
+}
+
+impl RemoteName {
+    /// From a decrypted name.
+    #[must_use]
+    pub fn from_decrypted(name: String) -> Self {
+        match NodeName::new(name) {
+            Ok(name) => Self::Valid(name),
+            Err(invalid) => Self::Unsyncable(invalid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFile {
+    pub revision: RevisionId,
+    /// From the revision's extended attributes; absent on some real revisions (ARCHITECTURE
+    /// § 4.5), and then "same content" is never deduced.
+    pub sha1: Option<Sha1Digest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteKind {
+    /// Whether the mirror knows every child of this folder: a remote folder is trashed only if
+    /// so, since Proton trashes its whole subtree, seen or not (note 12 B18).
+    Folder(Completeness),
+    File(RemoteFile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteNode {
+    pub link: LinkId,
+    /// The synced root's link for a node directly under it.
+    pub parent: LinkId,
+    pub name: RemoteName,
+    pub kind: RemoteKind,
+}
+
+/// Why a node the mirror knew is no longer in it: the verdict of a read by ID, the only remote
+/// proof of a deletion (ARCHITECTURE § 6.2, note 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteGone {
+    Trashed,
+    /// Moved out of the synced folder.
+    LeftScope,
+    /// Absent from two reads.
+    ConfirmedAbsent,
+}
+
+/// The remote mirror of the synced folder.
+#[derive(Debug, Clone)]
+pub struct RemoteObservation {
+    root: LinkId,
+    nodes: Vec<RemoteNode>,
+    positions: HashMap<LinkId, usize>,
+    gone: HashMap<LinkId, RemoteGone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidRemoteObservation {
+    DuplicateLink(LinkId),
+    /// The synced root is the frame, not a node.
+    RootListed,
+    GoneButPresent(LinkId),
+}
+
+impl fmt::Display for InvalidRemoteObservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateLink(link) => write!(formatter, "link {} appears twice", link.0),
+            Self::RootListed => formatter.write_str("the synced root is listed as a node"),
+            Self::GoneButPresent(link) => {
+                write!(formatter, "link {} is both present and gone", link.0)
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidRemoteObservation {}
+
+impl RemoteObservation {
+    /// Nodes in any order; a node whose parent is unknown (or that hangs on a cycle) is kept,
+    /// and frozen by the engine.
+    pub fn new(
+        root: LinkId,
+        nodes: Vec<RemoteNode>,
+        gone: HashMap<LinkId, RemoteGone>,
+    ) -> Result<Self, InvalidRemoteObservation> {
+        let mut positions = HashMap::with_capacity(nodes.len());
+        for (position, node) in nodes.iter().enumerate() {
+            if node.link == root {
+                return Err(InvalidRemoteObservation::RootListed);
+            }
+            if positions.insert(node.link.clone(), position).is_some() {
+                return Err(InvalidRemoteObservation::DuplicateLink(node.link.clone()));
+            }
+            if gone.contains_key(&node.link) {
+                return Err(InvalidRemoteObservation::GoneButPresent(node.link.clone()));
+            }
+        }
+        Ok(Self {
+            root,
+            nodes,
+            positions,
+            gone,
+        })
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &LinkId {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn nodes(&self) -> &[RemoteNode] {
+        &self.nodes
+    }
+
+    #[must_use]
+    pub fn get(&self, link: &LinkId) -> Option<&RemoteNode> {
+        self.positions
+            .get(link)
+            .and_then(|&position| self.nodes.get(position))
+    }
+
+    pub(crate) fn position(&self, link: &LinkId) -> Option<usize> {
+        self.positions.get(link).copied()
+    }
+
+    #[must_use]
+    pub fn gone(&self, link: &LinkId) -> Option<RemoteGone> {
+        self.gone.get(link).copied()
+    }
+}
