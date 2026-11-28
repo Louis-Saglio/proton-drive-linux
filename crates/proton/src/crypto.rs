@@ -832,11 +832,255 @@ pub fn derive_key_passphrase(
     }
 }
 
+/// The password typed to sign in. Only ever in memory, for the SRP exchange, and in
+/// one-password mode for the key passphrase. Never stored.
+pub struct LoginPassword(Zeroizing<String>);
+
+impl LoginPassword {
+    #[must_use]
+    pub fn new(password: String) -> Self {
+        Self(Zeroizing::new(password))
+    }
+
+    /// In one-password mode, the same password locks the keys (note 04 § 5.1).
+    #[must_use]
+    pub fn as_key_password(&self) -> KeyPassword {
+        KeyPassword::new(self.0.as_str().to_owned())
+    }
+}
+
+impl fmt::Debug for LoginPassword {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LoginPassword(<redacted>)")
+    }
+}
+
+/// The SRP password hash versions pdrive accepts: the salted ones, the only ones the official
+/// SDK modules handle (note 04 § 3.5). Older accounts are upgraded by one sign-in on the web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrpVersion {
+    V3,
+    V4,
+}
+
+impl SrpVersion {
+    /// `None` for 0, 1, 2 and anything unknown.
+    #[must_use]
+    pub fn from_number(number: i64) -> Option<Self> {
+        match number {
+            3 => Some(Self::V3),
+            4 => Some(Self::V4),
+            _ => None,
+        }
+    }
+}
+
+/// What `auth/v4/info` gives for one SRP exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrpChallenge {
+    pub version: SrpVersion,
+    /// The modulus as a cleartext-signed `OpenPGP` message; its signature is always checked.
+    pub signed_modulus: String,
+    /// Base64, 256 bytes.
+    pub server_ephemeral: String,
+    /// Base64, 10 bytes.
+    pub salt: String,
+}
+
+/// The client's half of an SRP exchange, and the proof the server must answer with.
+pub struct SrpProofs {
+    /// Base64, sent as `ClientEphemeral`.
+    pub client_ephemeral: String,
+    /// Base64, sent as `ClientProof`.
+    pub client_proof: String,
+    proof: proton_srp::SRPProof,
+}
+
+impl fmt::Debug for SrpProofs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SrpProofs(..)")
+    }
+}
+
+impl SrpProofs {
+    /// Whether `server_proof` (base64, as `auth/v4` returns it) is the one only a server that
+    /// knows the password's verifier can compute; compared in constant time. Anything that is
+    /// not base64 of the right length is a mismatch.
+    #[must_use]
+    pub fn server_proof_matches(&self, server_proof: &str) -> bool {
+        match STANDARD.decode(server_proof) {
+            Ok(bytes) if bytes.len() == self.proof.expected_server_proof.len() => {
+                self.proof.compare_server_proof(&bytes)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SrpProofsError {
+    #[error(
+        "Proton's SRP modulus is not signed by Proton's modulus key ({0}); refusing to sign in"
+    )]
+    ModulusRejected(String),
+    #[error("the SRP parameters sent by Proton are not usable: {0}")]
+    InvalidChallenge(String),
+}
+
+/// The proofs of `password` for `challenge`, after checking the modulus's signature against
+/// Proton's modulus key (bundled with `proton-srp`), its size and its primality, and the server
+/// ephemeral: no option turns these checks off.
+pub fn srp_proofs(
+    password: &LoginPassword,
+    challenge: &SrpChallenge,
+) -> Result<SrpProofs, SrpProofsError> {
+    let version = match challenge.version {
+        SrpVersion::V3 => proton_srp::SrpHashVersion::V3,
+        SrpVersion::V4 => proton_srp::SrpHashVersion::V4,
+    };
+    let classify = |error: proton_srp::SRPError| match error {
+        proton_srp::SRPError::ModulusVerify(_) | proton_srp::SRPError::InvalidModulus(_) => {
+            SrpProofsError::ModulusRejected(error.to_string())
+        }
+        other => SrpProofsError::InvalidChallenge(other.to_string()),
+    };
+    // Versions 3 and 4 hash without the username (`pmhash.rs:189-207`).
+    let auth = proton_srp::SRPAuth::with_pgp(
+        None,
+        &password.0,
+        version,
+        &challenge.salt,
+        &challenge.signed_modulus,
+        &challenge.server_ephemeral,
+    )
+    .map_err(classify)?;
+    let proof = auth.generate_proofs().map_err(classify)?;
+    Ok(SrpProofs {
+        client_ephemeral: STANDARD.encode(proof.client_ephemeral),
+        client_proof: STANDARD.encode(proof.client_proof),
+        proof,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    /// The modulus of go-srp's and proton-srp's tests (`srp_round_trip.rs`), really signed by
+    /// Proton's modulus key.
+    const SIGNED_MODULUS: &str = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\nComment: https://protonmail.com\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\nGO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N\nkvNM7qIK\n=q6vu\n-----END PGP SIGNATURE-----";
+
+    fn round_trip(password: &str, typed: &str, signed_modulus: &str) -> (bool, bool) {
+        let verifier: proton_srp::SRPVerifierB64 = proton_srp::SRPAuth::generate_verifier(
+            &proton_srp::RPGPVerifier::default(),
+            password,
+            None,
+            SIGNED_MODULUS,
+        )
+        .unwrap()
+        .into();
+        let mut server = proton_srp::ServerInteraction::new_with_modulus_extractor(
+            &proton_srp::RPGPVerifier::default(),
+            SIGNED_MODULUS,
+            &proton_srp::ServerClientVerifier::try_from(&verifier).unwrap(),
+        )
+        .unwrap();
+        let challenge = SrpChallenge {
+            version: SrpVersion::V4,
+            signed_modulus: signed_modulus.to_owned(),
+            server_ephemeral: server.generate_challenge().encode_b64(),
+            salt: verifier.salt.clone(),
+        };
+        let proofs = srp_proofs(&LoginPassword::new(typed.to_owned()), &challenge).unwrap();
+        let accepted = server.verify_proof(
+            &proton_srp::ServerClientProof::new(&proofs.client_ephemeral, &proofs.client_proof)
+                .unwrap(),
+        );
+        match accepted {
+            Ok(server_proof) => (
+                true,
+                proofs.server_proof_matches(&server_proof.encode_b64()),
+            ),
+            Err(_) => (false, false),
+        }
+    }
+
+    #[test]
+    fn srp_proofs_convince_proton_s_own_server_side_and_its_proof_convinces_us() {
+        assert_eq!(
+            round_trip("hunter2 ä\n", "hunter2 ä\n", SIGNED_MODULUS),
+            (true, true)
+        );
+        assert_eq!(
+            round_trip("hunter2", "hunter3", SIGNED_MODULUS),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_modulus_whose_signature_does_not_verify_is_refused() {
+        // One character of the signed text changed: the signature no longer matches.
+        let tampered = SIGNED_MODULUS.replacen("W2z5", "W2z6", 1);
+        let challenge = SrpChallenge {
+            version: SrpVersion::V4,
+            signed_modulus: tampered,
+            server_ephemeral: STANDARD.encode([7_u8; 256]),
+            salt: STANDARD.encode([1_u8; 10]),
+        };
+        assert!(matches!(
+            srp_proofs(&LoginPassword::new("password".to_owned()), &challenge),
+            Err(SrpProofsError::ModulusRejected(_))
+        ));
+    }
+
+    #[test]
+    fn a_wrong_or_malformed_server_proof_does_not_match() {
+        let verifier: proton_srp::SRPVerifierB64 = proton_srp::SRPAuth::generate_verifier(
+            &proton_srp::RPGPVerifier::default(),
+            "password",
+            None,
+            SIGNED_MODULUS,
+        )
+        .unwrap()
+        .into();
+        let mut server = proton_srp::ServerInteraction::new_with_modulus_extractor(
+            &proton_srp::RPGPVerifier::default(),
+            SIGNED_MODULUS,
+            &proton_srp::ServerClientVerifier::try_from(&verifier).unwrap(),
+        )
+        .unwrap();
+        let challenge = SrpChallenge {
+            version: SrpVersion::V3,
+            signed_modulus: SIGNED_MODULUS.to_owned(),
+            server_ephemeral: server.generate_challenge().encode_b64(),
+            salt: verifier.salt,
+        };
+        let proofs = srp_proofs(&LoginPassword::new("password".to_owned()), &challenge).unwrap();
+        let mut genuine = STANDARD
+            .decode(
+                server
+                    .verify_proof(
+                        &proton_srp::ServerClientProof::new(
+                            &proofs.client_ephemeral,
+                            &proofs.client_proof,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                    .encode_b64(),
+            )
+            .unwrap();
+        assert!(proofs.server_proof_matches(&STANDARD.encode(&genuine)));
+        if let Some(byte) = genuine.first_mut() {
+            *byte ^= 1;
+        }
+        assert!(!proofs.server_proof_matches(&STANDARD.encode(&genuine)));
+        assert!(!proofs.server_proof_matches("not base64!"));
+        assert!(!proofs.server_proof_matches(&STANDARD.encode([0_u8; 32])));
+        assert!(!format!("{proofs:?}").contains(&proofs.client_proof));
+    }
 
     fn fixture(name: &str) -> Value {
         let text = match name {

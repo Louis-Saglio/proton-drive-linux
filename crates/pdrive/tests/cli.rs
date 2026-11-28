@@ -16,7 +16,18 @@ fn pdrive() -> Command {
     // Whatever the developer's shell exports must not leak into the tests.
     command
         .env_remove("PDRIVE_SESSION_FILE")
-        .env_remove("PDRIVE_API_URL");
+        .env_remove("PDRIVE_API_URL")
+        // Nor may a test ever reach the developer's own keyring (a bus that does not exist) or
+        // home (one that cannot be created): what needs a home gets a temporary one.
+        .env_remove("PDRIVE_TEST_KEYRING_BUS")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/pdrive-tests-never-use-the-real-bus",
+        )
+        .env("HOME", "/nonexistent/pdrive-tests-never-use-the-real-home")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_RUNTIME_DIR");
     command
 }
 
@@ -130,12 +141,28 @@ fn whoami_reads_the_session_file_from_the_environment() {
 }
 
 #[test]
-fn whoami_without_a_session_fails_with_a_clear_message() {
-    let output = pdrive().arg("whoami").output().unwrap();
+fn whoami_without_a_session_file_uses_the_keyring_and_says_why_it_cannot() {
+    let home = tempfile::tempdir().unwrap();
+
+    let output = pdrive()
+        .arg("whoami")
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(text(&output.stderr).contains("--session-file"));
+    assert!(
+        text(&output.stderr).starts_with("Error: cannot reach the system keyring"),
+        "{}",
+        text(&output.stderr)
+    );
+    // The session's lock, in the state folder of that home, and nothing else.
+    assert!(
+        home.path()
+            .join(".local/state/pdrive/session.lock")
+            .is_file()
+    );
 }
 
 #[test]

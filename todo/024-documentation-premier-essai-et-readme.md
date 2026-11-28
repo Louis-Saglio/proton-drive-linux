@@ -40,3 +40,38 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
 ## Fichiers concernés
 
 `docs/premier-essai.md`, `README.md`, `ARCHITECTURE.md`, `crates/pdrive/tests/premier_essai.rs`.
+
+## Hérité du ticket 020
+
+- **Procédure de la première vraie connexion** (Louis, de jour ; rien de cela n'a été essayé
+  contre le vrai serveur cette nuit, le brief l'interdisait) :
+  1. démon arrêté (`pdrive stop`) : `pdrive login` est refusé tant qu'un autre processus tient la
+     session ;
+  2. `pdrive login` (ou `pdrive login --username louis`) : avertissement « application tierce »,
+     puis `Username:`, `Password:` (sans écho), `Two-factor code:` (code de l'application TOTP ou
+     code de récupération), `Second password (mailbox password):` seulement si le compte est en
+     mode deux mots de passe. Le trousseau (gnome-keyring) peut ouvrir sa boîte de dialogue s'il
+     est verrouillé ;
+  3. si Proton demande une vérification humaine : pdrive affiche une URL `https://…proton.me/…`,
+     l'ouvrir dans le navigateur, résoudre, revenir appuyer sur Entrée ; un seul rejeu. Un second
+     refus : ne pas réessayer en boucle, attendre (même consigne que pour 2028 : 24 h) ;
+  4. `Signed in as louis.` puis `pdrive whoami` (doit dire « Keys unlocked » et l'adresse de
+     signature) et `pdrive ls /` ;
+  5. vérifier dans account.proton.me → Sécurité → sessions qu'une session pdrive est apparue (son
+     nom vient de `x-pm-appversion` : `external-drive-pdrive@0.1.0-alpha`) ;
+  6. pour finir l'essai : `pdrive logout` révoque la session et l'efface du trousseau.
+- **Ce qui peut différer du faux serveur** (à noter dans `docs/premier-essai.md`) : le scope
+  `drive` est exigé après la connexion (pris du client Windows) ; si le vrai serveur ne le donne
+  pas à une application `external-drive-*`, le message « no `drive` scope » apparaît — c'est le
+  contrôle à assouplir, pas le compte à changer. Le statut exact d'un mauvais mot de passe (422 +
+  8002 supposé) et le nom du scope avant le second facteur ne sont pas dans `refs/`. pdrive
+  n'ouvre pas de session non authentifiée (`POST auth/v4/sessions`) avant `auth/v4/info` : si la
+  vérification humaine revient à chaque essai, c'est la piste (route à ajouter à la liste
+  blanche).
+- Une session du trousseau n'est **pas** confinée au dossier de test (`Sandbox::Unrestricted`) :
+  à l'étape 3, c'est le `--remote /proton-drive-linux-tests` de la commande qui limite l'essai au
+  dossier de test, plus aucun garde-fou. Le démon prend la session du trousseau sans
+  `--session-file`.
+- Le verrou de session est `~/.local/state/pdrive/session.lock` (vide, 0600). Un fichier vide à cet
+  endroit a été créé par erreur par un test le 28/11 (corrigé : les tests du binaire n'ont plus
+  accès au vrai `HOME`) ; il est inoffensif et c'est de toute façon celui que pdrive utilisera.

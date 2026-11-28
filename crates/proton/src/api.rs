@@ -574,6 +574,13 @@ impl Route {
         Route::trusted(Method::Post, "auth/v4/refresh", Effect::Writes);
     pub(crate) const MY_FILES: Route =
         Route::trusted(Method::Get, "drive/v2/shares/my-files", Effect::ReadOnly);
+    pub(crate) const AUTH_INFO: Route =
+        Route::trusted(Method::Post, "auth/v4/info", Effect::Writes);
+    pub(crate) const AUTH: Route = Route::trusted(Method::Post, "auth/v4", Effect::Writes);
+    pub(crate) const AUTH_2FA: Route = Route::trusted(Method::Post, "auth/v4/2fa", Effect::Writes);
+    pub(crate) const LOGOUT: Route = Route::trusted(Method::Delete, "auth/v4", Effect::Writes);
+    pub(crate) const KEY_SALTS: Route =
+        Route::trusted(Method::Get, "core/v4/keys/salts", Effect::ReadOnly);
 
     /// Checks `path` (relative to the API base) against the allow-list.
     pub fn new(method: Method, path: &str) -> Result<Self, RouteRefused> {
@@ -888,6 +895,148 @@ pub struct ApiFailure {
     /// `Details` of a 2500 ("already exists"); all absent for any other failure. Boxed: every
     /// request error carries an `ApiFailure`, and the details are rarely there.
     pub conflict: Box<ConflictDetails>,
+    /// `Details` of a 9001 (human verification required); `None` for any other failure, or if
+    /// they cannot be read.
+    pub human_verification: Option<Box<HumanVerificationChallenge>>,
+}
+
+/// What a 9001 asks (note 04 § 10.1): the challenge token, the methods the user may use, and the
+/// page where to solve it. Each value is kept only if it is well formed and printable: they are
+/// shown in a terminal, and a crafted one must not be able to send escape sequences to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanVerificationChallenge {
+    pub token: HumanVerificationToken,
+    /// An open set (`captcha`, `email`, `sms`, …): kept as the server names them.
+    pub methods: Vec<VerificationMethod>,
+    /// `Details.WebUrl`, only if it is an `https://` URL on a `proton.me` host.
+    pub web_url: Option<String>,
+}
+
+/// The token of a human verification challenge: shown to the user in the verification URL and
+/// sent back with the replayed request. Not a credential of the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanVerificationToken(String);
+
+impl HumanVerificationToken {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One method of a human verification (`captcha`, `email`, `sms`…).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationMethod(String);
+
+impl VerificationMethod {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl HumanVerificationChallenge {
+    /// The page where the user solves the challenge: `Details.WebUrl` when the server gave a
+    /// usable one (the field the official Rust mail client reads), otherwise the verification
+    /// page built from the token and methods, as go-proton-api's users do (note 04 § 10.2).
+    #[must_use]
+    pub fn page(&self) -> String {
+        if let Some(url) = &self.web_url {
+            return url.clone();
+        }
+        let methods: Vec<&str> = self
+            .methods
+            .iter()
+            .map(VerificationMethod::as_str)
+            .collect();
+        format!(
+            "https://verify.proton.me/?methods={}&token={}",
+            percent_encode(&methods.join(",")),
+            percent_encode(self.token.as_str())
+        )
+    }
+}
+
+/// What the user proved by solving a challenge: sent with the replay of the refused request as
+/// `x-pm-human-verification-token` and `x-pm-human-verification-token-type` (the methods,
+/// comma-separated), like go-proton-api (`manager_auth.go:140-141`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanVerificationProof {
+    token: HumanVerificationToken,
+    kind: String,
+}
+
+impl HumanVerificationProof {
+    #[must_use]
+    pub fn of(challenge: &HumanVerificationChallenge) -> Self {
+        let methods: Vec<&str> = challenge
+            .methods
+            .iter()
+            .map(VerificationMethod::as_str)
+            .collect();
+        Self {
+            token: challenge.token.clone(),
+            kind: methods.join(","),
+        }
+    }
+}
+
+/// Longest token or method kept from a 9001; anything longer is not what Proton sends.
+const MAX_CHALLENGE_TEXT: usize = 512;
+
+/// The `Details` of a 9001, or `None` if its token is missing or not plain printable ASCII.
+fn human_verification_details(details: &serde_json::Value) -> Option<HumanVerificationChallenge> {
+    let printable = |text: &str, extra: &[u8]| {
+        !text.is_empty()
+            && text.len() <= MAX_CHALLENGE_TEXT
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+    };
+    let token = details
+        .get("HumanVerificationToken")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| printable(token, b"-_=.+/~"))?;
+    let methods = details
+        .get("HumanVerificationMethods")
+        .and_then(serde_json::Value::as_array)
+        .map(|methods| {
+            methods
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|method| printable(method, b"-_"))
+                .map(|method| VerificationMethod(method.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let web_url = details
+        .get("WebUrl")
+        .and_then(serde_json::Value::as_str)
+        .filter(|url| is_verification_page(url))
+        .map(str::to_owned);
+    Some(HumanVerificationChallenge {
+        token: HumanVerificationToken(token.to_owned()),
+        methods,
+        web_url,
+    })
+}
+
+/// `https://<host>.proton.me/…` (or `https://proton.me/…`), in plain printable ASCII without
+/// spaces or quotes: a page of Proton's, safe to print.
+fn is_verification_page(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_ok = (host == "proton.me" || host.ends_with(".proton.me"))
+        && host.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        });
+    host_ok
+        && url.len() <= 2048
+        && url.bytes().all(|byte| {
+            byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'`')
+        })
 }
 
 /// What a 2500 names (`ConflictErrorDetailsDto`, `driveTypes.ts:6948-6977`): the node that holds
@@ -936,6 +1085,10 @@ impl ServerTime {
 /// How a request authenticates.
 #[derive(Clone, Copy)]
 pub(crate) enum Auth<'a> {
+    /// No session yet: the first two steps of a sign-in (`auth/v4/info`, `auth/v4`). With the
+    /// proof of a solved human verification when this request is the replay of one refused
+    /// with 9001.
+    Anonymous(Option<&'a HumanVerificationProof>),
     /// `x-pm-uid` alone: the refresh route identifies the session without a bearer token.
     Uid(&'a str),
     Bearer {
@@ -1282,6 +1435,10 @@ enum Request<'a> {
 fn with_headers<B>(builder: ureq::RequestBuilder<B>, auth: Auth<'_>) -> ureq::RequestBuilder<B> {
     let builder = builder.header("x-pm-appversion", APP_VERSION);
     match auth {
+        Auth::Anonymous(None) => builder,
+        Auth::Anonymous(Some(proof)) => builder
+            .header("x-pm-human-verification-token", proof.token.as_str())
+            .header("x-pm-human-verification-token-type", proof.kind.as_str()),
         Auth::Uid(uid) => builder.header("x-pm-uid", uid),
         Auth::Bearer { uid, access_token } => builder
             .header("x-pm-uid", uid)
@@ -1358,6 +1515,7 @@ pub(crate) fn decode_batch_item(status: u16, value: &serde_json::Value) -> Resul
                     .map(|raw| conflict_details(&raw.details))
                     .unwrap_or_default(),
             ),
+            human_verification: None,
         }),
     }
 }
@@ -1375,6 +1533,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
                 code: None,
                 message: None,
                 conflict: Box::default(),
+                human_verification: None,
             })
         };
     };
@@ -1385,6 +1544,10 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
             status,
             code: code.map(ApiCode::from_number),
             conflict: Box::new(conflict_details(&raw.details)),
+            human_verification: match code {
+                Some(9001) => human_verification_details(&raw.details).map(Box::new),
+                _ => None,
+            },
             message: raw
                 .error
                 .map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
@@ -1563,6 +1726,11 @@ mod tests {
             Route::ADDRESSES,
             Route::REFRESH,
             Route::MY_FILES,
+            Route::AUTH_INFO,
+            Route::AUTH,
+            Route::AUTH_2FA,
+            Route::LOGOUT,
+            Route::KEY_SALTS,
         ] {
             let allowed = find_allowed(route.method(), route.path()).unwrap();
             assert_eq!(allowed.effect, route.effect(), "{route:?}");
@@ -2049,6 +2217,58 @@ mod tests {
             failure.message.as_deref(),
             Some("Human verification required")
         );
+        assert_eq!(failure.human_verification, None);
+    }
+
+    #[test]
+    fn a_human_verification_challenge_is_read_and_its_page_is_safe_to_print() {
+        let Envelope::Failure(failure) = decode_envelope(
+            422,
+            br#"{"Code":9001,"Error":"CAPTCHA","Details":{"HumanVerificationToken":"tok-1_A=",
+                "HumanVerificationMethods":["captcha","email","\u001b[31m"],
+                "WebUrl":"https://verify.proton.me/?methods=captcha&token=tok-1_A%3D"}}"#,
+        ) else {
+            panic!("expected a failure");
+        };
+        let challenge = failure.human_verification.unwrap();
+        assert_eq!(challenge.token.as_str(), "tok-1_A=");
+        let methods: Vec<&str> = challenge
+            .methods
+            .iter()
+            .map(VerificationMethod::as_str)
+            .collect();
+        assert_eq!(methods, ["captcha", "email"]);
+        assert_eq!(
+            challenge.page(),
+            "https://verify.proton.me/?methods=captcha&token=tok-1_A%3D"
+        );
+        let proof = HumanVerificationProof::of(&challenge);
+        assert_eq!(proof.kind, "captcha,email");
+
+        for refused in [
+            "http://verify.proton.me/",
+            "https://verify.proton.me.evil.test/",
+            "https://evil.test/?proton.me",
+            "https://verify.proton.me/\u{1b}[2J",
+            "https://verify.proton.me/ space",
+        ] {
+            assert!(!is_verification_page(refused), "{refused:?}");
+        }
+        let built = HumanVerificationChallenge {
+            web_url: None,
+            ..*challenge
+        };
+        assert_eq!(
+            built.page(),
+            "https://verify.proton.me/?methods=captcha%2Cemail&token=tok-1_A%3D"
+        );
+        let Envelope::Failure(failure) = decode_envelope(
+            422,
+            br#"{"Code":9001,"Details":{"HumanVerificationToken":"bad token"}}"#,
+        ) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(failure.human_verification, None);
     }
 
     #[test]
@@ -2096,6 +2316,7 @@ mod tests {
                 code: None,
                 message: None,
                 conflict: Box::default(),
+                human_verification: None,
             },
             retry_after,
         }

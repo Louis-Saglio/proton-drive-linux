@@ -25,7 +25,9 @@ use pdrive_proton::drive::{
     open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
-use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
+use pdrive_proton::session::{
+    AuthenticatedClient, FileSessionStore, OpenSessionFileError, RequestError, SessionStore,
+};
 
 mod cli;
 pub mod daemon;
@@ -33,13 +35,19 @@ mod exclude;
 pub mod ipc;
 pub mod local;
 pub mod local_time;
+mod login;
 pub mod remote;
+pub mod secret_store;
 pub mod state;
 pub mod sync;
 use local::PartFile;
 use local::fs::{DiskFs, OpenDiskFsError};
 use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootProblem};
 use pdrive_engine::{ConflictTime, DeviceName};
+use secret_store::{
+    AcquireSessionLockError, OpenSecretServiceStoreError, Prompting, SecretServiceAccess,
+    SecretServiceError, SecretServiceStore, SessionLock,
+};
 use state::{Settings, StateDb, UnixSeconds};
 use sync::{Clock, Now, Outcome, Report, SyncError, SyncOptions, Uninterrupted};
 
@@ -79,6 +87,9 @@ pub struct Environment {
     /// `PDRIVE_SYSTEMCTL`: the program `pdrive start` and `stop` run instead of `systemctl`
     /// (accepted only with `PDRIVE_API_URL`: the tests' stand-in).
     pub systemctl: Option<OsString>,
+    /// Whether the session may be read from and written to the Secret Service (decided by
+    /// `main`; never in the in-process tests).
+    pub secret_service: SecretServiceAccess,
 }
 
 const THIRD_PARTY_NOTICE: &str =
@@ -103,11 +114,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Sign in to Proton with the password (and the two-factor code, and the second password,
+    /// if the account has them). The session is kept in the system keyring; the password never
+    /// is.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Login {
+        /// The Proton username or address (asked if not given).
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+    },
+    /// Sign out: the session is revoked on Proton's side and removed from the system keyring.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Logout,
     /// Show the Proton account in use, its storage, and whether its keys unlock.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Whoami {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
     },
@@ -118,8 +142,9 @@ enum Command {
         /// and the entries that are not in the folder for the user (drafts, trash).
         #[arg(short, long)]
         long: bool,
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// Folder (or file) in "My files", from its root: `/`, `/Documents/2026`.
@@ -130,8 +155,9 @@ enum Command {
     /// /proton-drive-linux-tests (or that folder itself, at the root).
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Mkdir {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// The folder to create, from the root of "My files": `/Documents/2026`.
@@ -141,8 +167,9 @@ enum Command {
     /// to a new name. With an imported session, only inside /proton-drive-linux-tests.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Mv {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         source: String,
@@ -152,8 +179,9 @@ enum Command {
     /// With an imported session, only /proton-drive-linux-tests or a folder inside it.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Init {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// The local folder (created if it does not exist; an existing one is merged, nothing
@@ -168,8 +196,9 @@ enum Command {
     /// trash on the other side; conflicts keep both versions.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Sync {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// Sync until both sides agree, then exit (the continuous sync is `pdrive daemon`).
@@ -187,8 +216,9 @@ enum Command {
     /// Local changes are seen as they happen, remote ones within about 30 seconds.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Daemon {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
     },
@@ -246,8 +276,9 @@ enum Command {
     /// /proton-drive-linux-tests.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Get {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// The file, from the root of "My files": `/Documents/report.pdf`.
@@ -260,8 +291,9 @@ enum Command {
     /// version history). With an imported session, only into /proton-drive-linux-tests.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Put {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         /// If the file exists, upload a new version of it; refused if it changes in Proton
@@ -279,8 +311,9 @@ enum Command {
     /// /proton-drive-linux-tests.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Rm {
-        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
-        /// whenever the session is refreshed.
+        /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`), for the tests on a
+        /// real account; without it, the session of `pdrive login`. Rewritten in place whenever
+        /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
         #[arg(required = true)]
@@ -339,6 +372,8 @@ pub fn run(
         }
     };
     match cli.command {
+        Command::Login { username } => login::login(username, environment, stdout, stderr),
+        Command::Logout => login::logout(environment, stdout, stderr),
         Command::Whoami { session_file } => whoami(session_file, environment, stdout, stderr),
         Command::Ls {
             long,
@@ -464,50 +499,136 @@ fn fail(stderr: &mut dyn Write, message: &str) -> Result<Exit, RunError> {
 /// Requests per second (and burst) against a server on the loopback: the tests' fake server.
 const LOOPBACK_PACE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(999);
 
-/// Opens the imported session against the API. `Err` is the message for the user.
-fn connect(
-    session_file: Option<PathBuf>,
-    environment: &Environment,
-) -> Result<AuthenticatedClient, String> {
-    connect_with(session_file, environment, &|policy| policy)
+/// Where the session comes from, which decides where pdrive may write (ARCHITECTURE § 4.2,
+/// § 14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionSource {
+    /// `--session-file` or `PDRIVE_SESSION_FILE`: the real-account tests' imported session.
+    /// Writes are confined to the test folder.
+    Imported(PathBuf),
+    /// `pdrive login`'s session, in the Secret Service: everywhere in "My files".
+    Keyring,
 }
 
-/// [`connect`], the network policy adjusted by `tune` (the daemon's tests).
-fn connect_with(
-    session_file: Option<PathBuf>,
-    environment: &Environment,
-    tune: &dyn Fn(NetworkPolicy) -> NetworkPolicy,
-) -> Result<AuthenticatedClient, String> {
-    let Some(path) = session_file.or_else(|| environment.session_file.clone().map(PathBuf::from))
-    else {
-        return Err(
-            "Not signed in: pass --session-file <PATH> or set PDRIVE_SESSION_FILE.".to_owned(),
-        );
-    };
-    let (base, policy) = match &environment.api_url {
-        None => (ApiBase::production(), NetworkPolicy::PRODUCTION),
+impl SessionSource {
+    fn of(session_file: Option<PathBuf>, environment: &Environment) -> Self {
+        match session_file.or_else(|| environment.session_file.clone().map(PathBuf::from)) {
+            Some(path) => Self::Imported(path),
+            None => Self::Keyring,
+        }
+    }
+}
+
+/// Where the session came from, kept with the connection: it decides the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Imported,
+    Keyring,
+}
+
+/// A session opened against the API.
+struct Connected {
+    client: AuthenticatedClient,
+    origin: Origin,
+}
+
+/// Why no session could be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFailure {
+    /// There is no usable session: only a new one (`pdrive login`, another file) helps.
+    SignedOut,
+    /// The keyring is locked or unreachable, or another process holds the session: later.
+    TryLater,
+    /// Anything else (a bad file, a bad API base).
+    Failed,
+}
+
+/// The API base and its pace: production, or a fake server on the loopback.
+fn api_base(environment: &Environment) -> Result<(ApiBase, NetworkPolicy), String> {
+    match &environment.api_url {
+        None => Ok((ApiBase::production(), NetworkPolicy::PRODUCTION)),
         Some(url) => match url.to_str().map(ApiBase::loopback) {
             // The pace protects Proton's servers; a fake server on the loopback needs no sparing,
             // and a sync test sends hundreds of requests.
-            Some(Ok(base)) => (
+            Some(Ok(base)) => Ok((
                 base,
                 NetworkPolicy {
                     requests_per_second: LOOPBACK_PACE,
                     burst: LOOPBACK_PACE,
                     ..NetworkPolicy::PRODUCTION
                 },
-            ),
-            Some(Err(error)) => return Err(format!("Error: {error}")),
-            None => {
-                return Err(
-                    "Error: the API base override must be http://127.0.0.1:<port>/".to_owned(),
-                );
-            }
+            )),
+            Some(Err(error)) => Err(format!("Error: {error}")),
+            None => Err("Error: the API base override must be http://127.0.0.1:<port>/".to_owned()),
         },
+    }
+}
+
+/// Opens the session against the API. `Err` is the message for the user.
+fn connect(session_file: Option<PathBuf>, environment: &Environment) -> Result<Connected, String> {
+    connect_with(
+        &SessionSource::of(session_file, environment),
+        environment,
+        Prompting::Allowed,
+        &|policy| policy,
+    )
+    .map_err(|(_, message)| message)
+}
+
+/// [`connect`] from `source`, the keyring allowed to prompt or not, the network policy adjusted
+/// by `tune` (the daemon's tests).
+fn connect_with(
+    source: &SessionSource,
+    environment: &Environment,
+    prompting: Prompting,
+    tune: &dyn Fn(NetworkPolicy) -> NetworkPolicy,
+) -> Result<Connected, (ConnectFailure, String)> {
+    let (base, policy) =
+        api_base(environment).map_err(|message| (ConnectFailure::Failed, message))?;
+    let (store, origin): (Box<dyn SessionStore>, Origin) = match source {
+        SessionSource::Imported(path) => (
+            Box::new(FileSessionStore::open(path).map_err(|error| {
+                // A file that is missing or unusable is waited out until it changes, like a
+                // session that expired.
+                let failure = match error {
+                    OpenSessionFileError::AlreadyLocked { .. } => ConnectFailure::TryLater,
+                    _ => ConnectFailure::SignedOut,
+                };
+                (failure, format!("Error: {error}"))
+            })?),
+            Origin::Imported,
+        ),
+        SessionSource::Keyring => {
+            let folder =
+                state_folder(environment).map_err(|message| (ConnectFailure::Failed, message))?;
+            let lock = SessionLock::acquire(&folder).map_err(|error| {
+                let failure = match error {
+                    AcquireSessionLockError::Busy => ConnectFailure::TryLater,
+                    AcquireSessionLockError::Io { .. } => ConnectFailure::Failed,
+                };
+                (failure, format!("Error: {error}"))
+            })?;
+            let store = SecretServiceStore::open(lock, environment.secret_service, prompting)
+                .map_err(|error| match error {
+                    OpenSecretServiceStoreError::NotSignedIn => {
+                        (ConnectFailure::SignedOut, error.to_string())
+                    }
+                    OpenSecretServiceStoreError::Keyring(
+                        SecretServiceError::Unreadable(_) | SecretServiceError::Ambiguous,
+                    ) => (ConnectFailure::SignedOut, format!("Error: {error}")),
+                    OpenSecretServiceStoreError::Keyring(SecretServiceError::Refused) => {
+                        (ConnectFailure::Failed, format!("Error: {error}"))
+                    }
+                    OpenSecretServiceStoreError::Keyring(_) => {
+                        (ConnectFailure::TryLater, format!("Error: {error}"))
+                    }
+                })?;
+            (Box::new(store), Origin::Keyring)
+        }
     };
-    let store = FileSessionStore::open(path).map_err(|error| format!("Error: {error}"))?;
-    AuthenticatedClient::new(ApiClient::new(base, tune(policy)), Box::new(store))
-        .map_err(|error| format!("Error: {error}"))
+    let client = AuthenticatedClient::new(ApiClient::new(base, tune(policy)), store)
+        .map_err(|error| (ConnectFailure::Failed, format!("Error: {error}")))?;
+    Ok(Connected { client, origin })
 }
 
 /// The account's keys, or the message for the user.
@@ -553,6 +674,7 @@ fn ls(
         client,
         account,
         my_files,
+        ..
     } = match open_remote(session_file, environment) {
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
@@ -596,11 +718,12 @@ struct Remote {
     client: AuthenticatedClient,
     account: AccountKeys,
     my_files: MyFiles,
+    origin: Origin,
 }
 
 /// Connects and opens "My files". `Err` is the message for the user.
 fn open_remote(session_file: Option<PathBuf>, environment: &Environment) -> Result<Remote, String> {
-    let client = connect(session_file, environment)?;
+    let Connected { client, origin } = connect(session_file, environment)?;
     let account = account_keys(&client)?;
     let my_files = match open_my_files(&client, &account) {
         Ok(my_files) => my_files,
@@ -613,6 +736,7 @@ fn open_remote(session_file: Option<PathBuf>, environment: &Environment) -> Resu
         client,
         account,
         my_files,
+        origin,
     })
 }
 
@@ -654,15 +778,37 @@ fn find_test_folder(remote: &Remote) -> Result<Option<ListedNode>, String> {
     }
 }
 
-/// Every write of the diagnostic commands goes through the sandbox: the only way to sign in
-/// today is an imported session, and an imported session is how the real-account tests run
-/// (ARCHITECTURE § 14).
-fn sandboxed<'a>(remote: &'a Remote, test_folder: &ListedNode) -> DriveClient<'a> {
+/// Where a command may write and download (ARCHITECTURE § 14).
+enum Reach {
+    /// The session of `pdrive login`: all of "My files".
+    Everywhere,
+    /// An imported session, the real-account tests': strictly inside the test folder, which the
+    /// sandbox then knows by ID and checks every write against (`pdrive_proton::sandbox`).
+    TestFolder(Box<ListedNode>),
+}
+
+/// The reach of `remote`'s session; `missing` is the message when an imported session's test
+/// folder does not exist.
+fn reach(remote: &Remote, missing: &str) -> Result<Reach, String> {
+    match remote.origin {
+        Origin::Keyring => Ok(Reach::Everywhere),
+        Origin::Imported => match find_test_folder(remote)? {
+            Some(folder) => Ok(Reach::TestFolder(Box::new(folder))),
+            None => Err(missing.to_owned()),
+        },
+    }
+}
+
+/// Every write goes through the sandbox of the session's reach.
+fn drive<'a>(remote: &'a Remote, reach: &Reach) -> DriveClient<'a> {
     DriveClient::new(
         &remote.client,
         &remote.account,
         &remote.my_files,
-        Sandbox::TestFolder(test_folder.node().link_id.clone()),
+        match reach {
+            Reach::Everywhere => Sandbox::Unrestricted,
+            Reach::TestFolder(folder) => Sandbox::TestFolder(folder.node().link_id.clone()),
+        },
     )
 }
 
@@ -714,19 +860,20 @@ fn mkdir(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(test_folder) => test_folder,
-        Err(message) => return fail(stderr, &message),
-    };
-    let created = if parent_path.is_root() && name.as_str() == TEST_FOLDER_NAME {
-        // The one write outside the sandbox: the sandbox itself.
-        if test_folder.is_some() {
-            return fail(stderr, &format!("Error: {path} already exists"));
+    let created = if remote.origin == Origin::Imported
+        && parent_path.is_root()
+        && name.as_str() == TEST_FOLDER_NAME
+    {
+        // The one write outside the sandbox of an imported session: the sandbox itself.
+        match find_test_folder(&remote) {
+            Ok(Some(_)) => return fail(stderr, &format!("Error: {path} already exists")),
+            Ok(None) => create_test_folder(&remote.client, &remote.account, &remote.my_files),
+            Err(message) => return fail(stderr, &message),
         }
-        create_test_folder(&remote.client, &remote.account, &remote.my_files)
     } else {
-        let Some(test_folder) = test_folder else {
-            return fail(stderr, NO_TEST_FOLDER);
+        let reach = match reach(&remote, NO_TEST_FOLDER) {
+            Ok(reach) => reach,
+            Err(message) => return fail(stderr, &message),
         };
         let parent = match folder_at(&remote, &parent_path) {
             Ok(parent) => parent,
@@ -735,7 +882,7 @@ fn mkdir(
         let Some(folder) = parent.folder() else {
             return fail(stderr, &format!("Error: {parent_path}: not a folder"));
         };
-        sandboxed(&remote, &test_folder).create_folder(folder, &name)
+        drive(&remote, &reach).create_folder(folder, &name)
     };
     match created {
         Ok(_) => {
@@ -772,9 +919,8 @@ fn mv(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(test_folder)) => test_folder,
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+    let reach = match reach(&remote, NO_TEST_FOLDER) {
+        Ok(reach) => reach,
         Err(message) => return fail(stderr, &message),
     };
     let source_parent = match folder_at(&remote, &source_parent_path) {
@@ -819,7 +965,7 @@ fn mv(
     let (Some(from), Some(to)) = (source_parent.folder(), target_parent.folder()) else {
         return fail(stderr, "Error: a folder on the way cannot be opened");
     };
-    let drive = sandboxed(&remote, &test_folder);
+    let drive = drive(&remote, &reach);
     let result = if from.link_id() == to.link_id() {
         if node
             .name
@@ -882,9 +1028,8 @@ fn get(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(test_folder)) => test_folder,
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER_TO_READ),
+    let reach = match reach(&remote, NO_TEST_FOLDER_TO_READ) {
+        Ok(reach) => reach,
         Err(message) => return fail(stderr, &message),
     };
     let parent = match folder_at(&remote, &parent_path) {
@@ -905,7 +1050,7 @@ fn get(
         Ok(part) => part,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    let report = match sandboxed(&remote, &test_folder).download(&file, folder, part.writer()) {
+    let report = match drive(&remote, &reach).download(&file, folder, part.writer()) {
         Ok(report) => report,
         Err(error) => {
             part.discard();
@@ -1022,9 +1167,8 @@ fn put(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(test_folder)) => test_folder,
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER_TO_WRITE),
+    let reach = match reach(&remote, NO_TEST_FOLDER_TO_WRITE) {
+        Ok(reach) => reach,
         Err(message) => return fail(stderr, &message),
     };
     // Like cp(1): into a folder that exists, under the file's own name; otherwise to that name.
@@ -1071,7 +1215,7 @@ fn put(
         Ok(name) => name,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    let drive = sandboxed(&remote, &test_folder);
+    let drive = drive(&remote, &reach);
     let size = ByteCount::new(before.len());
     let uploaded_size = 'upload: {
         // As for a new name, the server's refusal says the name is taken, like the SDKs: no
@@ -1209,9 +1353,8 @@ fn rm(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(test_folder)) => test_folder,
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+    let reach = match reach(&remote, NO_TEST_FOLDER) {
+        Ok(reach) => reach,
         Err(message) => return fail(stderr, &message),
     };
     // Every path is found before anything is trashed: one that is missing stops them all.
@@ -1226,7 +1369,7 @@ fn rm(
         }
     }
     let targets: Vec<&RemoteNode> = nodes.iter().map(|(_, node)| node).collect();
-    let outcomes = match sandboxed(&remote, &test_folder).trash(&targets) {
+    let outcomes = match drive(&remote, &reach).trash(&targets) {
         Ok(outcomes) => outcomes,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
@@ -1379,16 +1522,6 @@ fn init(
     let Some(remote_path) = parse_path(remote_path, stderr)? else {
         return Ok(Exit::Usage);
     };
-    // The only sessions today are imported ones, which only ever write in the test folder.
-    if remote_path.segments().first().map(String::as_str) != Some(TEST_FOLDER_NAME) {
-        writeln!(
-            stderr,
-            "Error: with an imported session, pdrive only syncs /{TEST_FOLDER_NAME} or a folder \
-             inside it"
-        )
-        .map_err(RunError::Output)?;
-        return Ok(Exit::Usage);
-    }
     let local = match std::path::absolute(local) {
         Ok(local) => local,
         Err(error) => return fail(stderr, &format!("Error: {}: {error}", local.display())),
@@ -1415,10 +1548,20 @@ fn init(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    match find_test_folder(&remote) {
-        Ok(Some(_)) => {}
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
-        Err(message) => return fail(stderr, &message),
+    // An imported session only ever writes in the test folder: it only syncs below it.
+    if remote.origin == Origin::Imported
+        && remote_path.segments().first().map(String::as_str) != Some(TEST_FOLDER_NAME)
+    {
+        writeln!(
+            stderr,
+            "Error: with an imported session, pdrive only syncs /{TEST_FOLDER_NAME} or a folder \
+             inside it"
+        )
+        .map_err(RunError::Output)?;
+        return Ok(Exit::Usage);
+    }
+    if let Err(message) = reach(&remote, NO_TEST_FOLDER) {
+        return fail(stderr, &message);
     }
     let folder = match folder_at(&remote, &remote_path) {
         Ok(folder) => folder,
@@ -1555,9 +1698,8 @@ fn sync(
         Ok(remote) => remote,
         Err(message) => return fail(stderr, &message),
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(test_folder)) => test_folder,
-        Ok(None) => return fail(stderr, NO_TEST_FOLDER),
+    let reach = match reach(&remote, NO_TEST_FOLDER) {
+        Ok(reach) => reach,
         Err(message) => return fail(stderr, &message),
     };
     let root = match resolve_path(
@@ -1600,7 +1742,7 @@ fn sync(
         &remote.client,
         &remote.account,
         &remote.my_files,
-        sandboxed(&remote, &test_folder),
+        drive(&remote, &reach),
         root,
     );
     let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
@@ -1877,7 +2019,7 @@ fn whoami(
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
     let client = match connect(session_file, environment) {
-        Ok(client) => client,
+        Ok(connected) => connected.client,
         Err(message) => return fail(stderr, &message),
     };
     let user = match fetch_user_info(&client) {
@@ -2075,12 +2217,40 @@ mod tests {
     }
 
     #[test]
-    fn whoami_without_session_fails_clearly() {
-        let (exit, stdout, stderr) = invoke(&["whoami"]);
+    fn without_a_session_file_the_keyring_is_used_and_never_reached_from_a_test() {
+        let state = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            state_home: Some(state.path().as_os_str().to_owned()),
+            ..Environment::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let exit = run(
+            &[OsString::from("whoami")],
+            &environment,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
 
         assert_eq!(exit, Exit::Failure);
         assert!(stdout.is_empty());
-        assert!(stderr.contains("PDRIVE_SESSION_FILE"));
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(
+            stderr.contains("the system keyring is not available to pdrive here"),
+            "{stderr}"
+        );
+        // The session's lock is taken first: its folder is the state folder, made private.
+        let lock = state.path().join("pdrive/session.lock");
+        assert!(lock.is_file());
+        let mode = std::fs::metadata(state.path().join("pdrive"))
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o700
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ use pdrive_proton::account::{
 };
 use pdrive_proton::api::NetworkPolicy;
 use pdrive_proton::drive::{
-    ListFolderError, ListedNode, OpenMyFilesError, ResolvePathError, open_my_files, resolve_path,
+    ListFolderError, OpenMyFilesError, ResolvePathError, open_my_files, resolve_path,
 };
 use pdrive_proton::session::RequestError;
 
@@ -52,14 +52,15 @@ use crate::ipc::ExclusionsView;
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::local::watch::{self, Coverage, WatchSignal};
 use crate::remote::{EventPage, EventsError, RemoteDrive};
+use crate::secret_store::Prompting;
 use crate::state::{Settings, StateDb, UnixSeconds};
 use crate::sync::{
     self, Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Recovery, Report,
     Retries, SyncError, SyncOptions,
 };
 use crate::{
-    Environment, Exit, NO_TEST_FOLDER, Remote, SIGNED_OUT, connect_with, epoch, find_test_folder,
-    local_time, open_state, root_problem_message, sandboxed,
+    ConnectFailure, Connected, Environment, Exit, NO_TEST_FOLDER, Reach, Remote, SIGNED_OUT,
+    SessionSource, connect_with, drive, epoch, local_time, open_state, reach, root_problem_message,
 };
 use schedule::{Elapsed, PollEnd, RunEnd, Schedule, Timings, Work};
 
@@ -225,16 +226,16 @@ fn ended_by(error: &RequestError) -> Ended {
     }
 }
 
-/// An opened "My files" and its test folder (the sandbox of an imported session).
+/// An opened "My files" and where the session may write (the test folder of an imported one).
 struct Target {
     remote: Remote,
-    test_folder: ListedNode,
+    reach: Reach,
 }
 
-/// Signs in with the session file and opens "My files" (about ten requests, once per
-/// connection: the daemon then keeps the session and the keys).
+/// Signs in with the session (file or keyring) and opens "My files" (about ten requests, once
+/// per connection: the daemon then keeps the session and the keys).
 fn open_target(
-    session_file: &Path,
+    source: &SessionSource,
     environment: &Environment,
     timings: &Timings,
 ) -> Result<Target, Ended> {
@@ -243,11 +244,19 @@ fn open_target(
         backoff_base: timings.network_backoff.unwrap_or(policy.backoff_base),
         ..policy
     };
-    let client = connect_with(Some(session_file.to_path_buf()), environment, &tune)
-        .map_err(|message| Ended::SignedOut(message.trim_start_matches("Error: ").to_owned()))?;
+    // Never a keyring dialog popping up in the background: a locked keyring is waited out.
+    let Connected { client, origin } = connect_with(source, environment, Prompting::Never, &tune)
+        .map_err(|(failure, message)| {
+        let reason = message.trim_start_matches("Error: ").to_owned();
+        match failure {
+            ConnectFailure::SignedOut => Ended::SignedOut(reason),
+            ConnectFailure::TryLater => Ended::Attention(reason),
+            ConnectFailure::Failed => Ended::Failed(reason),
+        }
+    })?;
     let user = fetch_user_info(&client).map_err(|error| match error {
         FetchUserInfoError::Request(request) => ended_by(&request),
-        error => Ended::Unreachable(error.to_string()),
+        error @ FetchUserInfoError::Read(_) => Ended::Unreachable(error.to_string()),
     })?;
     let account = unlock_account_keys(&client, &user.keys).map_err(|error| match error {
         UnlockAccountKeysError::Request(request) => ended_by(&request),
@@ -269,19 +278,17 @@ fn open_target(
         client,
         account,
         my_files,
+        origin,
     };
-    let test_folder = match find_test_folder(&remote) {
-        Ok(Some(folder)) => folder,
-        Ok(None) => return Err(Ended::Attention(NO_TEST_FOLDER.to_owned())),
+    let reach = match reach(&remote, NO_TEST_FOLDER) {
+        Ok(reach) => reach,
+        Err(message) if message == NO_TEST_FOLDER => return Err(Ended::Attention(message)),
         Err(_) if remote.client.is_signed_out() => {
             return Err(Ended::SignedOut(SIGNED_OUT.to_owned()));
         }
         Err(message) => return Err(Ended::Unreachable(message)),
     };
-    Ok(Target {
-        remote,
-        test_folder,
-    })
+    Ok(Target { remote, reach })
 }
 
 /// A path the watcher reported, as the engine names it; `None` for what pdrive does not sync
@@ -334,17 +341,41 @@ fn effect_paths(effect: &Effect) -> Vec<LocalPath> {
     }
 }
 
-/// What the session file is now, to notice when it is replaced.
-fn file_stamp(path: &Path) -> Option<(u64, i64, i64, u64)> {
+/// What the stored session is now, to notice when it is replaced: the file's identity and
+/// size, or the keyring's session itself (compared in memory, never written anywhere). `None`
+/// when it cannot be read now (no file, no item, a locked keyring, a `pdrive login` holding the
+/// session): only a readable change ends the wait.
+#[derive(PartialEq, Eq)]
+enum SessionStamp {
+    File(Option<(u64, i64, i64, u64)>),
+    Keyring(Option<pdrive_proton::session::Session>),
+}
+
+fn session_stamp(source: &SessionSource, environment: &Environment) -> SessionStamp {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|metadata| {
-        (
-            metadata.ino(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.len(),
-        )
-    })
+    match source {
+        SessionSource::Imported(path) => {
+            SessionStamp::File(std::fs::metadata(path).ok().map(|metadata| {
+                (
+                    metadata.ino(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.len(),
+                )
+            }))
+        }
+        SessionSource::Keyring => SessionStamp::Keyring(
+            crate::state_folder(environment)
+                .ok()
+                .and_then(|folder| crate::secret_store::SessionLock::acquire(&folder).ok())
+                .and_then(|lock| {
+                    crate::secret_store::stored(&lock, environment.secret_service, Prompting::Never)
+                        .ok()
+                        .flatten()
+                })
+                .map(|stored| stored.session),
+        ),
+    }
 }
 
 /// A number in 0..=400 for the ±20 % of the poll: from the kernel, or the middle without it.
@@ -411,6 +442,29 @@ impl Control {
 
     fn set_activity(&mut self, activity: Activity) {
         self.publish(|snapshot| snapshot.activity = activity);
+    }
+
+    /// A refresh whose save failed (a keyring locked meanwhile, a full disk) left the only
+    /// copy of the session in `client`: it is kept, and the save tried again, until it works or
+    /// the daemon is stopped. Dropping it would lose the session for good, its previous refresh
+    /// token being consumed.
+    fn keep_until_saved(&mut self, client: &pdrive_proton::session::AuthenticatedClient) {
+        while client.has_unsaved_session() {
+            match client.save_pending() {
+                Ok(()) => {
+                    Log::info("The refreshed session is saved");
+                    return;
+                }
+                Err(error) => self.set_activity(Activity::NeedsAttention(format!(
+                    "the refreshed session cannot be saved ({error}); retrying, and it is lost if \
+                     pdrive stops before it is saved"
+                ))),
+            }
+            let retry = self.schedule.timings().attention_retry;
+            if self.sleep(retry).is_err() {
+                return;
+            }
+        }
     }
 
     fn paused(&self) -> bool {
@@ -924,7 +978,7 @@ impl Control {
             &remote.client,
             &remote.account,
             &remote.my_files,
-            sandboxed(remote, &target.test_folder),
+            drive(remote, &target.reach),
             root,
         );
         Log::info("Connected to Proton Drive");
@@ -1042,12 +1096,8 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
             return Exit::Usage;
         }
     };
-    let Some(session_file) =
-        session_file.or_else(|| environment.session_file.clone().map(PathBuf::from))
-    else {
-        Log::error("Not signed in: pass --session-file <PATH> or set PDRIVE_SESSION_FILE.");
-        return Exit::Usage;
-    };
+    // Without a session file, the keyring's: `pdrive login`, now or later (the daemon waits).
+    let source = SessionSource::of(session_file, environment);
     // The instance lock is held for the daemon's whole life: `sync --once` and the diagnostic
     // commands that open the database are refused meanwhile.
     let db = match open_state(environment) {
@@ -1185,17 +1235,18 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
                 let recovered = control.recover_once(&mut local);
                 match recovered {
                     Err(message) => Ended::Failed(message),
-                    Ok(()) => match open_target(
-                        &session_file,
-                        &control.environment,
-                        control.schedule.timings(),
-                    ) {
-                        Err(ended) => ended,
-                        Ok(target) => {
-                            unreachable = 0;
-                            control.connected(&target, &mut local)
+                    Ok(()) => {
+                        match open_target(&source, &control.environment, control.schedule.timings())
+                        {
+                            Err(ended) => ended,
+                            Ok(target) => {
+                                unreachable = 0;
+                                let ended = control.connected(&target, &mut local);
+                                control.keep_until_saved(&target.remote.client);
+                                ended
+                            }
                         }
-                    },
+                    }
                 }
             }
         };
@@ -1203,15 +1254,18 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
             Ended::Stop => break,
             Ended::SignedOut(reason) => {
                 control.set_activity(Activity::NeedsAttention(reason));
-                // Nothing works until the session is replaced: wait for the file to change.
-                let stamp = file_stamp(&session_file);
+                // Nothing works until the session is replaced (a new file, `pdrive login`): wait
+                // for it to change, without ever trying the dead one again. The keyring's lock
+                // is not held meanwhile, so that `pdrive login` can store the new session.
+                let stamp = session_stamp(&source, &control.environment);
                 let retry = control.schedule.timings().attention_retry;
                 loop {
                     if let Err(Stopping) = control.sleep(retry) {
                         break Err(Stopping);
                     }
-                    if file_stamp(&session_file) != stamp {
-                        Log::info("The session file changed: signing in again");
+                    let now = session_stamp(&source, &control.environment);
+                    if now != stamp && !matches!(now, SessionStamp::Keyring(None)) {
+                        Log::info("The session changed: signing in again");
                         break Ok(());
                     }
                 }

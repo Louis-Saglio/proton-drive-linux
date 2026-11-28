@@ -10,11 +10,19 @@ use crate::crypto::{
 };
 use crate::session::{AuthenticatedClient, KeyPassphrase, RequestError};
 
+pub mod login;
+
 /// Account name as Proton shows it (the username, or the address for accounts without one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountName(String);
 
 impl AccountName {
+    /// As a session store kept it (the name of the account it belongs to).
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self(name)
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -118,9 +126,7 @@ struct RawUserKey {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum FetchUserInfoError {
-    #[error(transparent)]
-    Request(RequestError),
+pub enum ReadUserInfoError {
     // Deliberately without the parser's message: it may quote values of the response.
     #[error("unexpected response from core/v4/users (line {line}, column {column})")]
     Unexpected { line: usize, column: usize },
@@ -128,13 +134,10 @@ pub enum FetchUserInfoError {
     Nameless,
 }
 
-/// `GET core/v4/users`.
-pub fn fetch_user_info(client: &AuthenticatedClient) -> Result<UserInfo, FetchUserInfoError> {
-    let body = client
-        .request(&Route::USERS, None)
-        .map_err(FetchUserInfoError::Request)?;
+/// The body of `GET core/v4/users`.
+fn read_user_info(body: &[u8]) -> Result<UserInfo, ReadUserInfoError> {
     let response: UsersResponse =
-        serde_json::from_slice(&body).map_err(|error| FetchUserInfoError::Unexpected {
+        serde_json::from_slice(body).map_err(|error| ReadUserInfoError::Unexpected {
             line: error.line(),
             column: error.column(),
         })?;
@@ -143,7 +146,7 @@ pub fn fetch_user_info(client: &AuthenticatedClient) -> Result<UserInfo, FetchUs
         .into_iter()
         .flatten()
         .find(|candidate| !candidate.is_empty())
-        .ok_or(FetchUserInfoError::Nameless)?;
+        .ok_or(ReadUserInfoError::Nameless)?;
     Ok(UserInfo {
         name: AccountName(name),
         used_space: ByteCount(user.used_space),
@@ -163,6 +166,32 @@ pub fn fetch_user_info(client: &AuthenticatedClient) -> Result<UserInfo, FetchUs
             })
             .collect(),
     })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchUserInfoError {
+    #[error(transparent)]
+    Request(RequestError),
+    #[error(transparent)]
+    Read(ReadUserInfoError),
+}
+
+/// `GET core/v4/users`.
+pub fn fetch_user_info(client: &AuthenticatedClient) -> Result<UserInfo, FetchUserInfoError> {
+    let body = client
+        .request(&Route::USERS, None)
+        .map_err(FetchUserInfoError::Request)?;
+    read_user_info(&body).map_err(FetchUserInfoError::Read)
+}
+
+/// The key the official clients encrypt and sign with, whose unlocking proves the key
+/// passphrase: the first active key marked primary, or else the first active one.
+fn primary_user_key(keys: &[LockedUserKey]) -> Option<&LockedUserKey> {
+    let mut active = keys.iter().filter(|key| key.state == KeyState::Active);
+    active
+        .clone()
+        .find(|key| key.role == KeyRole::Primary)
+        .or_else(|| active.next())
 }
 
 fn key_state(active: i64) -> KeyState {
@@ -477,11 +506,7 @@ fn unlock_key_chain(
         .iter()
         .filter(|key| key.state == KeyState::Active)
         .collect();
-    let primary = active
-        .iter()
-        .find(|key| key.role == KeyRole::Primary)
-        .or(active.first())
-        .ok_or(UnlockKeyChainError::NoActiveUserKey)?;
+    let primary = primary_user_key(user_keys).ok_or(UnlockKeyChainError::NoActiveUserKey)?;
     let primary_key =
         primary
             .private_key
@@ -592,12 +617,29 @@ fn unlock_key_chain(
 }
 
 #[derive(Debug, thiserror::Error)]
+// Deliberately without the parser's message: it may quote values of the response.
+#[error("unexpected response from core/v4/addresses (line {line}, column {column})")]
+pub struct ReadAddressesError {
+    line: usize,
+    column: usize,
+}
+
+/// The body of `GET core/v4/addresses`, in the order of preference.
+fn read_addresses(body: &[u8]) -> Result<Vec<LockedAddress>, ReadAddressesError> {
+    let response: AddressesResponse =
+        serde_json::from_slice(body).map_err(|error| ReadAddressesError {
+            line: error.line(),
+            column: error.column(),
+        })?;
+    Ok(locked_addresses(response.addresses))
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum UnlockAccountKeysError {
     #[error(transparent)]
     Request(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from core/v4/addresses (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
+    #[error(transparent)]
+    Unexpected(ReadAddressesError),
     #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
     NoServerTime,
     #[error(transparent)]
@@ -614,12 +656,7 @@ pub fn unlock_account_keys(
     let body = client
         .request(&Route::ADDRESSES, None)
         .map_err(UnlockAccountKeysError::Request)?;
-    let response: AddressesResponse =
-        serde_json::from_slice(&body).map_err(|error| UnlockAccountKeysError::Unexpected {
-            line: error.line(),
-            column: error.column(),
-        })?;
-    let addresses = locked_addresses(response.addresses);
+    let addresses = read_addresses(&body).map_err(UnlockAccountKeysError::Unexpected)?;
     let passphrase = client
         .key_passphrase()
         .ok_or(UnlockAccountKeysError::Request(

@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod auth;
+pub use auth::{FakeChallenge, FakeLogin, FakeSecondFactor, SIGNED_MODULUS, VerificationStep};
 mod download;
 mod drive;
 pub use drive::{
@@ -159,10 +161,15 @@ struct FakeSession {
     access_token: String,
     refresh_token: String,
     access_expired: bool,
+    scope: auth::Scope,
+    /// `core/v4/keys/salts` answers: only after a password sign-in, until the first refresh.
+    salts_open: bool,
 }
 
 struct State {
     user: FakeUser,
+    /// `None`: the account cannot sign in with a password (sessions are opened by the test).
+    login: Option<auth::LoginState>,
     sessions: Vec<FakeSession>,
     /// Refresh tokens already exchanged: presenting one again is the "same token refreshed
     /// twice" case that loses the session.
@@ -268,6 +275,7 @@ impl FakeProton {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 user,
+                login: None,
                 sessions: Vec::new(),
                 consumed_refresh_tokens: Vec::new(),
                 faults: VecDeque::new(),
@@ -354,6 +362,8 @@ impl FakeProton {
             access_token: format!("fake-access-{serial}"),
             refresh_token: format!("fake-refresh-{serial}"),
             access_expired: false,
+            scope: auth::Scope::Full,
+            salts_open: false,
         };
         let issued = IssuedTokens {
             uid: session.uid.clone(),
@@ -362,6 +372,64 @@ impl FakeProton {
         };
         state.sessions.push(session);
         issued
+    }
+
+    /// Lets the account sign in with a password, as `login` says. Its user keys must be locked
+    /// by [`FakeLogin::key_passphrase`].
+    pub fn enable_login(&self, login: FakeLogin) -> Result<(), StartError> {
+        self.shared.state().login = Some(auth::LoginState::new(login).map_err(StartError)?);
+        Ok(())
+    }
+
+    /// The next `auth/v4/info` serves a modulus whose signature does not verify.
+    pub fn tamper_next_modulus(&self) {
+        if let Some(login) = self.shared.state().login.as_mut() {
+            login.tamper_modulus();
+        }
+    }
+
+    /// The next `auth/v4` answers with a wrong `ServerProof`: a server that does not know the
+    /// password's verifier.
+    pub fn corrupt_next_server_proof(&self) {
+        if let Some(login) = self.shared.state().login.as_mut() {
+            login.corrupt_server_proof();
+        }
+    }
+
+    /// The next `auth/v4` is refused with 8002 (wrong credentials), whatever it proves.
+    pub fn refuse_next_sign_in(&self) {
+        if let Some(login) = self.shared.state().login.as_mut() {
+            login.refuse_next_auth();
+        }
+    }
+
+    /// Asks for a human verification (9001) at `challenge.step`, until a replay presents its
+    /// token (and it is `solved`).
+    pub fn require_human_verification(&self, challenge: FakeChallenge) {
+        if let Some(login) = self.shared.state().login.as_mut() {
+            login.challenge(challenge);
+        }
+    }
+
+    /// Whether a session with this `UID` is still open (`DELETE auth/v4` closes it).
+    #[must_use]
+    pub fn session_is_open(&self, uid: &str) -> bool {
+        self.shared
+            .state()
+            .sessions
+            .iter()
+            .any(|session| session.uid == uid)
+    }
+
+    /// The `UID`s of the sessions open now, in the order they were opened.
+    #[must_use]
+    pub fn open_sessions(&self) -> Vec<String> {
+        self.shared
+            .state()
+            .sessions
+            .iter()
+            .map(|session| session.uid.clone())
+            .collect()
     }
 
     /// Current tokens of a session, after any refresh.
@@ -795,6 +863,11 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "auth/v4/refresh") => refresh(state, request),
+        ("POST", "auth/v4/info") => auth::info(state, request),
+        ("POST", "auth/v4") => auth::auth(state, request),
+        ("POST", "auth/v4/2fa") => auth::second_factor(state, request),
+        ("DELETE", "auth/v4") => auth::logout(state, request),
+        ("GET", "core/v4/keys/salts") => auth::salts(state, request),
         ("GET", "core/v4/users") => match authenticate(state, request) {
             Ok(()) => users(state),
             Err(reply) => reply,
@@ -1267,21 +1340,31 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
 }
 
 /// [V] `x-pm-uid` and `Authorization: Bearer` on authenticated requests; expired or unknown
-/// access token: 401.
+/// access token: 401. [V] a session still waiting for its second factor: 403 with the missing
+/// scopes (`withApiHandlers.ts:111-119`).
 fn authenticate(state: &State, request: &RecordedRequest) -> Result<(), Reply> {
     let uid = request.header("x-pm-uid");
     let token = request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    let valid = state.sessions.iter().any(|session| {
+    let session = state.sessions.iter().find(|session| {
         Some(session.uid.as_str()) == uid
             && Some(session.access_token.as_str()) == token
             && !session.access_expired
     });
-    if valid {
-        Ok(())
-    } else {
-        Err(Reply::error(401, 401, "Invalid access token"))
+    match session.map(|session| session.scope) {
+        Some(auth::Scope::Full) => Ok(()),
+        Some(auth::Scope::SecondFactorPending) => Err(Reply {
+            status: 403,
+            body: json!({
+                "Code": 2011,
+                "Error": "Access token does not have sufficient scope",
+                "Details": { "MissingScopes": ["full"] },
+            }),
+            raw: None,
+            headers: Vec::new(),
+        }),
+        None => Err(Reply::error(401, 401, "Invalid access token")),
     }
 }
 
@@ -1378,13 +1461,14 @@ fn refresh(state: &mut State, request: &RecordedRequest) -> Reply {
     let consumed = std::mem::replace(&mut session.refresh_token, format!("fake-refresh-{serial}"));
     session.access_token = format!("fake-access-{serial}");
     session.access_expired = false;
+    session.salts_open = false;
     let reply = Reply::ok(json!({
         "Code": 1000,
         "UID": session.uid,
         "AccessToken": session.access_token,
         "RefreshToken": session.refresh_token,
         "TokenType": "Bearer",
-        "Scopes": ["full", "self", "drive"],
+        "Scopes": auth::scopes(session.scope),
         "RefreshCounter": serial,
     }));
     state.consumed_refresh_tokens.push(consumed);

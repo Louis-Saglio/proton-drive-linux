@@ -375,3 +375,37 @@ fn nothing_is_sent_while_a_refreshed_session_is_not_saved() {
         common::session(&expected)
     });
 }
+
+#[test]
+fn an_unsaved_refreshed_session_is_known_and_saved_again_on_demand() {
+    let fake = common::fake();
+    let tokens = fake.open_session();
+    let store = FlakyStore {
+        session: Arc::new(Mutex::new(common::session(&tokens))),
+        failing: Arc::new(Mutex::new(true)),
+    };
+    let client = AuthenticatedClient::new(
+        common::api(&fake, common::fast_policy()),
+        Box::new(store.clone()),
+    )
+    .unwrap();
+    assert!(!client.has_unsaved_session());
+    client.save_pending().unwrap();
+    fake.expire_access_tokens();
+
+    assert!(fetch_user_info(&client).is_err());
+
+    assert!(client.has_unsaved_session());
+    assert!(client.save_pending().is_err());
+    assert!(client.has_unsaved_session());
+    *store.failing.lock().unwrap() = false;
+    client.save_pending().unwrap();
+    assert!(!client.has_unsaved_session());
+    let fresh = fake.tokens(&tokens.uid).unwrap();
+    assert_eq!(
+        store.session.lock().unwrap().refresh_token(),
+        &pdrive_proton::session::RefreshToken::new(fresh.refresh_token)
+    );
+    // Nothing was sent to save it.
+    assert_eq!(fake.requests().len(), 2);
+}

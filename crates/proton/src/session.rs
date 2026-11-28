@@ -29,6 +29,12 @@ impl Uid {
         Self(value)
     }
 
+    /// For a session store, which must write the secret somewhere: nothing else needs it.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        self.expose()
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -47,6 +53,12 @@ impl AccessToken {
     #[must_use]
     pub fn new(value: String) -> Self {
         Self(Zeroizing::new(value))
+    }
+
+    /// For a session store, which must write the secret somewhere: nothing else needs it.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        self.expose()
     }
 
     pub(crate) fn expose(&self) -> &str {
@@ -69,6 +81,12 @@ impl RefreshToken {
         Self(Zeroizing::new(value))
     }
 
+    /// For a session store, which must write the secret somewhere: nothing else needs it.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        self.expose()
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -88,6 +106,12 @@ impl KeyPassphrase {
     #[must_use]
     pub fn new(bytes: Vec<u8>) -> Self {
         Self(Zeroizing::new(bytes))
+    }
+
+    /// For a session store, which must write the secret somewhere: nothing else needs it.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8] {
+        self.expose()
     }
 
     pub(crate) fn expose(&self) -> &[u8] {
@@ -687,6 +711,34 @@ impl AuthenticatedClient {
     #[must_use]
     pub fn refreshes(&self) -> u32 {
         self.lock().refreshes
+    }
+
+    /// Whether a refreshed session is still only in memory, its save having failed: dropping
+    /// the client now would lose the session (the previous refresh token is consumed).
+    #[must_use]
+    pub fn has_unsaved_session(&self) -> bool {
+        matches!(
+            self.lock().state,
+            State::Live {
+                persistence: Persistence::Pending,
+                ..
+            }
+        )
+    }
+
+    /// Tries again to save a refreshed session whose save failed; `Ok` if nothing is pending.
+    pub fn save_pending(&self) -> Result<(), SaveSessionError> {
+        let mut inner = self.lock();
+        let Inner { store, state, .. } = &mut *inner;
+        if let State::Live {
+            session,
+            persistence: persistence @ Persistence::Pending,
+        } = state
+        {
+            store.save(session)?;
+            *persistence = Persistence::Saved;
+        }
+        Ok(())
     }
 
     /// Sends an authenticated request; on 401, refreshes the session once (saving the new

@@ -58,13 +58,14 @@ un ticket n'ajoute que celles dont il a besoin) :
 | `rusqlite` (0.43, `bundled`, sans fonctionnalité par défaut) | `pdrive` | Base d'état transactionnelle (WAL, `synchronous=FULL`). `bundled` : même SQLite en test et en production. |
 | `rustix` | `pdrive` | Appels système sans `unsafe` : `renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)`, `SO_PEERCRED` ; inotify (`fs::inotify`, ticket 017 : plutôt que le crate `inotify`, une dépendance de moins pour la même enveloppe) et `poll(2)` (`event`). (`flock` et `fsync` de répertoire viennent de la bibliothèque standard : `File::try_lock` depuis Rust 1.89, `File::sync_all` sur un dossier ouvert.) |
 | `signal-hook` (`iterator`) | `pdrive` | `SIGTERM`/`SIGINT` du démon remis à un fil (ticket 017) : installer un gestionnaire de signal demande de l'`unsafe`, interdit chez nous ; `libc` est déjà dans l'arbre. |
-| `keyring-core` + `dbus-secret-service-keyring-store` | `pdrive` | Secret Service synchrone (libdbus présente sur la machine). À confirmer dans le ticket de connexion ; repli possible : `zbus` en mode bloquant. |
+| `dbus-secret-service` (4.2, `crypto-rust`) | `pdrive` | Secret Service synchrone par libdbus (présente sur la machine), secret chiffré sur le bus (session Diffie-Hellman). Ticket 020 : utilisé directement plutôt que par `keyring-core` (une abstraction multiplateforme sans usage pour un seul magasin sur une seule plateforme) ; `zbus` écarté (runtime async). |
 | `clap` (derive) | `pdrive` | Une quinzaine de sous-commandes, aide et erreurs cohérentes. |
-| `rpassword` | `pdrive` | Lecture du mot de passe sans écho (connexion SRP uniquement). |
+| ~~`rpassword`~~ | — | Refusé au ticket 020 : l'écho est coupé par `rustix::termios` (déjà dans l'arbre), et une entrée qui n'est pas un terminal (tests) est lue telle quelle. |
 | `thiserror` | partout | Moins de code répétitif pour les types d'erreur dédiés à chaque fonction. |
 | `proptest` (dev) | `engine`, `pdrive` | Tests de propriétés à graine. |
 | `tempfile` (dev) | `pdrive`, `pdrive-proton` | Dossiers temporaires de test. |
 | `tiny_http` | `fake-proton` (tests seulement) | Serveur HTTP synchrone minimal pour le faux serveur Proton. |
+| `proton-srp` | `fake-proton` (tests seulement) | Côté serveur du SRP de Proton (`ServerInteraction`) et son bcrypt (ticket 020) : la connexion du client est vérifiée contre l'algorithme réel, pas contre une copie du sien. |
 | `peak_alloc` (dev) | `pdrive-proton`, `pdrive` | Allocateur global de test qui compte les octets vivants du tas et leur pic (ticket 007) : bornes mémoire des transferts mesurées en octets, déterministes ; l'écrire nous-mêmes demanderait `unsafe`. |
 
 Refusés : `jiff` (prévu en phase 0 pour les dates RFC 3339 des attributs étendus ; le ticket 003
@@ -275,8 +276,22 @@ B287 revient.
   se fait bloquer). 429/5xx/réseau, ou 9001, sur le rafraîchissement : jetons conservés, erreur
   temporaire. 401 avec 10002/10003 (compte supprimé ou désactivé) : pas de rafraîchissement.
 - Port `SessionStore { load, save }` avec trois adaptateurs :
-  - **Secret Service** (production) : un seul élément, schéma `pdrive`, attributs
-    `{application: "pdrive", account: <nom d'utilisateur>}`, secret = JSON de la session.
+  - **Secret Service** (production, ticket 020, `pdrive/src/secret_store.rs`) : un seul élément
+    dans la collection par défaut, attributs `{application: "pdrive", account: <nom du compte
+    selon core/v4/users>}`, secret = JSON `{uid, access_token, refresh_token, key_passphrase
+    (base64), client_uid}` (type `application/json`), transport chiffré (session DH). Aucune
+    connexion D-Bus gardée : lecture à l'ouverture, connexion neuve à chaque sauvegarde (un démon
+    qui tourne des semaines ne dépend pas d'une connexion vieille). Verrou `flock` exclusif sur
+    `$XDG_STATE_HOME/pdrive/session.lock` (dossier 0700) pendant toute la vie du magasin, comme
+    le fichier importé. `Prompting::Allowed` pour une commande lancée par l'utilisateur (un
+    trousseau verrouillé ouvre sa boîte de dialogue), `Never` pour le démon (trousseau verrouillé
+    → `Needs attention`, nouvel essai une minute plus tard ; jamais de `create_item` sur une
+    collection verrouillée, qui attendrait une boîte que personne ne voit). Plusieurs éléments
+    `pdrive` ou un élément illisible : refus explicite (`pdrive logout` les efface). **Garde des
+    tests** : `main` n'ouvre le Secret Service contre un faux serveur (`PDRIVE_API_URL`) que si
+    `PDRIVE_TEST_KEYRING_BUS` est égal à `DBUS_SESSION_BUS_ADDRESS` (le bus privé que le test a
+    lancé) ; sinon, et toujours dans les tests en processus (`Environment::default`), il est
+    refusé avant toute question ni requête.
   - **Fichier de session importée** (essais réels uniquement) : format de go-proton-api/rclone
     (`client_uid` — l'`UID` de la session dans ce format, pas notre `ClientUID` —,
     `client_access_token`, `client_refresh_token`, `client_salted_key_pass` = base64 standard du
@@ -290,6 +305,13 @@ B287 revient.
 - Le démon est le **seul** propriétaire de la session en fonctionnement normal ; la CLI passe par
   lui. Les commandes de diagnostic directes (`pdrive whoami`, `ls`, `get`, `put`) prennent le même
   verrou et refusent de tourner si le démon tient la session.
+- Sans `--session-file` ni `PDRIVE_SESSION_FILE`, toute commande prend la session du trousseau
+  (ticket 020). **L'origine décide du bac à sable** : session importée → `Sandbox::TestFolder`
+  (essais réels, inchangé), session du trousseau → `Sandbox::Unrestricted` (tout « Mes fichiers »,
+  `init --remote` libre).
+- Un rafraîchissement dont la sauvegarde échoue laisse la seule copie de la session dans le
+  client (`has_unsaved_session`) : le démon le garde et retente la sauvegarde (`save_pending`)
+  toutes les minutes au lieu de le lâcher, ce qui perdrait la session (ticket 020).
 - Pourquoi stocker le mot de passe de clés et non les clés déverrouillées : il les déverrouille
   toutes, survit à l'ajout d'une clé, et c'est ce que stocke la CLI officielle. C'est un secret
   équivalent aux clés, traité comme tel (Secret Service, jamais sur disque en clair, jamais dans un
@@ -311,6 +333,60 @@ B287 revient.
 3. `pdrive logout` : `DELETE auth/v4`, effacement de l'élément du trousseau.
 4. Plus tard, éventuellement : connexion par le navigateur (fork de session, `external-drive`),
    voir note 04 § 8.
+
+Posé au ticket 020 :
+
+- **Machine à états typée** (`pdrive_proton::account::login`) : `start(api, username, password)
+  → Started::{HumanVerification(VerificationNeeded), Authenticated(Next)}`, puis
+  `Next::{SecondFactor, SecondPassword, SignedIn}` ; chaque état possède ce que l'étape suivante
+  demande (le mot de passe seulement tant qu'il sert : mode un mot de passe, rejeu après 9001) et
+  ne se construit que depuis le précédent. `VerificationNeeded::retry` est **le** rejeu : un second
+  9001 est une erreur (`ChallengedAgain`), le type ne permet pas un troisième essai.
+- **SRP** dans `crypto` (`srp_proofs`, `SrpProofs::server_proof_matches`, `LoginPassword`,
+  `SrpVersion::{V3, V4}`) : `SRPAuth::with_pgp` vérifie la signature du modulus avec la clé de
+  Proton incluse dans `proton-srp`, sa taille, sa primalité et l'éphémère serveur ; la preuve
+  serveur est décodée puis comparée en temps constant. Versions 0–2 : refus avant toute preuve
+  (« connectez-vous une fois sur account.proton.me »). Le mot de passe ne quitte jamais le
+  processus (vérifié par un test sur tous les corps de requête).
+- **Requêtes** : `auth/v4/info` et `auth/v4` sans session (`Auth::Anonymous`) ; pas de session non
+  authentifiée préalable (`POST auth/v4/sessions`, faite par le client Windows et le web, omise par
+  go-proton-api et les modules du SDK : route hors liste, à ajouter si le vrai serveur l'exige) ;
+  ni `Payload` ni `PersistentCookies` dans `auth/v4`. Aucune requête de la connexion ne
+  rafraîchit la session (un 401 sur une route d'authentification = échec). `ServerProof` faux →
+  refus, et plus rien n'est envoyé avec ces jetons.
+- **9001** : `Details` décodés dans `ApiFailure::human_verification` (jeton, méthodes, `WebUrl`
+  gardée seulement si `https://…proton.me/…` en ASCII imprimable, sinon page construite
+  `https://verify.proton.me/?methods=…&token=…`). Le rejeu porte les deux en-têtes **sur la seule
+  requête refusée** (`auth/v4` comme go-proton-api, ou `auth/v4/info` si c'est elle), et repart de
+  `auth/v4/info` (un défi SRP ne sert qu'une fois).
+- **Échecs** : 8002 (sur `info` ou `auth`) → `WrongPassword` ; code TOTP refusé (422) →
+  `WrongCode` ; second mot de passe qui n'ouvre pas la clé primaire → `WrongSecondPassword` ;
+  mot de passe accepté par SRP mais qui n'ouvre pas les clés (mode 1) →
+  `PasswordDoesNotUnlockKeys`. Tout échec après `auth/v4` **révoque la demi-session**
+  (`DELETE auth/v4`, au mieux) : un échec ne laisse aucune session ouverte dans le compte.
+  `TemporaryPassword`, SSO (8100, `SSOChallengeToken`), mode inconnu, absence du scope `drive`,
+  absence de sel pour la clé primaire : erreurs nommées.
+- **Ordre** : dès la portée complète (après `auth/v4`, ou après `2fa`), contrôle du scope `drive`,
+  puis **sels, utilisateur et adresses lus d'un coup**, avant de demander le second mot de passe :
+  la route des sels n'est ouverte qu'un temps. Sel choisi par l'`ID` de la clé utilisateur
+  primaire (même règle que le déverrouillage, `primary_user_key`).
+- **CLI** (`pdrive/src/login.rs`) : avertissement, `Username:`, `Password:` (sans écho sur un
+  terminal), `Two-factor code:`, `Second password (mailbox password):` (sans écho) ; 9001 : URL
+  affichée, attente d'Entrée, un rejeu. Verrou de session pris avant la première question : refusé
+  si le démon (ou une autre commande) tient la session ; un démon déconnecté ne la tient pas et
+  reprend la nouvelle session de lui-même. Une nouvelle connexion du **même compte** reprend le
+  `ClientUID` de l'élément existant (B287) et révoque la session remplacée ; un autre compte est
+  refusé (`pdrive logout` d'abord) et sa nouvelle session révoquée. Session non enregistrable →
+  révoquée.
+- **`pdrive logout`** : révoque (`AlreadyGone` si elle était déjà morte), puis efface tous les
+  éléments `pdrive`, même si Proton n'a pas répondu (avertissement). Ne touche jamais un fichier
+  de session importée.
+- **Faux serveur** (`fake-proton/src/auth.rs`) : côté serveur de `proton-srp` et modulus des tests
+  de go-srp, réellement signé par la clé de Proton ; comptes un/deux mots de passe, avec/sans TOTP,
+  clé de sécurité seule, version 2/3/4 ; injection de modulus altéré, de `ServerProof` faux, de 8002
+  et de 9001 (résolu ou non, avec ou sans `WebUrl`) ; session en attente du second facteur limitée
+  à `2fa` et `DELETE auth/v4` (403 ailleurs) ; sels refusés (403) hors fenêtre, c'est-à-dire pour
+  une session non ouverte par mot de passe ou déjà rafraîchie.
 
 ### 4.4 Crypto (`crypto/`)
 
@@ -1335,7 +1411,8 @@ systemd : `packaging/pdrive.service` (`Type=notify`, `ExecStart=%h/.cargo/bin/pd
 `Restart=on-failure`, `WantedBy=default.target` — et non `graphical-session.target`, qu'une session
 Hyprland n'active pas forcément). `READY=1` est envoyé quand la base est ouverte ; `STOPPING=1` à
 l'arrêt ; `SIGTERM` termine proprement (intentions conservées). Si le trousseau est verrouillé ou la
-session absente, le démon attend et réessaie.
+session absente, le démon attend et réessaie (ticket 020 : sans `--session-file`, `pdrive daemon`
+prend la session du trousseau, sans jamais ouvrir de boîte de dialogue).
 
 Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
 
@@ -1376,7 +1453,10 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
 - **Connexion** : session, clés, « Mes fichiers », dossier de test, racine résolue par son chemin et
   comparée au lien enregistré (≈ 10 requêtes, une fois par connexion). `SignedOut` (session
   expirée, révoquée, absente, mot de passe de clés refusé) → `Needs attention`, attente que le
-  fichier de session change (relu toutes les minutes), jamais de rafraîchissement en boucle ;
+  fichier de session ou l'élément du trousseau change (relu toutes les minutes, verrou de session
+  relâché entre-temps pour que `pdrive login` puisse écrire ; ticket 020), jamais de
+  rafraîchissement en boucle ; trousseau verrouillé, injoignable ou session tenue par un autre
+  processus → `Needs attention`, nouvel essai une minute plus tard ;
   réseau → `Offline`, nouvel essai avec le même recul ; dossier local absent, racine changée ou
   garde de racine déclenchée (`Outcome::Stopped`) → `Needs attention`, tout est rouvert une minute
   plus tard (dossier local, connexion, résolution de la racine : un disque remonté, un dossier
@@ -1407,7 +1487,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | Commande | Effet / sortie |
 | --- | --- |
 | `pdrive init --local <dossier> [--remote </chemin>]` | Crée la configuration (base d'état) ; dossier distant par défaut : racine de « Mes fichiers ». |
-| `pdrive login` / `logout` / `whoami` | § 4.3. |
+| `pdrive login [--username NAME]` / `logout` / `whoami` | § 4.3. `login` : `Signed in as alice. The session is kept in the system keyring (never your password).` ; `logout` : `Signed out of alice: the session is revoked and removed from the system keyring.` ou `Not signed in.` |
 | `pdrive start` / `stop` | `systemctl --user start/stop pdrive.service` (affiche le résultat, à la Dropbox). |
 | `pdrive daemon` | Le démon lui-même (lancé par systemd). |
 | `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json`. |
@@ -1557,7 +1637,10 @@ servira.
 ## 13. Sécurité
 
 - Aucun mot de passe stocké. Le mot de passe de connexion et le second mot de passe ne vivent qu'en
-  mémoire pendant `pdrive login` (types effacés à la libération).
+  mémoire pendant `pdrive login` (types effacés à la libération : `LoginPassword`, `KeyPassword`,
+  `SecondFactorCode`, lignes lues dans un tampon `Zeroizing` réservé d'avance) ; ils ne sont
+  jamais envoyés (SRP). Tests (ticket 020) : sorties, journal du démon, fichiers du dossier
+  personnel de test **et fichiers du trousseau privé** ne contiennent ni mot de passe ni jeton.
 - Session et mot de passe de clés : Secret Service uniquement (gnome-keyring). Mode essai : fichier
   de session importée fourni par Louis, 0600, jamais copié ailleurs.
 - Aucun secret dans un journal, une sortie, une erreur ou un message de panique : types secrets sans
@@ -1752,6 +1835,12 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    journal d'intentions vide. Scénarios : ceux des suites d'interruption du moteur, puis des
    perturbations aléatoires à graine (SplitMix64, `PDRIVE_CRASH_CASES`, `PDRIVE_CRASH_SEED` par
    `cargo --config 'env.…'`), et une écriture distante qui échoue ou perd sa réponse.
+4 bis. **Trousseau privé** (ticket 020, `crates/pdrive/tests/login.rs`) : chaque test lance son
+   propre `dbus-daemon` (configuration sans répertoire de services : rien ne peut être activé) et
+   son propre `gnome-keyring-daemon --unlock` dans un dossier temporaire ; le binaire y est
+   adressé par `DBUS_SESSION_BUS_ADDRESS` et `PDRIVE_TEST_KEYRING_BUS`. Les autres tests du binaire
+   pointent `DBUS_SESSION_BUS_ADDRESS` vers un bus inexistant et `HOME` vers un dossier qui ne peut
+   pas être créé : aucun test n'atteint le trousseau ni le dossier personnel du développeur.
 4. **Faux serveur Proton** (`fake-proton`) : HTTP réel sur `127.0.0.1`, état en mémoire, ne déchiffre
    jamais rien (comme le vrai). Il reproduit le tableau 5.1 de la note 08 — **plus strict que le vrai
    serveur là où l'on doute** (jeton de vérification exigé, index de blocs consécutifs, manifeste non

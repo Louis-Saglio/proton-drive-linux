@@ -31,8 +31,9 @@ clap = { version = "4", features = ["derive"] }
 # (`fs::inotify`, ticket 017: the watcher of the synced folder, instead of the `inotify` crate)
 # and `event`: `poll(2)` on the inotify descriptor, with a timeout. `net` (ticket 018):
 # `SO_PEERCRED` on the control socket, so that only a process of the same user talks to the
-# daemon (the standard library's `UnixStream::peer_cred` is not stable).
-rustix = { version = "1", features = ["fs", "process", "event", "net"] }
+# daemon (the standard library's `UnixStream::peer_cred` is not stable). `termios` (ticket 020):
+# the password typed to `pdrive login` is not echoed (rather than the `rpassword` crate).
+rustix = { version = "1", features = ["fs", "process", "event", "net", "termios"] }
 # The control socket's protocol (ARCHITECTURE § 11): one JSON object per line, typed on both
 # ends, and `pdrive status --json`. Already in the tree through pdrive-proton, same versions.
 serde = { version = "1", features = ["derive"] }
@@ -45,6 +46,18 @@ thiserror = "2"
 # (`iterator`). Its dependencies (`libc`, `signal-hook-registry`) are small and libc is already
 # in the tree.
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+# The session's home in production (ARCHITECTURE § 4.2): the Secret Service over D-Bus,
+# synchronous like the rest of pdrive (libdbus, present on the machine; no async runtime, unlike
+# zbus-based crates). `crypto-rust`: the secret is encrypted on the bus (Diffie-Hellman session),
+# with RustCrypto ciphers already in the tree. Used directly rather than through `keyring-core`:
+# one store, on one platform, needs no abstraction over keyrings.
+dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
+# The key passphrase is bytes; the keyring's JSON keeps it in base64, like the session file.
+# Same version as pdrive-proton's.
+base64 = "0.22"
+# Copies of the secret (the JSON read from or written to the keyring) are wiped when dropped.
+# Same version as pdrive-proton's.
+zeroize = "1"
 
 [dev-dependencies]
 # Faux serveur Proton pour les tests de bout en bout du binaire.

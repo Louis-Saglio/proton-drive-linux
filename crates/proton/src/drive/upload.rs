@@ -1450,6 +1450,7 @@ mod tests {
                     code: None,
                     message: None,
                     conflict: Box::default(),
+                    human_verification: None,
                 },
                 attempts: 1,
             })

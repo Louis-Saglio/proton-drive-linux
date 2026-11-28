@@ -15,6 +15,10 @@ serde_json = "1"
 # Proton, indépendamment du module `crypto` de pdrive-proton : une implémentation croisée vaut un
 # oracle partiel. Même dépôt et même révision que pdrive-proton.
 proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
+# Proton's own server side of SRP (`ServerInteraction`) and its bcrypt, for the password sign-in
+# (`auth/v4/info`, `auth/v4`): the client is checked against the real algorithm, not against a
+# copy of its own. Same repository and revision as pdrive-proton's.
+proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 
 # `NameHash` of the test trees (HMAC-SHA256 of the name, note 02 § 7.2), computed independently
 # of pdrive-proton. Same versions as already in the tree via rPGP.
