@@ -62,11 +62,14 @@ fn expired_access_token_is_refreshed_once_and_saved_before_the_replay() {
     let at_replay = &seen[2].1;
     assert_eq!(at_replay["client_access_token"], fresh.access_token);
     assert_eq!(at_replay["client_refresh_token"], fresh.refresh_token);
-    // Everything else is kept as it was, unknown fields included.
+    // Everything else is kept as it was, unknown fields included; pdrive added its own client
+    // UID when it first opened the file.
+    let after = common::read_json(&path);
     let mut expected = before.clone();
     expected["client_access_token"] = fresh.access_token.clone().into();
     expected["client_refresh_token"] = fresh.refresh_token.clone().into();
-    assert_eq!(common::read_json(&path), expected);
+    expected["pdrive_client_uid"] = client.client_uid().as_str().into();
+    assert_eq!(after, expected);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     // No temporary file is left next to the session.
@@ -75,6 +78,57 @@ fn expired_access_token_is_refreshed_once_and_saved_before_the_replay() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, ["live-session.json"]);
+}
+
+/// The `ClientUID` that marks this installation's drafts outlives the process: generated and
+/// written to the session file the first time pdrive opens it (before any draft can carry it),
+/// then read back unchanged by every later run and kept by every refresh.
+#[test]
+fn the_client_uid_is_written_once_and_kept_from_run_to_run() {
+    let fake = common::fake();
+    let directory = tempfile::tempdir().unwrap();
+    let tokens = fake.open_session();
+    let path = common::write_session_file(directory.path(), &tokens);
+    assert!(common::read_json(&path).get("pdrive_client_uid").is_none());
+
+    let first = {
+        let store = FileSessionStore::open(&path).unwrap();
+        let written = common::read_json(&path);
+        let client =
+            AuthenticatedClient::new(common::api(&fake, common::fast_policy()), Box::new(store))
+                .unwrap();
+        assert_eq!(written["pdrive_client_uid"], client.client_uid().as_str());
+        // The rest of the file is untouched by that write.
+        assert_eq!(written["client_refresh_token"], tokens.refresh_token);
+        assert_eq!(written["written_by"]["tool"], "hermes");
+        client.client_uid().clone()
+    };
+    assert!(first.as_str().starts_with("pdrive-"));
+    assert_eq!(first.as_str().len(), 39);
+
+    fake.expire_access_tokens();
+    let store = FileSessionStore::open(&path).unwrap();
+    let client =
+        AuthenticatedClient::new(common::api(&fake, common::fast_policy()), Box::new(store))
+            .unwrap();
+    fetch_user_info(&client).unwrap();
+    assert_eq!(client.refreshes(), 1);
+    assert_eq!(client.client_uid(), &first);
+    assert_eq!(
+        common::read_json(&path)["pdrive_client_uid"],
+        first.as_str()
+    );
+    drop(client);
+
+    // One that is not an identifier is refused by name, never replaced.
+    let mut document = common::read_json(&path);
+    document["pdrive_client_uid"] = "a b/c".into();
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(matches!(
+        FileSessionStore::open(&path),
+        Err(OpenSessionFileError::InvalidClientUid { .. })
+    ));
+    assert_eq!(common::read_json(&path)["pdrive_client_uid"], "a b/c");
 }
 
 #[test]

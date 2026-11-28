@@ -70,3 +70,14 @@ trousseau.
   importée, réservée aux essais (`pdrive/src/lib.rs`, `sandboxed`). Avec la vraie connexion
   (trousseau), décider : `Sandbox::Unrestricted` pour une session du trousseau, `TestFolder` pour
   une session importée — et le tester.
+
+## Hérité du ticket 008
+
+- La session porte désormais le `ClientUID` de ce poste (`Session::new(…, client_uid)`,
+  `session.rs`) : le `SecretServiceStore` doit le stocker avec le reste (dans le JSON du secret),
+  et **`pdrive login` doit reprendre celui de la session précédente du même compte** s'il en
+  existe une (élément du trousseau existant), au lieu d'en tirer un neuf : sinon les brouillons
+  laissés avant la reconnexion ne sont plus reconnus comme les nôtres et bloquent leur nom (bug
+  B287 de narrrl). Un neuf (`ClientUid::generate`) seulement pour une toute première connexion.
+- Le fichier de session importée gagne `pdrive_client_uid` à sa première ouverture ; un
+  `pdrive login --import-session` éventuel le reprend tel quel.

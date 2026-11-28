@@ -831,6 +831,115 @@ fn put_uploads_into_the_test_folder_and_get_brings_it_back_identical() {
     );
 }
 
+#[test]
+fn put_replace_uploads_a_new_version_and_get_brings_it_back() {
+    let fake = fake_with_drive();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let session = write_session_file(directory.path(), &tokens);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("notes.txt");
+    let source_text = source.to_str().unwrap();
+    let run = |args: &[&str]| command(&fake, &session, args);
+    assert!(
+        run(&["mkdir", "/proton-drive-linux-tests"])
+            .status
+            .success()
+    );
+    std::fs::write(&source, b"first version").unwrap();
+    assert!(
+        run(&["put", source_text, "/proton-drive-linux-tests"])
+            .status
+            .success()
+    );
+
+    // Without --replace, the existing file is left as it is, and the way to replace it named.
+    std::fs::write(&source, content(5_000, 9)).unwrap();
+    for destination in [
+        "/proton-drive-linux-tests",
+        "/proton-drive-linux-tests/notes.txt",
+    ] {
+        let output = run(&["put", source_text, destination]);
+        assert_eq!(output.status.code(), Some(1), "{destination}");
+        assert!(
+            text(&output.stderr).contains(
+                "/proton-drive-linux-tests/notes.txt already exists (pass --replace to upload a \
+                 new version of a file)"
+            ),
+            "{destination}: {}",
+            text(&output.stderr)
+        );
+    }
+    let writes_before = writes(&fake).len();
+
+    // Into the folder (the server's conflict names the file), then by its own path.
+    for (n, destination) in [
+        "/proton-drive-linux-tests",
+        "/proton-drive-linux-tests/notes.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = content(5_000 + n, 10 + n as u64);
+        std::fs::write(&source, &bytes).unwrap();
+        let output = run(&["put", "--replace", source_text, destination]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+        assert_eq!(
+            text(&output.stdout),
+            format!(
+                "Uploaded {} to /proton-drive-linux-tests/notes.txt (4.9 KiB)\n",
+                source.display()
+            )
+        );
+        assert_no_secret(&output, &tokens);
+        let downloads = tempfile::tempdir().unwrap();
+        let output = run(&[
+            "get",
+            "/proton-drive-linux-tests/notes.txt",
+            downloads.path().to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(
+            std::fs::read(downloads.path().join("notes.txt")).unwrap(),
+            bytes
+        );
+    }
+    // The first through the refused draft of a new file (the server names the file that holds
+    // the name); each one a new revision, never a new file.
+    let commits = (1..=2).map(|n| format!("PUT {}", revision_of_upload(&fake, n)));
+    let expected: Vec<String> = std::iter::once("POST files".to_owned())
+        .chain(commits.flat_map(|commit| {
+            [
+                "POST revisions".to_owned(),
+                "POST blocks".to_owned(),
+                "POST uploads".to_owned(),
+                commit,
+            ]
+        }))
+        .collect();
+    assert_eq!(writes(&fake)[writes_before..], expected);
+    let uploaded: Vec<fake_proton::FakeLink> = fake
+        .drive()
+        .unwrap()
+        .links
+        .into_iter()
+        .filter(|link| link.link_id.starts_with("fake-file-"))
+        .collect();
+    assert_eq!(uploaded.len(), 1, "one file, several versions");
+    let file = uploaded[0].file.as_ref().unwrap();
+    assert_eq!(file.obsolete_revisions.len(), 2, "the history is kept");
+
+    // Never outside the test folder, even with --replace.
+    let output = run(&["put", "--replace", source_text, "/notes.txt"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("not inside the test folder"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
 /// The revision ID that the `n`-th commit of the run was for (the last segment of its path).
 fn revision_of_upload(fake: &FakeProton, n: usize) -> String {
     fake.requests()

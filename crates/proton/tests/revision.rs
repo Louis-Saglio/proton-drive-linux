@@ -1,0 +1,818 @@
+//! New revisions of existing files against the fake server (ticket 008): content replaced and
+//! read back, never on top of a revision committed elsewhere, in the format of the file's first
+//! revision, and the drafts left by interrupted uploads — this installation's deleted, another
+//! client's left alone.
+
+#![cfg(test)]
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::{CLIENT_UID, alice_with_drive_and_key, fast_policy, memory_client};
+use fake_proton::{
+    ContentFormat, ContentOptions, DriveBuilder, FakeDraft, FakeDrive, FakeProton, FakeRevision,
+    Fault, KeyMaterial, RecordedRequest, SignatureCheck, inspect_file, realistic_id,
+};
+use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
+use pdrive_proton::api::NetworkPolicy;
+use pdrive_proton::crypto::VerificationResult;
+use pdrive_proton::drive::{
+    AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
+    DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, Sha1Digest,
+    UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadRevisionError, UploadedRevision,
+    list_folder, open_my_files,
+};
+use pdrive_proton::ids::{LinkId, RevisionId};
+use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
+use pdrive_proton::session::AuthenticatedClient;
+use sha1::Digest as _;
+
+struct Opened {
+    fake: FakeProton,
+    address_key: KeyMaterial,
+    client: AuthenticatedClient,
+    account: AccountKeys,
+    my_files: MyFiles,
+}
+
+fn open_with(build: impl FnOnce(&mut DriveBuilder), policy: NetworkPolicy) -> Opened {
+    let (user, address_key) = alice_with_drive_and_key(build);
+    let fake = FakeProton::start(user).unwrap();
+    let (client, _, _) = memory_client(&fake, policy);
+    let info = fetch_user_info(&client).unwrap();
+    let account = unlock_account_keys(&client, &info.keys).unwrap();
+    let my_files = open_my_files(&client, &account).unwrap();
+    Opened {
+        fake,
+        address_key,
+        client,
+        account,
+        my_files,
+    }
+}
+
+/// A Drive with one file, `doc.txt`, at the root, holding `first` in `format`; its link ID.
+fn with_file(
+    first: &'static [u8],
+    format: ContentFormat,
+    policy: NetworkPolicy,
+) -> (Opened, String) {
+    let mut file = String::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            file = builder
+                .file_with_content(
+                    &root,
+                    "doc.txt",
+                    first,
+                    &ContentOptions {
+                        format,
+                        ..ContentOptions::current()
+                    },
+                )
+                .unwrap();
+        },
+        policy,
+    );
+    (opened, file)
+}
+
+const FIRST: &[u8] = b"first version, written by another device";
+
+/// Bytes that differ from block to block, from a seed.
+fn content(size: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..size)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+fn sha1_of(bytes: &[u8]) -> Sha1Digest {
+    Sha1Digest::from_bytes(sha1::Sha1::digest(bytes).into())
+}
+
+fn mtime() -> ModificationTime {
+    ModificationTime::from_unix(1_796_000_000, 0).unwrap()
+}
+
+fn is_new_revision(request: &RecordedRequest) -> bool {
+    request.method == "POST" && request.path.ends_with("/revisions")
+}
+
+fn is_revision_deletion(request: &RecordedRequest) -> bool {
+    request.method == "DELETE"
+}
+
+fn is_storage_upload(request: &RecordedRequest) -> bool {
+    request.method == "POST" && request.path == "storage/uploads"
+}
+
+fn is_commit(request: &RecordedRequest) -> bool {
+    request.method == "PUT" && request.path.contains("/revisions/")
+}
+
+fn short_timeouts() -> NetworkPolicy {
+    NetworkPolicy {
+        request_timeout: Duration::from_millis(1_500),
+        ..fast_policy()
+    }
+}
+
+/// What another device's commit does on the server: the active revision becomes obsolete, a
+/// new one (same blocks, another ID) takes its place.
+fn commit_elsewhere(drive: &mut FakeDrive, link_id: &str, new_revision: &str) {
+    let file = drive
+        .links
+        .iter_mut()
+        .find(|link| link.link_id == link_id)
+        .and_then(|link| link.file.as_mut())
+        .unwrap();
+    let active = file.active_revision.clone().unwrap();
+    file.obsolete_revisions.push(active.clone());
+    file.active_revision = Some(FakeRevision {
+        revision_id: new_revision.to_owned(),
+        ..active
+    });
+}
+
+fn open_draft(drive: &mut FakeDrive, link_id: &str, revision_id: &str, client: Option<&str>) {
+    let file = drive
+        .links
+        .iter_mut()
+        .find(|link| link.link_id == link_id)
+        .and_then(|link| link.file.as_mut())
+        .unwrap();
+    file.draft = Some(FakeDraft::opened(
+        revision_id.to_owned(),
+        client.map(str::to_owned),
+    ));
+}
+
+impl Opened {
+    fn drive(&self) -> DriveClient<'_> {
+        DriveClient::new(
+            &self.client,
+            &self.account,
+            &self.my_files,
+            Sandbox::Unrestricted,
+        )
+    }
+
+    fn root(&self) -> &UnlockedFolder {
+        self.my_files.root()
+    }
+
+    fn children(&self, folder: &UnlockedFolder) -> Vec<ListedNode> {
+        list_folder(&self.client, &self.account, &self.my_files, folder).unwrap()
+    }
+
+    /// The node `link_id` as listed in the root now.
+    fn node(&self, link_id: &str) -> RemoteNode {
+        self.children(self.root())
+            .into_iter()
+            .find(|child| child.node().link_id.as_str() == link_id)
+            .unwrap()
+            .into_node()
+    }
+
+    fn upload_revision_with(
+        &self,
+        drive: &DriveClient<'_>,
+        node: &RemoteNode,
+        expected: &RevisionId,
+        bytes: &[u8],
+    ) -> Result<UploadedRevision, UploadRevisionError> {
+        drive.upload_revision(
+            node,
+            self.root(),
+            expected,
+            &mut &bytes[..],
+            ByteCount::new(bytes.len() as u64),
+            Some(mtime()),
+        )
+    }
+
+    /// A new revision of `node` on top of the revision it was listed with.
+    fn upload_revision(
+        &self,
+        node: &RemoteNode,
+        bytes: &[u8],
+    ) -> Result<UploadedRevision, UploadRevisionError> {
+        self.upload_revision_with(&self.drive(), node, node.revision.as_ref().unwrap(), bytes)
+    }
+
+    fn download(&self, link_id: &str) -> Vec<u8> {
+        let node = self.node(link_id);
+        let mut written = Vec::new();
+        let report = self
+            .drive()
+            .download(&node, self.root(), &mut written)
+            .unwrap();
+        assert_eq!(report.declared_size, DeclaredCheck::Matched);
+        assert_eq!(report.declared_sha1, DeclaredCheck::Matched);
+        assert_eq!(report.content_key_signature, VerificationResult::Valid);
+        written
+    }
+
+    fn count(&self, matches: impl Fn(&RecordedRequest) -> bool) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|request| matches(request))
+            .count()
+    }
+
+    fn file_on_server(&self, link_id: &str) -> fake_proton::FakeFile {
+        self.fake
+            .drive()
+            .unwrap()
+            .links
+            .into_iter()
+            .find(|link| link.link_id == link_id)
+            .and_then(|link| link.file)
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_new_revision_replaces_the_content_and_reads_back_identical() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let mut previous = opened.node(&file).revision.unwrap();
+    let mut history = vec![previous.clone()];
+    for (seed, size) in [1, 0, UPLOAD_BLOCK_SIZE + 1].into_iter().enumerate() {
+        let bytes = content(size, seed as u64);
+        let node = opened.node(&file);
+
+        let uploaded = opened.upload_revision(&node, &bytes).unwrap();
+
+        assert_eq!(uploaded.size, ByteCount::new(size as u64), "{size}");
+        assert_eq!(uploaded.sha1, sha1_of(&bytes), "{size}");
+        assert_eq!(uploaded.blocks, size.div_ceil(UPLOAD_BLOCK_SIZE), "{size}");
+        assert_eq!(uploaded.confirmed, CommitConfirmation::Answered);
+        assert_ne!(uploaded.revision_id, previous);
+        let listed = opened.node(&file);
+        assert_eq!(listed.revision.as_ref(), Some(&uploaded.revision_id));
+        assert_eq!(listed.name.as_ref().unwrap().as_str(), "doc.txt");
+        let attributes = listed.attributes.as_ref().unwrap();
+        assert_eq!(attributes.size, Some(ByteCount::new(size as u64)));
+        assert_eq!(attributes.sha1, Some(sha1_of(&bytes)));
+        assert_eq!(attributes.modification_time, Some(mtime()));
+        assert_eq!(listed.signatures.first_problem(), None);
+        assert_eq!(opened.download(&file), bytes, "{size}");
+
+        // The independent reading: the new revision is what the official clients would read.
+        let inspected =
+            inspect_file(&opened.fake.drive().unwrap(), &opened.address_key, &file).unwrap();
+        assert_eq!(inspected.manifest_signature, SignatureCheck::Valid);
+        assert_eq!(inspected.xattr_signature, SignatureCheck::Valid);
+        assert_eq!(inspected.content, bytes);
+
+        // The replaced revision is kept as history; nothing was deleted.
+        let server = opened.file_on_server(&file);
+        let obsolete: Vec<String> = server
+            .obsolete_revisions
+            .iter()
+            .map(|revision| revision.revision_id.clone())
+            .collect();
+        let expected: Vec<String> = history.iter().map(|id| id.as_str().to_owned()).collect();
+        assert_eq!(obsolete, expected);
+        assert!(server.draft.is_none());
+        previous = uploaded.revision_id;
+        history.push(previous.clone());
+    }
+    // The draft carried `CurrentRevisionID` and this installation's identifier.
+    let request = opened
+        .fake
+        .requests()
+        .into_iter()
+        .find(is_new_revision)
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["CurrentRevisionID"], history[0].as_str());
+    assert_eq!(body["ClientUID"], CLIENT_UID);
+    assert_eq!(opened.count(is_revision_deletion), 0);
+}
+
+/// The community client's bug B249: an upload planned on a stale view became the current
+/// revision over the one another computer had just committed.
+#[test]
+fn a_revision_committed_elsewhere_since_the_listing_stops_the_upload() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let seen = opened.node(&file);
+    let elsewhere = realistic_id("revision-from-another-device");
+    opened
+        .fake
+        .change_drive(|drive| commit_elsewhere(drive, &file, &elsewhere));
+
+    let error = opened.upload_revision(&seen, b"mine").unwrap_err();
+
+    match &error {
+        UploadRevisionError::RevisionChanged { current } => {
+            assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        error.to_string().contains("nothing was uploaded"),
+        "{error}"
+    );
+    // Stopped by the fresh read: not even a draft was asked for.
+    assert_eq!(opened.count(is_new_revision), 0);
+    let server = opened.file_on_server(&file);
+    assert_eq!(server.active_revision.unwrap().revision_id, elsewhere);
+    assert!(server.draft.is_none());
+    assert_eq!(opened.download(&file), FIRST);
+}
+
+/// The same race, in the instant between pdrive's fresh read and its draft: the server's own
+/// check of `CurrentRevisionID` stops it.
+#[test]
+fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_server() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let seen = opened.node(&file);
+    let elsewhere = realistic_id("revision-from-another-device");
+    let target = file.clone();
+    let id = elsewhere.clone();
+    opened
+        .fake
+        .change_drive_before(is_new_revision, move |drive| {
+            commit_elsewhere(drive, &target, &id);
+        });
+
+    let error = opened
+        .upload_revision(&seen, &content(UPLOAD_BLOCK_SIZE + 5, 3))
+        .unwrap_err();
+
+    match &error {
+        UploadRevisionError::RevisionChanged { current } => {
+            assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.count(is_new_revision), 1);
+    assert_eq!(opened.count(is_storage_upload), 0);
+    assert_eq!(opened.count(is_commit), 0);
+    let server = opened.file_on_server(&file);
+    assert_eq!(server.active_revision.unwrap().revision_id, elsewhere);
+    assert!(server.draft.is_none());
+    assert_eq!(
+        server.obsolete_revisions.len(),
+        1,
+        "only the other device's commit"
+    );
+}
+
+/// The server refuses a revision in another format than the file's (note 08 § 5.1 line 26): the
+/// file's own content key keeps the format of its first revision.
+#[test]
+fn a_seipdv1_file_gets_a_seipdv1_revision() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV1, fast_policy());
+    let bytes = content(UPLOAD_BLOCK_SIZE + 17, 8);
+
+    opened.upload_revision(&opened.node(&file), &bytes).unwrap();
+
+    let server = opened.file_on_server(&file);
+    let key_packet = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &server.content_key_packet,
+    )
+    .unwrap();
+    assert_eq!(fake_proton::packet_version(&key_packet), Some(3));
+    let blocks = &server.active_revision.as_ref().unwrap().blocks;
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert_eq!(block.data[0], 0xD2);
+        assert_eq!(fake_proton::packet_version(&block.data), Some(1));
+    }
+    assert_eq!(opened.download(&file), bytes);
+
+    // And a current file stays `SEIPDv2`.
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    opened.upload_revision(&opened.node(&file), b"v2").unwrap();
+    let server = opened.file_on_server(&file);
+    let block = &server.active_revision.as_ref().unwrap().blocks[0];
+    assert_eq!(fake_proton::packet_version(&block.data), Some(2));
+}
+
+#[test]
+fn our_orphan_revision_draft_is_deleted_then_the_upload_succeeds() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let orphan = realistic_id("orphan-draft-revision");
+    opened
+        .fake
+        .change_drive(|drive| open_draft(drive, &file, &orphan, Some(CLIENT_UID)));
+
+    let uploaded = opened
+        .upload_revision(&opened.node(&file), b"second")
+        .unwrap();
+
+    assert_eq!(
+        opened.count(is_new_revision),
+        2,
+        "refused once, then opened"
+    );
+    let deletions: Vec<String> = opened
+        .fake
+        .requests()
+        .into_iter()
+        .filter(is_revision_deletion)
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(deletions.len(), 1);
+    assert!(
+        deletions[0].ends_with(&format!("/files/{file}/revisions/{orphan}")),
+        "{deletions:?}"
+    );
+    assert_eq!(opened.node(&file).revision, Some(uploaded.revision_id));
+    assert_eq!(opened.download(&file), b"second");
+    assert_eq!(opened.file_on_server(&file).obsolete_revisions.len(), 1);
+}
+
+/// The leftover of a run whose draft answer was lost: the next run recognizes it by its
+/// `ClientUID` (saved with the session), deletes it and uploads.
+#[test]
+fn a_draft_left_by_a_lost_answer_is_cleared_by_the_next_upload() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, short_timeouts());
+    let lost = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&lost);
+    opened.fake.fault_matching(
+        move |request| is_new_revision(request) && counted.fetch_add(1, Ordering::SeqCst) == 0,
+        Fault::AnswerLate(Duration::from_secs(3)),
+    );
+
+    let error = opened
+        .upload_revision(&opened.node(&file), b"lost")
+        .unwrap_err();
+    assert!(
+        matches!(error, UploadRevisionError::DraftUnknown(_)),
+        "{error:?}"
+    );
+    assert!(
+        opened.file_on_server(&file).draft.is_some(),
+        "the draft was opened"
+    );
+
+    let uploaded = opened
+        .upload_revision(&opened.node(&file), b"found")
+        .unwrap();
+
+    assert_eq!(opened.count(is_revision_deletion), 1);
+    assert_eq!(opened.node(&file).revision, Some(uploaded.revision_id));
+    assert_eq!(opened.download(&file), b"found");
+}
+
+#[test]
+fn another_clients_revision_draft_is_a_typed_error_and_is_left_alone() {
+    for client in [Some("official-web-client-0001"), None] {
+        let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+        let theirs = realistic_id("their-draft-revision");
+        opened
+            .fake
+            .change_drive(|drive| open_draft(drive, &file, &theirs, client));
+
+        let error = opened
+            .upload_revision(&opened.node(&file), b"mine")
+            .unwrap_err();
+
+        match &error {
+            UploadRevisionError::DraftByOtherClient { draft } => {
+                assert_eq!(draft.as_ref().unwrap().as_str(), theirs, "{client:?}");
+            }
+            other => panic!("{client:?}: {other:?}"),
+        }
+        assert!(error.to_string().contains("try again later"), "{error}");
+        assert_eq!(opened.count(is_revision_deletion), 0);
+        assert_eq!(opened.count(is_new_revision), 1);
+        let server = opened.file_on_server(&file);
+        assert_eq!(server.draft.unwrap().revision_id, theirs);
+        assert_eq!(opened.download(&file), FIRST);
+    }
+}
+
+#[test]
+fn a_failure_halfway_deletes_our_revision_draft_and_keeps_the_file_as_it_was() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let before = opened.node(&file).revision;
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&uploads);
+    opened.fake.fail_matching(
+        move |request| is_storage_upload(request) && counted.fetch_add(1, Ordering::SeqCst) >= 1,
+        503,
+    );
+
+    let error = opened
+        .upload_revision(&opened.node(&file), &content(2 * UPLOAD_BLOCK_SIZE, 4))
+        .unwrap_err();
+
+    match &error {
+        UploadRevisionError::Aborted { cause, draft, .. } => {
+            assert!(
+                matches!(**cause, AbortCause::Storage { index: 2, .. }),
+                "{cause}"
+            );
+            assert_eq!(*draft, DraftCleanup::Deleted);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Read back as a draft before the deletion.
+    let requests = opened.fake.requests();
+    let deletion = requests.iter().position(is_revision_deletion).unwrap();
+    assert!(
+        requests[..deletion]
+            .iter()
+            .any(|request| request.method == "GET" && request.path.contains("/revisions/")),
+        "the draft is read back first"
+    );
+    assert_eq!(opened.count(is_commit), 0);
+    let server = opened.file_on_server(&file);
+    assert!(server.draft.is_none());
+    assert!(server.obsolete_revisions.is_empty());
+    assert_eq!(opened.node(&file).revision, before);
+    assert_eq!(opened.download(&file), FIRST);
+}
+
+#[test]
+fn a_lost_commit_answer_is_read_back_and_never_replayed() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, short_timeouts());
+    opened
+        .fake
+        .fault_matching(is_commit, Fault::AnswerLate(Duration::from_secs(3)));
+
+    let uploaded = opened
+        .upload_revision(&opened.node(&file), b"late")
+        .unwrap();
+
+    assert_eq!(uploaded.confirmed, CommitConfirmation::ReadBack);
+    assert_eq!(opened.count(is_commit), 1);
+    assert_eq!(opened.count(is_revision_deletion), 0);
+    assert_eq!(opened.node(&file).revision, Some(uploaded.revision_id));
+}
+
+#[test]
+fn a_commit_lost_before_it_happened_is_reported_and_its_draft_kept() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, short_timeouts());
+    let before = opened.node(&file).revision;
+    opened
+        .fake
+        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)));
+
+    let error = opened
+        .upload_revision(&opened.node(&file), b"late")
+        .unwrap_err();
+
+    match &error {
+        UploadRevisionError::CommitUnconfirmed { read_back, .. } => {
+            assert_eq!(*read_back, CommitReadBack::NotCommitted);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.count(is_commit), 1);
+    // The caller decides: a commit that may still land is not pulled from under it.
+    assert_eq!(opened.count(is_revision_deletion), 0);
+    assert_eq!(opened.node(&file).revision, before);
+}
+
+#[test]
+fn revisions_stay_inside_the_test_folder_and_need_the_file_as_listed() {
+    let mut test_folder = String::new();
+    let mut outside = String::new();
+    let mut documents = String::new();
+    let mut nested = String::new();
+    let mut inside = String::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            test_folder = builder.folder(&root, "proton-drive-linux-tests").unwrap();
+            outside = builder
+                .file_with_content(&root, "secret.txt", FIRST, &ContentOptions::current())
+                .unwrap();
+            documents = builder.folder(&root, "Documents").unwrap();
+            nested = builder
+                .file_with_content(&documents, "notes.txt", FIRST, &ContentOptions::current())
+                .unwrap();
+            inside = builder
+                .file_with_content(&test_folder, "mine.txt", FIRST, &ContentOptions::current())
+                .unwrap();
+        },
+        fast_policy(),
+    );
+    let sandboxed = DriveClient::new(
+        &opened.client,
+        &opened.account,
+        &opened.my_files,
+        Sandbox::TestFolder(LinkId::new(test_folder.clone()).unwrap()),
+    );
+    let children = opened.children(opened.root());
+    let folder = |link_id: &str| {
+        children
+            .iter()
+            .find(|child| child.node().link_id.as_str() == link_id)
+            .and_then(ListedNode::folder)
+            .unwrap()
+    };
+    let in_folder = |folder: &UnlockedFolder, link_id: &str| {
+        opened
+            .children(folder)
+            .into_iter()
+            .find(|child| child.node().link_id.as_str() == link_id)
+            .unwrap()
+            .into_node()
+    };
+    let revise = |node: &RemoteNode, parent: &UnlockedFolder| {
+        sandboxed.upload_revision(
+            node,
+            parent,
+            node.revision.as_ref().unwrap(),
+            &mut &b"overwritten"[..],
+            ByteCount::new(11),
+            None,
+        )
+    };
+
+    // A file at the root: refused before any request.
+    let secret = opened.node(&outside);
+    let before = opened.fake.requests().len();
+    assert!(matches!(
+        revise(&secret, opened.root()),
+        Err(UploadRevisionError::Sandbox(SandboxRefusal::Outside(_)))
+    ));
+    assert_eq!(
+        opened.fake.requests().len(),
+        before,
+        "refused before any request"
+    );
+    // A file deeper outside: refused on its ancestors as the server gives them.
+    let notes = in_folder(folder(&documents), &nested);
+    assert!(matches!(
+        revise(&notes, folder(&documents)),
+        Err(UploadRevisionError::Ancestry(CheckSandboxError::Refused(_)))
+    ));
+    assert_eq!(
+        opened.count(is_new_revision),
+        0,
+        "no draft outside the test folder"
+    );
+    assert_eq!(opened.download(&outside), FIRST);
+    // Inside the test folder: allowed.
+    let mine = in_folder(folder(&test_folder), &inside);
+    assert!(revise(&mine, folder(&test_folder)).is_ok());
+    let secret = opened.node(&outside);
+
+    // A folder is not a file; a file listed in another folder is refused.
+    let folder_node = opened.node(&test_folder);
+    assert!(matches!(
+        opened.upload_revision_with(
+            &opened.drive(),
+            &folder_node,
+            &RevisionId::new("x".to_owned()).unwrap(),
+            b"x"
+        ),
+        Err(UploadRevisionError::NotAFile)
+    ));
+    assert!(matches!(
+        opened.drive().upload_revision(
+            &secret,
+            folder(&test_folder),
+            secret.revision.as_ref().unwrap(),
+            &mut &b"x"[..],
+            ByteCount::new(1),
+            None,
+        ),
+        Err(UploadRevisionError::WrongParent)
+    ));
+}
+
+// ----- Drafts of new files (`upload_new`) -----
+
+#[test]
+fn our_orphan_draft_of_a_new_file_is_deleted_then_the_upload_succeeds() {
+    let opened = open_with(|_| {}, short_timeouts());
+    let lost = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&lost);
+    // The first draft is created, but its answer never arrives in time.
+    opened.fake.fault_matching(
+        move |request| {
+            request.method == "POST"
+                && request.path.ends_with("/files")
+                && counted.fetch_add(1, Ordering::SeqCst) == 0
+        },
+        Fault::AnswerLate(Duration::from_secs(3)),
+    );
+    let name = NewName::new("report.pdf".to_owned()).unwrap();
+    let upload = |bytes: &[u8]| {
+        opened.drive().upload_new(
+            opened.root(),
+            &name,
+            &mut &bytes[..],
+            ByteCount::new(bytes.len() as u64),
+            None,
+        )
+    };
+
+    let error = upload(b"lost").unwrap_err();
+    assert!(matches!(error, UploadError::DraftUnknown(_)), "{error:?}");
+    let orphan: Vec<String> = opened
+        .fake
+        .drive()
+        .unwrap()
+        .links
+        .iter()
+        .filter(|link| link.state == 0)
+        .map(|link| link.link_id.clone())
+        .collect();
+    assert_eq!(orphan.len(), 1, "the draft holds the name");
+
+    let uploaded = upload(b"found").unwrap();
+
+    let deletions: Vec<RecordedRequest> = opened
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/delete_multiple"))
+        .collect();
+    assert_eq!(deletions.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&deletions[0].body).unwrap();
+    assert_eq!(body["LinkIDs"], serde_json::json!([orphan[0]]));
+    let drive = opened.fake.drive().unwrap();
+    assert!(drive.links.iter().all(|link| link.link_id != orphan[0]));
+    assert_eq!(
+        drive.links.len(),
+        2,
+        "the root and the uploaded file, nothing else"
+    );
+    let listed = opened.node(uploaded.link_id.as_str());
+    assert_eq!(listed.name.as_ref().unwrap().as_str(), "report.pdf");
+    assert_eq!(opened.download(uploaded.link_id.as_str()), b"found");
+}
+
+#[test]
+fn our_draft_that_cannot_be_deleted_is_reported_and_nothing_else_happens() {
+    let mut draft = String::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            draft = builder.draft(&root, "report.pdf").unwrap();
+        },
+        fast_policy(),
+    );
+    let target = draft.clone();
+    opened.fake.change_drive(|drive| {
+        let file = drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == target)
+            .and_then(|link| link.file.as_mut())
+            .unwrap();
+        file.draft.as_mut().unwrap().client_uid = Some(CLIENT_UID.to_owned());
+    });
+    opened
+        .fake
+        .fail_matching(|request| request.path.ends_with("/delete_multiple"), 503);
+
+    let error = opened
+        .drive()
+        .upload_new(
+            opened.root(),
+            &NewName::new("report.pdf".to_owned()).unwrap(),
+            &mut &b"x"[..],
+            ByteCount::new(1),
+            None,
+        )
+        .unwrap_err();
+
+    match &error {
+        UploadError::OwnDraftNotCleared {
+            cleanup: DraftCleanup::Kept(_),
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        error
+            .to_string()
+            .contains("the next upload will delete it first"),
+        "{error}"
+    );
+    assert_eq!(
+        opened.count(|request| request.method == "POST" && request.path.ends_with("/files")),
+        1,
+        "not created again"
+    );
+    assert!(
+        opened
+            .fake
+            .drive()
+            .unwrap()
+            .links
+            .iter()
+            .any(|link| link.link_id == draft)
+    );
+}

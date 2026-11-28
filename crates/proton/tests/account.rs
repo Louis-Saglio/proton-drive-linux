@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{KEY_PASSPHRASE, alice, api, fast_policy};
+use common::{CLIENT_UID, KEY_PASSPHRASE, alice, api, fast_policy};
 use fake_proton::{FakeAddress, FakeProton, FakeUser, address_key, legacy_address_key, user_key};
 use pdrive_proton::account::{
     AccountKeys, KeyUnlockFailure, UnlockAccountKeysError, UnlockAddressKeyError,
@@ -13,7 +13,8 @@ use pdrive_proton::account::{
 };
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::session::{
-    AccessToken, AuthenticatedClient, KeyPassphrase, MemorySessionStore, RefreshToken, Session, Uid,
+    AccessToken, AuthenticatedClient, ClientUid, KeyPassphrase, MemorySessionStore, RefreshToken,
+    Session, Uid,
 };
 
 fn client_with_passphrase(fake: &FakeProton, passphrase: &[u8]) -> AuthenticatedClient {
@@ -23,6 +24,7 @@ fn client_with_passphrase(fake: &FakeProton, passphrase: &[u8]) -> Authenticated
         AccessToken::new(tokens.access_token),
         RefreshToken::new(tokens.refresh_token),
         KeyPassphrase::new(passphrase.to_vec()),
+        ClientUid::new(CLIENT_UID.to_owned()).unwrap(),
     );
     AuthenticatedClient::new(
         api(fake, fast_policy()),

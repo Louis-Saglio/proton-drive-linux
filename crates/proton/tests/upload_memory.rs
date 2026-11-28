@@ -16,7 +16,7 @@ use std::io::Read;
 use common::{alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::FakeProton;
 use pdrive_proton::account::{ByteCount, fetch_user_info, unlock_account_keys};
-use pdrive_proton::drive::{ClientUid, DriveClient, NewName, UPLOAD_BLOCK_SIZE, open_my_files};
+use pdrive_proton::drive::{DriveClient, NewName, UPLOAD_BLOCK_SIZE, open_my_files};
 use pdrive_proton::sandbox::Sandbox;
 
 #[global_allocator]
@@ -58,7 +58,6 @@ fn a_64_mib_file_uploads_holding_a_few_blocks_at_most() {
         remaining: FILE_SIZE,
         state: 0x2545_F491_4F6C_DD1D,
     };
-    let client_uid = ClientUid::generate().unwrap();
 
     let before = HEAP.current_usage();
     HEAP.reset_peak_usage();
@@ -69,7 +68,6 @@ fn a_64_mib_file_uploads_holding_a_few_blocks_at_most() {
             &mut source,
             ByteCount::new(FILE_SIZE as u64),
             None,
-            &client_uid,
         )
         .unwrap();
     let growth = HEAP.peak_usage().saturating_sub(before);

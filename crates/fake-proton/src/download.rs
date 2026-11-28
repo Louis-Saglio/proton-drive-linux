@@ -99,16 +99,59 @@ pub(crate) fn revision(
     else {
         return not_exists();
     };
-    let Some((file, revision)) = link.file.as_ref().and_then(|file| {
-        file.active_revision
-            .as_ref()
-            .filter(|revision| revision.revision_id == revision_id)
-            .map(|revision| (file, revision))
-    }) else {
+    let Some(file) = link.file.as_ref() else {
         return not_exists();
     };
-    let blocks: Vec<Value> = revision
-        .blocks
+    // [V] `State`: 0 draft, 1 active, 2 obsolete (`driveTypes.ts:5111-5115`); [V] an obsolete
+    // revision is read like the active one (`RegularRevisionUploadBackend.cs:267-280`); [S] a
+    // draft revision of an active file too, with the blocks uploaded so far and nothing signed.
+    let found = file
+        .active_revision
+        .iter()
+        .map(|revision| (1, revision))
+        .chain(file.obsolete_revisions.iter().map(|revision| (2, revision)))
+        .find(|(_, revision)| revision.revision_id == revision_id)
+        .map(|(state, revision)| {
+            (
+                state,
+                revision.revision_id.clone(),
+                &revision.blocks,
+                revision.manifest_signature.clone(),
+                revision.signature_email.clone(),
+                revision.xattr.clone(),
+                &revision.thumbnails[..],
+            )
+        })
+        .or_else(|| {
+            file.draft
+                .as_ref()
+                .filter(|draft| draft.revision_id == revision_id && link.state == 1)
+                .map(|draft| {
+                    (
+                        0,
+                        draft.revision_id.clone(),
+                        &draft.blocks,
+                        None,
+                        None,
+                        None,
+                        &[][..],
+                    )
+                })
+        });
+    let Some((
+        state,
+        found_id,
+        found_blocks,
+        manifest_signature,
+        signature_email,
+        xattr,
+        thumbnails,
+    )) = found
+    else {
+        return not_exists();
+    };
+    // In the order stored: a test may disorder them to see the client catch it.
+    let blocks: Vec<Value> = found_blocks
         .iter()
         .filter(|block| block.index >= from)
         .take(usize::try_from(page_size).unwrap_or(usize::MAX))
@@ -118,7 +161,7 @@ pub(crate) fn revision(
                 token.clone(),
                 IssuedToken {
                     link_id: link.link_id.clone(),
-                    revision_id: revision.revision_id.clone(),
+                    revision_id: found_id.clone(),
                     index: block.index,
                     expired: false,
                 },
@@ -138,17 +181,17 @@ pub(crate) fn revision(
     Reply::ok(json!({
         "Code": 1000,
         "Revision": {
-            "ID": revision.revision_id,
+            "ID": found_id,
             "ClientUID": null,
             "CreateTime": link.create_time,
             // [V] the encrypted size.
             "Size": file.total_encrypted_size,
-            "State": 1,
-            "ManifestSignature": revision.manifest_signature,
-            "SignatureEmail": revision.signature_email,
-            "XAttr": revision.xattr,
+            "State": state,
+            "ManifestSignature": manifest_signature,
+            "SignatureEmail": signature_email,
+            "XAttr": xattr,
             "ChecksumVerified": true,
-            "Thumbnails": revision.thumbnails.iter().map(|thumbnail| json!({
+            "Thumbnails": thumbnails.iter().map(|thumbnail| json!({
                 "ThumbnailID": thumbnail.thumbnail_id,
                 "Type": thumbnail.kind,
                 "Hash": thumbnail.hash,

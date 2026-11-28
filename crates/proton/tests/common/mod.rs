@@ -12,9 +12,12 @@ use std::time::Duration;
 use fake_proton::{DriveBuilder, FakeProton, FakeUser, IssuedTokens, KeyMaterial};
 use pdrive_proton::api::{ApiBase, ApiClient, ApiCode, NetworkPolicy, SendError};
 use pdrive_proton::session::{
-    AccessToken, AuthenticatedClient, KeyPassphrase, MemorySessionStore, RefreshToken,
+    AccessToken, AuthenticatedClient, ClientUid, KeyPassphrase, MemorySessionStore, RefreshToken,
     RequestError, Session, Uid,
 };
+
+/// The `ClientUID` of the test installation, in the drafts it creates.
+pub const CLIENT_UID: &str = "pdrive-test-client";
 
 /// 31 bytes, the size of a real key passphrase; it locks the fake account's user keys.
 pub const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
@@ -182,6 +185,7 @@ pub fn session(tokens: &IssuedTokens) -> Session {
         AccessToken::new(tokens.access_token.clone()),
         RefreshToken::new(tokens.refresh_token.clone()),
         KeyPassphrase::new(KEY_PASSPHRASE.to_vec()),
+        ClientUid::new(CLIENT_UID.to_owned()).unwrap(),
     )
 }
 

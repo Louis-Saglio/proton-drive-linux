@@ -18,10 +18,10 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, CheckSandboxError, ClientUid, CreateFolderError, DeclaredCheck, DisplayPath,
-    DownloadError, DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime,
-    MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode,
-    ResolvePathError, Resolved, SignedPart, UploadError, create_test_folder, list_folder,
+    BatchOutcome, CheckSandboxError, CreateFolderError, DeclaredCheck, DisplayPath, DownloadError,
+    DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime, MyFiles,
+    NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode, ResolvePathError,
+    Resolved, SignedPart, UploadError, UploadRevisionError, create_test_folder, list_folder,
     open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
@@ -131,14 +131,19 @@ enum Command {
         /// Where to write it: a new file, or a folder to put it in under its own name.
         destination: PathBuf,
     },
-    /// Upload a local file into "My files", encrypted like the official apps do; never over an
-    /// existing file. With an imported session, only into /proton-drive-linux-tests.
+    /// Upload a local file into "My files", encrypted like the official apps do. An existing
+    /// file is only replaced with --replace, as a new version (the previous one stays in its
+    /// version history). With an imported session, only into /proton-drive-linux-tests.
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Put {
         /// Session file in rclone's format (also: `PDRIVE_SESSION_FILE`). Rewritten in place
         /// whenever the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
+        /// If the file exists, upload a new version of it; refused if it changes in Proton
+        /// Drive meanwhile (another device), so that no version is ever overwritten unseen.
+        #[arg(long)]
+        replace: bool,
         /// The local file to upload.
         source: PathBuf,
         /// Where to put it: a folder of "My files" to put it in under its own name, or a new
@@ -225,10 +230,16 @@ pub fn run(
         ),
         Command::Put {
             session_file,
+            replace,
             source,
             destination,
         } => put(
             session_file,
+            if replace {
+                Existing::Replace
+            } else {
+                Existing::Refuse
+            },
             &source,
             &destination,
             environment,
@@ -737,8 +748,18 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64, i64, i64) {
     )
 }
 
+/// What `put` does when the destination is an existing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// Like cp(1) with `-n`: the default, nothing is overwritten by surprise.
+    Refuse,
+    /// `--replace`: a new version, on top of the one seen just now.
+    Replace,
+}
+
 fn put(
     session_file: Option<PathBuf>,
+    existing: Existing,
     source: &Path,
     destination: &str,
     environment: &Environment,
@@ -785,66 +806,119 @@ fn put(
         Ok(None) => return fail(stderr, NO_TEST_FOLDER_TO_WRITE),
         Err(message) => return fail(stderr, &message),
     };
-    // Like cp(1): into a folder that exists, under the file's own name; otherwise to a new name.
-    let (folder, name, target) = match resolve_path(
+    // Like cp(1): into a folder that exists, under the file's own name; otherwise to that name.
+    let (parent_path, name, listed) = match resolve_path(
         &remote.client,
         &remote.account,
         &remote.my_files,
         &destination,
     ) {
         Ok(resolved) if resolved.folder().is_some() => {
-            let shown = if destination.is_root() {
-                format!("/{local_name}")
-            } else {
-                format!("{destination}/{local_name}")
-            };
-            (resolved, local_name.to_owned(), shown)
+            (destination.clone(), local_name.to_owned(), None)
         }
-        Ok(_) => return fail(stderr, &format!("Error: {destination} already exists")),
-        Err(ResolvePathError::NotFound { .. }) => {
-            let Some((parent_path, last)) = destination.split_last() else {
-                return fail(stderr, &format!("Error: {destination}: no such folder"));
-            };
-            match folder_at(&remote, &parent_path) {
-                Ok(parent) => (parent, last.to_owned(), destination.to_string()),
-                Err(message) => return fail(stderr, &message),
+        Ok(resolved) => match destination.split_last() {
+            Some((parent_path, last)) => {
+                (parent_path, last.to_owned(), Some(resolved.node().clone()))
             }
-        }
+            None => return fail(stderr, &format!("Error: {destination} already exists")),
+        },
+        Err(ResolvePathError::NotFound { .. }) => match destination.split_last() {
+            Some((parent_path, last)) => (parent_path, last.to_owned(), None),
+            None => return fail(stderr, &format!("Error: {destination}: no such folder")),
+        },
         Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let target = if parent_path.is_root() {
+        format!("/{name}")
+    } else {
+        format!("{parent_path}/{name}")
+    };
+    let already_exists = format!(
+        "Error: {target} already exists (pass --replace to upload a new version of a file)"
+    );
+    if listed.is_some() && existing == Existing::Refuse {
+        return fail(stderr, &already_exists);
+    }
+    let parent = match folder_at(&remote, &parent_path) {
+        Ok(parent) => parent,
+        Err(message) => return fail(stderr, &message),
+    };
+    let Some(folder) = parent.folder() else {
+        return fail(stderr, "Error: the destination folder cannot be opened");
     };
     let name = match NewName::new(name) {
         Ok(name) => name,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    let Some(folder) = folder.folder() else {
-        return fail(stderr, "Error: the destination folder cannot be opened");
-    };
-    // No state database yet to keep a persistent one (ticket 012): a draft left by a crash of
-    // this command is then another client's to the next one, which refuses the name.
-    let client_uid = match ClientUid::generate() {
-        Ok(client_uid) => client_uid,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let uploaded = match sandboxed(&remote, &test_folder).upload_new(
-        folder,
-        &name,
-        &mut file,
-        ByteCount::new(before.len()),
-        modification_time,
-        &client_uid,
-    ) {
-        Ok(uploaded) => uploaded,
-        Err(UploadError::AlreadyExists { .. }) => {
-            return fail(stderr, &format!("Error: {target} already exists"));
+    let drive = sandboxed(&remote, &test_folder);
+    let size = ByteCount::new(before.len());
+    let uploaded_size = 'upload: {
+        // As for a new name, the server's refusal says the name is taken, like the SDKs: no
+        // lookup first.
+        let present = match listed {
+            Some(node) => node,
+            None => match drive.upload_new(folder, &name, &mut file, size, modification_time) {
+                Ok(uploaded) => break 'upload uploaded.size,
+                Err(UploadError::AlreadyExists {
+                    conflict: Some(conflict),
+                }) if existing == Existing::Replace => {
+                    match list_folder(&remote.client, &remote.account, &remote.my_files, folder) {
+                        Ok(children) => match children
+                            .into_iter()
+                            .map(ListedNode::into_node)
+                            .find(|child| child.link_id == conflict)
+                        {
+                            Some(node) => node,
+                            None => return fail(stderr, &already_exists),
+                        },
+                        Err(ListFolderError::Request(RequestError::SessionExpired)) => {
+                            return fail(stderr, SIGNED_OUT);
+                        }
+                        Err(error) => return fail(stderr, &format!("Error: {error}")),
+                    }
+                }
+                Err(UploadError::AlreadyExists { .. }) => return fail(stderr, &already_exists),
+                Err(error) if upload_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
+                Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
+            },
+        };
+        let revision = match (&present.kind, &present.state, &present.revision) {
+            (NodeKind::File, NodeState::Active, Some(revision)) => revision.clone(),
+            (NodeKind::Folder, ..) => {
+                return fail(
+                    stderr,
+                    &format!("Error: {target} is a folder; only a file can be replaced"),
+                );
+            }
+            _ => {
+                return fail(
+                    stderr,
+                    &format!("Error: {target} has no committed content to replace"),
+                );
+            }
+        };
+        // A refused draft read nothing; start from the first byte whatever happened.
+        if let Err(error) = std::io::Seek::rewind(&mut file) {
+            return fail(stderr, &format!("Error: {}: {error}", source.display()));
         }
-        Err(error) if upload_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
-        Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
+        match drive.upload_revision(
+            &present,
+            folder,
+            &revision,
+            &mut file,
+            size,
+            modification_time,
+        ) {
+            Ok(uploaded) => uploaded.size,
+            Err(error) if revision_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
+            Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
+        }
     };
     writeln!(
         stdout,
         "Uploaded {} to {target} ({})",
         source.display(),
-        format_bytes(uploaded.size.get())
+        format_bytes(uploaded_size.get())
     )
     .map_err(RunError::Output)?;
     let changed = file.metadata().map_or(true, |after| {
@@ -867,6 +941,17 @@ fn upload_lost_the_session(error: &UploadError) -> bool {
         error,
         UploadError::DraftRefused(RequestError::SessionExpired)
             | UploadError::Ancestry(CheckSandboxError::Read(ReadLinksError::Request(
+                RequestError::SessionExpired
+            )))
+    )
+}
+
+fn revision_lost_the_session(error: &UploadRevisionError) -> bool {
+    matches!(
+        error,
+        UploadRevisionError::DraftRefused(RequestError::SessionExpired)
+            | UploadRevisionError::Read(ReadLinksError::Request(RequestError::SessionExpired))
+            | UploadRevisionError::Ancestry(CheckSandboxError::Read(ReadLinksError::Request(
                 RequestError::SessionExpired
             )))
     )

@@ -18,10 +18,9 @@ use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_acc
 use pdrive_proton::api::NetworkPolicy;
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    AbortCause, CheckSandboxError, ClientUid, CommitConfirmation, CommitReadBack, DeclaredCheck,
-    DraftCleanup, DriveClient, ListedNode, ModificationTime, MyFiles, NewName, NodeState,
-    Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadedFile, list_folder,
-    open_my_files,
+    AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
+    DriveClient, ListedNode, ModificationTime, MyFiles, NewName, NodeState, Sha1Digest,
+    UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadedFile, list_folder, open_my_files,
 };
 use pdrive_proton::ids::LinkId;
 use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
@@ -81,10 +80,6 @@ fn mtime() -> ModificationTime {
     ModificationTime::from_unix(1_795_000_000, 250_000_000).unwrap()
 }
 
-fn client_uid() -> ClientUid {
-    ClientUid::new("pdrive-test-client".to_owned()).unwrap()
-}
-
 fn upload_with(
     drive: &DriveClient<'_>,
     folder: &UnlockedFolder,
@@ -97,7 +92,6 @@ fn upload_with(
         &mut &bytes[..],
         ByteCount::new(bytes.len() as u64),
         Some(mtime()),
-        &client_uid(),
     )
 }
 
@@ -315,21 +309,31 @@ fn a_name_already_taken_is_a_typed_error_and_nothing_is_created() {
                 &fake_proton::ContentOptions::current(),
             )
             .unwrap();
+        // An unfinished upload of a client that gave no `ClientUID`: never ours.
         draft = builder.draft(&root, "unfinished.bin").unwrap();
     });
     let links_before = opened.fake.drive().unwrap().links.len();
 
-    for (file_name, holder) in [("taken.txt", &taken), ("unfinished.bin", &draft)] {
-        match opened.upload(file_name, b"other") {
-            Err(UploadError::AlreadyExists { conflict }) => {
-                assert_eq!(conflict.unwrap().as_str(), holder.as_str(), "{file_name}");
-            }
-            other => panic!("{file_name}: {other:?}"),
+    match opened.upload("taken.txt", b"other") {
+        Err(UploadError::AlreadyExists { conflict }) => {
+            assert_eq!(conflict.unwrap().as_str(), taken.as_str());
         }
+        other => panic!("{other:?}"),
+    }
+    match opened.upload("unfinished.bin", b"other") {
+        Err(UploadError::DraftByOtherClient { conflict }) => {
+            assert_eq!(conflict.unwrap().as_str(), draft.as_str());
+        }
+        other => panic!("{other:?}"),
     }
 
     assert_eq!(opened.fake.drive().unwrap().links.len(), links_before);
     assert_eq!(opened.count(is_storage_upload), 0);
+    assert_eq!(
+        opened.count(is_draft_deletion),
+        0,
+        "another client's draft is left alone"
+    );
     // Case and Unicode form are part of the name, as on Linux.
     assert!(opened.upload("Taken.txt", b"other").is_ok());
 }
@@ -382,7 +386,6 @@ fn a_file_that_changes_while_it_is_read_is_not_committed() {
         &mut &bytes[..UPLOAD_BLOCK_SIZE + 50],
         ByteCount::new(bytes.len() as u64),
         None,
-        &client_uid(),
     );
     // Longer than announced: the extra block is never sent.
     let longer = opened.drive().upload_new(
@@ -391,7 +394,6 @@ fn a_file_that_changes_while_it_is_read_is_not_committed() {
         &mut &bytes[..],
         ByteCount::new(UPLOAD_BLOCK_SIZE as u64 - 1),
         None,
-        &client_uid(),
     );
     // A read error halfway.
     let failing = opened.drive().upload_new(
@@ -400,7 +402,6 @@ fn a_file_that_changes_while_it_is_read_is_not_committed() {
         &mut Failing(UPLOAD_BLOCK_SIZE + 3),
         ByteCount::new(2 * UPLOAD_BLOCK_SIZE as u64),
         None,
-        &client_uid(),
     );
 
     for (result, expected) in [

@@ -20,8 +20,8 @@ mod download;
 pub use download::{DeclaredCheck, DownloadError, DownloadReport, FetchPublicKeysError};
 mod upload;
 pub use upload::{
-    AbortCause, ClientUid, ClientUidUnavailable, CommitConfirmation, CommitReadBack, DraftCleanup,
-    InvalidClientUid, UPLOAD_BLOCK_SIZE, UploadError, UploadedFile,
+    AbortCause, CommitConfirmation, CommitReadBack, DraftCleanup, UPLOAD_BLOCK_SIZE, UploadError,
+    UploadRevisionError, UploadedFile, UploadedRevision,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1707,7 +1707,7 @@ fn create_folder_in(
             return Err(match api_failure(&error).and_then(|failure| failure.code) {
                 Some(ApiCode::AlreadyExists) => CreateFolderError::AlreadyExists {
                     conflict: api_failure(&error)
-                        .and_then(|failure| failure.conflict_link_id.clone()),
+                        .and_then(|failure| failure.conflict.link_id.clone()),
                 },
                 // 2011 is also documented for a parent that does not exist (note 02 § 16.3).
                 Some(ApiCode::NotExists | ApiCode::NotEnoughPermissions) => {
@@ -2076,7 +2076,7 @@ impl<'a> DriveClient<'a> {
             return Err(match api_failure(&error).and_then(|failure| failure.code) {
                 Some(ApiCode::AlreadyExists) => RenameError::AlreadyExists {
                     conflict: api_failure(&error)
-                        .and_then(|failure| failure.conflict_link_id.clone()),
+                        .and_then(|failure| failure.conflict.link_id.clone()),
                 },
                 Some(ApiCode::InvalidRequirements) => RenameError::OutOfSync,
                 Some(ApiCode::NotExists) => RenameError::NotFound,
@@ -2212,7 +2212,7 @@ impl<'a> DriveClient<'a> {
             return Err(match api_failure(&error).and_then(|failure| failure.code) {
                 Some(ApiCode::AlreadyExists) => MoveNodeError::AlreadyExists {
                     conflict: api_failure(&error)
-                        .and_then(|failure| failure.conflict_link_id.clone()),
+                        .and_then(|failure| failure.conflict.link_id.clone()),
                 },
                 Some(ApiCode::InvalidRequirements) => MoveNodeError::OutOfSync,
                 Some(ApiCode::NotExists) => MoveNodeError::DestinationNotFound,

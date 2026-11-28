@@ -183,6 +183,8 @@ struct State {
     expire_at_fetch: Option<u64>,
     /// At this fetch, the Drive changes first.
     change_at_fetch: Option<(u64, DriveChange)>,
+    /// Before the first request that matches, the Drive changes (once).
+    change_before: Vec<(Matcher, DriveChange)>,
     /// Storage tokens handed out for block uploads.
     upload_tokens: HashMap<String, upload::UploadToken>,
     /// Keep only the hash of uploaded blocks, not their bytes: for the memory measure of an
@@ -258,6 +260,7 @@ impl FakeProton {
                 block_fetches: 0,
                 expire_at_fetch: None,
                 change_at_fetch: None,
+                change_before: Vec::new(),
                 upload_tokens: HashMap::new(),
                 discard_uploaded_content: false,
             }),
@@ -412,6 +415,19 @@ impl FakeProton {
         state.change_at_fetch = Some((at, Box::new(change)));
     }
 
+    /// Runs `change` on the Drive just before the first request for which `matches` is true is
+    /// processed: another device writing in the instant between a client's read and its write.
+    pub fn change_drive_before(
+        &self,
+        matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
+        change: impl FnOnce(&mut FakeDrive) + Send + 'static,
+    ) {
+        self.shared
+            .state()
+            .change_before
+            .push((Box::new(matches), Box::new(change)));
+    }
+
     /// Runs `change` on the Drive the fake serves, between two requests: a test alters a block,
     /// a signature, a revision, as the server (or someone else) might.
     pub fn change_drive(&self, change: impl FnOnce(&mut FakeDrive)) {
@@ -515,6 +531,16 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
             });
         } else {
             state.log.push(recorded.clone());
+        }
+        if let Some(position) = state
+            .change_before
+            .iter()
+            .position(|(matches, _)| matches(&recorded))
+        {
+            let (_, change) = state.change_before.remove(position);
+            if let Some(drive) = state.user.drive.as_mut() {
+                change(drive);
+            }
         }
         let persistent = state
             .persistent_faults
@@ -782,6 +808,22 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 revision,
             ],
         ) => Some((*volume, "commit", Some((*link, *revision)))),
+        ("POST", ["drive", "v2", "volumes", volume, "files", link, "revisions"]) => {
+            Some((*volume, "revision", Some((*link, ""))))
+        }
+        (
+            "DELETE",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "files",
+                link,
+                "revisions",
+                revision,
+            ],
+        ) => Some((*volume, "delete revision", Some((*link, *revision)))),
         ("POST", ["drive", "v2", "volumes", volume, "delete_multiple"]) => {
             Some((*volume, "delete", None))
         }
@@ -814,12 +856,23 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
         if volume != drive.volume_id {
             return not_exists();
         }
+        if operation == "delete revision" {
+            // [S] stricter: pdrive sends no body with a `DELETE`.
+            if !body.is_empty() {
+                return Reply::error(400, 2001, "Unexpected body (fake-proton)");
+            }
+            return match link {
+                Some(ids) => upload::delete_revision(drive, ids),
+                None => Reply::error(404, 404, "Unknown route (fake-proton)"),
+            };
+        }
         let Ok(body) = serde_json::from_slice::<Value>(body) else {
             return Reply::error(400, 2001, "Body is not JSON");
         };
         return match (operation, link) {
             ("folders", _) => writes::create_folder(drive, &emails, &body, serial),
             ("files", _) => upload::create_file(drive, &emails, &body, serial),
+            ("revision", Some((link, _))) => upload::create_revision(drive, link, &body, serial),
             ("commit", Some(ids)) => upload::commit(drive, &addresses, ids, &body),
             ("delete", _) => upload::delete_drafts(drive, &body),
             ("rename", Some((link, _))) => writes::rename(drive, &emails, link, &body),

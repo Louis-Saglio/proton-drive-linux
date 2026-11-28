@@ -78,6 +78,22 @@ pub struct FakeDraft {
     pub encrypted_size: u64,
 }
 
+impl FakeDraft {
+    /// A draft with nothing uploaded yet, opened by the client `client_uid` (`None`: a client
+    /// that gave none): what an interrupted upload leaves behind.
+    #[must_use]
+    pub fn opened(revision_id: String, client_uid: Option<String>) -> Self {
+        Self {
+            revision_id,
+            client_uid,
+            verification_code: crate::upload::random_code(),
+            requested: Vec::new(),
+            blocks: Vec::new(),
+            encrypted_size: 0,
+        }
+    }
+}
+
 impl std::fmt::Debug for FakeBlock {
     // Megabytes of ciphertext help no one reading a failed assertion.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,8 +137,12 @@ pub struct FakeFile {
     pub content_key_packet: String,
     /// Armored detached signature of the raw session key by the file's key.
     pub content_key_packet_signature: String,
-    /// The revision being uploaded, until it is committed.
+    /// The revision being uploaded, until it is committed. [V] One at most per file (note 08
+    /// § 5.1 line 11).
     pub draft: Option<FakeDraft>,
+    /// Revisions a later commit superseded (state 2, "obsolete"), oldest first: the file's
+    /// history, which a client must never delete by mistake.
+    pub obsolete_revisions: Vec<FakeRevision>,
 }
 
 /// How a test file's blocks are encrypted.
@@ -771,7 +791,8 @@ impl DriveBuilder {
         self.node(Some(parent), name, spec.map(FileBody::Declared), damage)
     }
 
-    /// A file whose upload never committed: no active revision.
+    /// A file whose upload never committed: no active revision, and its draft revision open,
+    /// by a client that gave no `ClientUID` (so never pdrive's).
     pub fn draft(&mut self, parent: &str, name: &str) -> Result<String, KeyFactoryError> {
         let spec = FileSpec {
             size: 0,
@@ -784,10 +805,13 @@ impl DriveBuilder {
             Some(FileBody::Declared(&spec)),
             Damage::None,
         )?;
+        self.serial += 1;
+        let draft_revision = realistic_id(&format!("fake-draft-revision-{}", self.serial));
         if let Some(link) = self.drive.links.iter_mut().find(|link| link.link_id == id) {
             link.state = 0;
             if let Some(file) = &mut link.file {
                 file.active_revision = None;
+                file.draft = Some(FakeDraft::opened(draft_revision, None));
             }
         }
         Ok(id)
@@ -984,6 +1008,7 @@ impl DriveBuilder {
             content_key_packet: BASE64.encode(key_packets),
             content_key_packet_signature: key_packet_signature,
             draft: None,
+            obsolete_revisions: Vec::new(),
         })
     }
 

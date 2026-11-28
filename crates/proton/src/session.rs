@@ -101,13 +101,65 @@ impl fmt::Debug for KeyPassphrase {
     }
 }
 
-/// An authenticated Proton session.
+/// The identifier of this installation in the drafts it creates (`ClientUID`, note 03 § 7.3).
+/// A draft left by an interrupted upload names it; the next upload recognizes the draft as its
+/// own by it and deletes it, and leaves any other client's alone. It must therefore outlive the
+/// process (the community client's bug B287: a new identifier at each start, and every draft
+/// left behind blocked its name). It lives with the session, in the session's store, and is
+/// saved there before any draft carries it. Not a secret: it only tells drafts apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientUid(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a client UID is 1 to 64 letters, digits, `-` or `_`")]
+pub struct InvalidClientUid;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the kernel's random number generator is unavailable: {0}")]
+pub struct ClientUidUnavailable(String);
+
+impl ClientUid {
+    pub fn new(value: String) -> Result<Self, InvalidClientUid> {
+        let valid = !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(InvalidClientUid)
+        }
+    }
+
+    /// `pdrive-` and 128 random bits in hexadecimal, like the official CLI's
+    /// `<prefix>-<uuid>` (`cli/clientUid.ts:18-41`).
+    pub fn generate() -> Result<Self, ClientUidUnavailable> {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(|error| ClientUidUnavailable(error.to_string()))?;
+        let mut value = String::from("pdrive-");
+        for byte in random {
+            use std::fmt::Write as _;
+            // Writing to a String cannot fail.
+            let _ = write!(value, "{byte:02x}");
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// An authenticated Proton session, and the identifier of the installation that uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     uid: Uid,
     access_token: AccessToken,
     refresh_token: RefreshToken,
     key_passphrase: KeyPassphrase,
+    client_uid: ClientUid,
 }
 
 impl Session {
@@ -117,13 +169,20 @@ impl Session {
         access_token: AccessToken,
         refresh_token: RefreshToken,
         key_passphrase: KeyPassphrase,
+        client_uid: ClientUid,
     ) -> Self {
         Self {
             uid,
             access_token,
             refresh_token,
             key_passphrase,
+            client_uid,
         }
+    }
+
+    #[must_use]
+    pub fn client_uid(&self) -> &ClientUid {
+        &self.client_uid
     }
 
     #[must_use]
@@ -203,6 +262,9 @@ const FIELD_UID: &str = "client_uid";
 const FIELD_ACCESS_TOKEN: &str = "client_access_token";
 const FIELD_REFRESH_TOKEN: &str = "client_refresh_token";
 const FIELD_KEY_PASSPHRASE: &str = "client_salted_key_pass";
+/// pdrive's own field, added to the file the first time pdrive opens it. Not `client_uid`,
+/// which in rclone's format is the session's `UID`.
+const FIELD_DRAFT_CLIENT_UID: &str = "pdrive_client_uid";
 
 /// The imported session file, in the format of go-proton-api and rclone's Proton Drive backend.
 ///
@@ -256,6 +318,15 @@ pub enum OpenSessionFileError {
     MissingField { path: PathBuf, field: &'static str },
     #[error("the field `{FIELD_KEY_PASSPHRASE}` of the session file {path} is not standard base64")]
     KeyPassphraseNotBase64 { path: PathBuf },
+    #[error("the field `{FIELD_DRAFT_CLIENT_UID}` of the session file {path}: {error}")]
+    InvalidClientUid {
+        path: PathBuf,
+        error: InvalidClientUid,
+    },
+    #[error("cannot give this installation a client UID: {0}")]
+    ClientUidUnavailable(ClientUidUnavailable),
+    #[error("cannot record this installation's client UID in the session file: {0}")]
+    SaveClientUid(WriteDocumentError),
 }
 
 impl FileSessionStore {
@@ -310,7 +381,37 @@ impl FileSessionStore {
             KeyPassphrase::new(BASE64.decode(encoded_passphrase.as_bytes()).map_err(|_| {
                 OpenSessionFileError::KeyPassphraseNotBase64 { path: path.clone() }
             })?);
-        let session = Session::new(uid, access_token, refresh_token, key_passphrase);
+        let mut document = document;
+        let client_uid = match document.get(FIELD_DRAFT_CLIENT_UID) {
+            Some(serde_json::Value::String(text)) => {
+                ClientUid::new(text.clone()).map_err(|error| {
+                    OpenSessionFileError::InvalidClientUid {
+                        path: path.clone(),
+                        error,
+                    }
+                })?
+            }
+            Some(_) => {
+                return Err(OpenSessionFileError::InvalidClientUid {
+                    path,
+                    error: InvalidClientUid,
+                });
+            }
+            // First use by pdrive: the identifier is written to the file now, before any draft
+            // can carry it, so that every later run knows the drafts of this one.
+            None => {
+                let client_uid =
+                    ClientUid::generate().map_err(OpenSessionFileError::ClientUidUnavailable)?;
+                document.insert(
+                    FIELD_DRAFT_CLIENT_UID.to_owned(),
+                    serde_json::Value::String(client_uid.as_str().to_owned()),
+                );
+                write_document(&directory, &path, &document)
+                    .map_err(OpenSessionFileError::SaveClientUid)?;
+                client_uid
+            }
+        };
+        let session = Session::new(uid, access_token, refresh_token, key_passphrase, client_uid);
         Ok(Self {
             path,
             directory,
@@ -367,17 +468,37 @@ impl SessionStore for FileSessionStore {
             FIELD_KEY_PASSPHRASE,
             BASE64.encode(session.key_passphrase.expose()),
         );
-        let mut bytes = Zeroizing::new(
-            serde_json::to_vec_pretty(&document)
-                .map_err(|error| SaveSessionError(Box::new(error)))?,
+        set(
+            FIELD_DRAFT_CLIENT_UID,
+            session.client_uid.as_str().to_owned(),
         );
-        bytes.push(b'\n');
-        write_atomically(&self.directory, &self.path, &bytes)
+        write_document(&self.directory, &self.path, &document)
             .map_err(|error| SaveSessionError(Box::new(error)))?;
         self.document = document;
         self.session = session.clone();
         Ok(())
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteDocumentError {
+    // The serializer names a position or a type, never a value.
+    #[error("cannot serialize the session file: {0}")]
+    Serialize(#[source] serde_json::Error),
+    #[error(transparent)]
+    Write(WriteSessionFileError),
+}
+
+/// The session file's JSON object, pretty-printed as rclone writes it, replaced atomically.
+fn write_document(
+    directory: &File,
+    path: &Path,
+    document: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), WriteDocumentError> {
+    let mut bytes =
+        Zeroizing::new(serde_json::to_vec_pretty(document).map_err(WriteDocumentError::Serialize)?);
+    bytes.push(b'\n');
+    write_atomically(directory, path, &bytes).map_err(WriteDocumentError::Write)
 }
 
 /// Replaces `path` so that a crash at any point leaves either the old or the new content, never
@@ -460,6 +581,8 @@ struct Inner {
 /// Client for authenticated requests: adds the session headers and handles 401.
 pub struct AuthenticatedClient {
     api: ApiClient,
+    /// Of the session loaded at the start; a refresh never changes it.
+    client_uid: ClientUid,
     inner: Mutex<Inner>,
 }
 
@@ -521,6 +644,7 @@ impl AuthenticatedClient {
         let session = store.load().map_err(NewClientError)?;
         Ok(Self {
             api,
+            client_uid: session.client_uid.clone(),
             inner: Mutex::new(Inner {
                 store,
                 state: State::Live {
@@ -535,6 +659,12 @@ impl AuthenticatedClient {
     #[must_use]
     pub fn api(&self) -> &ApiClient {
         &self.api
+    }
+
+    /// The identifier this installation puts in its drafts, saved with the session.
+    #[must_use]
+    pub fn client_uid(&self) -> &ClientUid {
+        &self.client_uid
     }
 
     /// The key passphrase of the live session; `None` once the session has expired.

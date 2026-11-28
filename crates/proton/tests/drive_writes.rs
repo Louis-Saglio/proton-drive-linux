@@ -611,7 +611,7 @@ fn restoring_onto_a_taken_name_is_refused_with_the_holder() {
     assert_eq!(link_id, &a.node().link_id);
     assert_eq!(failure.code, Some(ApiCode::AlreadyExists));
     assert_eq!(
-        failure.conflict_link_id.as_ref(),
+        failure.conflict.link_id.as_ref(),
         Some(&newcomer.node().link_id)
     );
 }

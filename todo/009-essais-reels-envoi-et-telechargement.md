@@ -81,3 +81,29 @@ et à reporter dans le faux serveur (règles `[S]` de `fake-proton/src/upload.rs
   `MIMEType: application/octet-stream` : l'aperçu web dépend peut-être du type ; noter ce que voit
   Louis) ;
 - `pdrive put` envoie depuis le binaire ; `IntendedUploadSize` est arrondi (rien sous 200 000).
+
+## Hérité du ticket 008
+
+La nouvelle révision et le nettoyage des brouillons n'ont parlé qu'au faux serveur. À observer
+sur le vrai, sans secret dans le ticket, et à reporter dans `fake-proton/src/upload.rs` (règles
+`[S]` de `create_revision`, `delete_revision`, `download::revision`) :
+- **la première ouverture de `live-session.json` par ce code y ajoute `pdrive_client_uid`**
+  (réécriture atomique, 0600, autres champs intacts) : vérifier après coup que le fichier garde
+  tous ses champs et que la session marche toujours ;
+- `POST …/files/{l}/revisions` : forme de la réponse (`Revision.ID`) ; **statut et code** quand
+  `CurrentRevisionID` est périmé (le faux répond 409/2500 avec `ConflictRevisionID`, supposé ;
+  pdrive relit le fichier de toute façon) — le provoquer avec deux `upload_revision` depuis la
+  même révision attendue (le second doit finir en `RevisionChanged`, aucune révision créée) ;
+- un `upload_revision` dont la source échoue au 2ᵉ bloc : le brouillon de révision doit être
+  relu puis supprimé (`DraftCleanup::Deleted`), le fichier inchangé ;
+- 409/2500 d'un brouillon de révision ouvert : présence et forme de `ConflictDraftRevisionID` et
+  `ConflictDraftClientUID`. Pas de moyen propre de laisser un brouillon ouvert depuis le test
+  (un échec le supprime) : à observer seulement si l'occasion se présente, sinon noter que la
+  forme reste celle des SDK (`RevisionConflict.cs`) ;
+- `GET …/files/{l}/revisions/{r}?PageSize=1` sur un **brouillon** de révision : répond-il, avec
+  `State: 0` ? Sinon pdrive ne supprime jamais ses brouillons de révision (`Kept`, sûr mais à
+  corriger : par exemple en se fiant au seul `ConflictDraftClientUID`) ;
+- `DELETE …/files/{l}/revisions/{r}` sur notre brouillon : réponse (1000 ? 202 ?) ;
+- une révision envoyée par pdrive sur un fichier créé par pdrive est lisible dans l'application
+  web, et l'ancienne apparaît dans l'historique des versions ;
+- `pdrive put --replace` depuis le binaire.

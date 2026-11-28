@@ -491,6 +491,17 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::Writes,
         &[],
     ),
+    // A new revision of an existing file (note 03 § 7): the draft revision, created only if the
+    // file's active revision is still the one named in `CurrentRevisionID`; then the same
+    // verification data, blocks and commit as above. Deleting a draft revision is not on this
+    // list either: the same `DELETE` deletes an obsolete revision (the file's history) for good,
+    // so only `Route::delete_own_revision_draft` builds it.
+    allowed(
+        Method::Post,
+        "drive/v2/volumes/{id}/files/{id}/revisions",
+        Effect::Writes,
+        &[],
+    ),
 ];
 
 /// A request target that passed the allow-list.
@@ -585,6 +596,26 @@ impl Route {
         Self {
             method: Method::Post,
             path: Cow::Owned(format!("drive/v2/volumes/{volume}/delete_multiple")),
+            effect: Effect::Writes,
+            allowed_query: &[],
+            query: Vec::new(),
+        }
+    }
+
+    /// `DELETE drive/v2/volumes/{v}/files/{l}/revisions/{r}` (note 03 E9), which [`Route::new`]
+    /// refuses: it deletes a draft revision, but also an obsolete one (the file's history), for
+    /// good. Only the upload builds it, to delete a draft revision of its own, after reading it
+    /// back as a draft (`drive/upload.rs`).
+    pub(crate) fn delete_own_revision_draft(
+        volume: &crate::ids::VolumeId,
+        link: &crate::ids::LinkId,
+        revision: &crate::ids::RevisionId,
+    ) -> Self {
+        Self {
+            method: Method::Delete,
+            path: Cow::Owned(format!(
+                "drive/v2/volumes/{volume}/files/{link}/revisions/{revision}"
+            )),
             effect: Effect::Writes,
             allowed_query: &[],
             query: Vec::new(),
@@ -822,9 +853,22 @@ pub struct ApiFailure {
     /// Absent when the body is not a Proton envelope (proxy page, empty body).
     pub code: Option<ApiCode>,
     pub message: Option<String>,
-    /// `Details.ConflictLinkID` of a 2500 ("a node with that name already exists"): the node
-    /// that holds the name (`ConflictErrorDetailsDto`, `driveTypes.ts:6948-6960`).
-    pub conflict_link_id: Option<crate::ids::LinkId>,
+    /// `Details` of a 2500 ("already exists"); all absent for any other failure. Boxed: every
+    /// request error carries an `ApiFailure`, and the details are rarely there.
+    pub conflict: Box<ConflictDetails>,
+}
+
+/// What a 2500 names (`ConflictErrorDetailsDto`, `driveTypes.ts:6948-6977`): the node that holds
+/// the name, its active revision, and the draft revision open on it with the `ClientUID` of the
+/// client that opened it. A value is kept only if it is well formed: a detail pdrive cannot read
+/// is absent, never guessed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictDetails {
+    pub link_id: Option<crate::ids::LinkId>,
+    pub revision_id: Option<crate::ids::RevisionId>,
+    pub draft_revision_id: Option<crate::ids::RevisionId>,
+    /// As the other client wrote it; compared byte for byte with ours, never parsed.
+    pub draft_client_uid: Option<String>,
 }
 
 impl fmt::Display for ApiFailure {
@@ -1196,12 +1240,24 @@ struct RawEnvelope {
     details: serde_json::Value,
 }
 
-/// `Details.ConflictLinkID`, if it is there and is an identifier.
-fn conflict_link_id(details: &serde_json::Value) -> Option<crate::ids::LinkId> {
-    details
-        .get("ConflictLinkID")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|id| crate::ids::LinkId::new(id.to_owned()).ok())
+/// The conflict `Details`, each field kept only if it is there and well formed.
+fn conflict_details(details: &serde_json::Value) -> ConflictDetails {
+    let text = |name: &str| {
+        details
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    ConflictDetails {
+        link_id: text("ConflictLinkID").and_then(|id| crate::ids::LinkId::new(id).ok()),
+        revision_id: text("ConflictRevisionID").and_then(|id| crate::ids::RevisionId::new(id).ok()),
+        draft_revision_id: text("ConflictDraftRevisionID")
+            .and_then(|id| crate::ids::RevisionId::new(id).ok()),
+        // Bounded and printable: it may end up in a message.
+        draft_client_uid: text("ConflictDraftClientUID").filter(|uid| {
+            !uid.is_empty() && uid.len() <= 256 && uid.bytes().all(|byte| byte.is_ascii_graphic())
+        }),
+    }
 }
 
 /// Decodes one entry of a batch answer (`Responses[].Response`, note 02 § 1.3): a success only
@@ -1217,7 +1273,11 @@ pub(crate) fn decode_batch_item(status: u16, value: &serde_json::Value) -> Resul
             status,
             code: code.map(ApiCode::from_number),
             message: error.map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
-            conflict_link_id: raw.as_ref().and_then(|raw| conflict_link_id(&raw.details)),
+            conflict: Box::new(
+                raw.as_ref()
+                    .map(|raw| conflict_details(&raw.details))
+                    .unwrap_or_default(),
+            ),
         }),
     }
 }
@@ -1234,7 +1294,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
                 status,
                 code: None,
                 message: None,
-                conflict_link_id: None,
+                conflict: Box::default(),
             })
         };
     };
@@ -1244,7 +1304,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
         code => Envelope::Failure(ApiFailure {
             status,
             code: code.map(ApiCode::from_number),
-            conflict_link_id: conflict_link_id(&raw.details),
+            conflict: Box::new(conflict_details(&raw.details)),
             message: raw
                 .error
                 .map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
@@ -1704,6 +1764,11 @@ mod tests {
                 "drive/v2/volumes/v==/files/l==/revisions/r==",
                 Effect::Writes,
             ),
+            (
+                Method::Post,
+                "drive/v2/volumes/v==/files/l==/revisions",
+                Effect::Writes,
+            ),
         ] {
             assert_eq!(
                 Route::new(method, path).unwrap().effect(),
@@ -1718,7 +1783,15 @@ mod tests {
                 "drive/v2/volumes/v==/files/l==/revisions/r==",
             ),
             (Method::Post, "drive/v2/volumes/v==/files/small"),
-            (Method::Post, "drive/v2/volumes/v==/files/l==/revisions"),
+            (
+                Method::Post,
+                "drive/v2/volumes/v==/files/l==/revisions/small",
+            ),
+            (Method::Get, "drive/v2/volumes/v==/files/l==/revisions"),
+            (
+                Method::Post,
+                "drive/v2/volumes/v==/files/l==/revisions/r==/restore",
+            ),
             (Method::Get, "drive/blocks"),
         ] {
             assert!(Route::new(method, path).is_err(), "{method} {path}");
@@ -1730,6 +1803,17 @@ mod tests {
             (
                 Method::Post,
                 "drive/v2/volumes/v==/delete_multiple",
+                Effect::Writes
+            )
+        );
+        let link = crate::ids::LinkId::new("l==".to_owned()).unwrap();
+        let revision = crate::ids::RevisionId::new("r==".to_owned()).unwrap();
+        let deletion = Route::delete_own_revision_draft(&volume, &link, &revision);
+        assert_eq!(
+            (deletion.method(), deletion.path(), deletion.effect()),
+            (
+                Method::Delete,
+                "drive/v2/volumes/v==/files/l==/revisions/r==",
                 Effect::Writes
             )
         );
@@ -1772,7 +1856,8 @@ mod tests {
             panic!("expected a failure");
         };
         assert_eq!(failure.code, Some(ApiCode::AlreadyExists));
-        assert_eq!(failure.conflict_link_id.unwrap().as_str(), "abc-123==");
+        assert_eq!(failure.conflict.link_id.unwrap().as_str(), "abc-123==");
+        assert_eq!(failure.conflict.draft_revision_id, None);
         // Details as an empty array, or an identifier that is not one: the code still counts.
         for body in [
             r#"{"Code":2500,"Details":[]}"#,
@@ -1782,8 +1867,40 @@ mod tests {
                 panic!("expected a failure");
             };
             assert_eq!(failure.code, Some(ApiCode::AlreadyExists), "{body}");
-            assert_eq!(failure.conflict_link_id, None, "{body}");
+            assert_eq!(*failure.conflict, ConflictDetails::default(), "{body}");
         }
+    }
+
+    /// A draft open on a file (note 03 § 7.3): the details say whose it is.
+    #[test]
+    fn a_draft_conflict_names_the_draft_and_its_client() {
+        let Envelope::Failure(failure) = decode_envelope(
+            409,
+            br#"{"Code":2500,"Error":"Draft already exists on this revision",
+                "Details":{"ConflictLinkID":"l==","ConflictRevisionID":"r1==",
+                "ConflictDraftRevisionID":"r2==","ConflictDraftClientUID":"pdrive-0a1b"}}"#,
+        ) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(
+            *failure.conflict,
+            ConflictDetails {
+                link_id: Some(crate::ids::LinkId::new("l==".to_owned()).unwrap()),
+                revision_id: Some(crate::ids::RevisionId::new("r1==".to_owned()).unwrap()),
+                draft_revision_id: Some(crate::ids::RevisionId::new("r2==".to_owned()).unwrap()),
+                draft_client_uid: Some("pdrive-0a1b".to_owned()),
+            }
+        );
+        // Null values, a revision that is not an identifier, a client UID with a control
+        // character: absent.
+        let Envelope::Failure(failure) = decode_envelope(
+            409,
+            b"{\"Code\":2500,\"Details\":{\"ConflictRevisionID\":null,\
+              \"ConflictDraftRevisionID\":\"a/b\",\"ConflictDraftClientUID\":\"x\\ny\"}}",
+        ) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(*failure.conflict, ConflictDetails::default());
     }
 
     #[test]
@@ -1806,7 +1923,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.code, Some(ApiCode::AlreadyExists));
-        assert_eq!(failure.conflict_link_id.unwrap().as_str(), "x");
+        assert_eq!(failure.conflict.link_id.unwrap().as_str(), "x");
     }
 
     #[test]
@@ -1880,7 +1997,7 @@ mod tests {
                 status,
                 code: None,
                 message: None,
-                conflict_link_id: None,
+                conflict: Box::default(),
             },
             retry_after,
         }

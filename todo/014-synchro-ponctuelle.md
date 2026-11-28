@@ -46,3 +46,18 @@ distant configuré, dans les deux sens, avec conflits, corbeilles, garde-fous et
 ## Fichiers concernés
 
 `crates/pdrive/src/{sync/,remote.rs,cli.rs,config.rs}`, `crates/pdrive/tests/sync_once.rs`.
+
+## Hérité du ticket 008
+
+- Le `ClientUID` n'est plus dans la configuration (`settings`) : il vit avec la session
+  (`AuthenticatedClient::client_uid`, ARCHITECTURE § 4.2) ; ne pas en créer un second.
+- Envoi d'une édition locale : `DriveClient::upload_revision(fichier, parent, synced.revision_id,
+  …)`, avec la révision **de `synced`**, jamais celle d'un listing récent. Résultats à traduire en
+  décisions : `RevisionChanged` → les deux côtés ont changé (conflit d'édition, ou pseudo-conflit
+  si le SHA-1 distant égale le local, B298) ; `DraftByOtherClient` → réessayer plus tard
+  (`retry`), rien d'autre ; `Changed` (déplacé, à la corbeille) → replanifier ;
+  `CommitUnconfirmed` → relire au cycle suivant, jamais renvoyer à l'aveugle ; `UploadedRevision`
+  → `synced` reçoit **ce qui a été envoyé** (`revision_id`, `sha1`, `size`), jamais une relecture
+  (B250/B254).
+- Création distante : `UploadError::DraftByOtherClient` (un autre client envoie le même nom) →
+  réessayer plus tard ; `AlreadyExists` → fusion ou conflit selon § 6.4.

@@ -173,11 +173,18 @@ scan local ────────────────┤                  
   `core/v4/keys/all`, et depuis le ticket 007 l'envoi : `POST drive/v2/volumes/{id}/files`
   (brouillon), `GET drive/v2/volumes/{id}/links/{id}/revisions/{id}/verification` (lecture),
   `POST drive/blocks`, `PUT drive/v2/volumes/{id}/files/{id}/revisions/{id}` (validation), tous
-  `Writes` sauf la lecture. `delete_multiple` (suppression **définitive**, réservée aux
+  `Writes` sauf la lecture, et depuis le ticket 008 `POST drive/v2/volumes/{id}/files/{id}/revisions`
+  (brouillon de nouvelle révision). `delete_multiple` (suppression **définitive**, réservée aux
   brouillons par l'API) reste refusé par `Route::new` : seul `Route::delete_own_drafts`,
   `pub(crate)`, le construit, et seul l'envoi l'appelle, pour **son** brouillon relu comme tel
-  (§ 4.5). L'enveloppe d'erreur décode aussi `Details.ConflictLinkID` (2500) ;
-  un `Details` illisible ou vide (`[]`) ne masque jamais le code. Un motif
+  (§ 4.5). De même `DELETE drive/v2/volumes/{id}/files/{id}/revisions/{id}` (E9), qui supprime
+  un brouillon de révision **mais aussi une révision obsolète** (l'historique du fichier) : refusé
+  par `Route::new`, construit seulement par `Route::delete_own_revision_draft`, appelé seulement
+  pour un brouillon de révision de ce poste relu `State = 0` juste avant. L'enveloppe d'erreur
+  décode les `Details` d'un 2500 (`ConflictDetails`, en boîte : `ConflictLinkID`,
+  `ConflictRevisionID`, `ConflictDraftRevisionID`, `ConflictDraftClientUID`, chacun gardé
+  seulement s'il est bien formé) ; un `Details` illisible ou vide (`[]`) ne masque jamais le
+  code. Un motif
   `{id}` vaut exactement un segment d'identifiant opaque (`[A-Za-z0-9_=-]{1,256}`, base64 URL) ;
   les identifiants reçus du serveur sont validés de même dès leur lecture (`ids.rs` : `VolumeId`,
   `ShareId`, `LinkId`, `RevisionId`), si bien qu'un `LinkID` piégé (`../../mail`) ne devient
@@ -224,7 +231,15 @@ scan local ────────────────┤                  
 
 ### 4.2 Session
 
-Une session = `{UID, AccessToken, RefreshToken, mot de passe de clés, UserID?, nom d'utilisateur}`.
+Une session = `{UID, AccessToken, RefreshToken, mot de passe de clés, UserID?, nom d'utilisateur}`,
+plus le **`ClientUID` de ce poste** (ticket 008) : l'identifiant que portent ses brouillons
+d'envoi, grâce auquel un envoi suivant reconnaît et supprime les restes d'un envoi interrompu
+(et seulement les siens, § 4.5). Il doit survivre au processus (bug B287 de narrrl : un
+identifiant neuf à chaque démarrage, et chaque brouillon laissé bloquait son nom) ; il vit donc
+dans le magasin de la session, **écrit avant qu'un brouillon ne le porte** : `pdrive-` + 128 bits
+aléatoires en hexadécimal (format du CLI officiel). Ce n'est pas un secret. Une nouvelle
+connexion (ticket 020) doit **reprendre** celui de la session précédente du même compte, sinon
+B287 revient.
 
 - 401 → **un seul** rafraîchissement (`POST auth/v4/refresh`, sous verrou, avec `x-pm-uid` seul,
   sans l'ancien `Authorization`, comme muon), puis rejeu unique. Les refresh tokens sont à usage
@@ -239,8 +254,11 @@ Une session = `{UID, AccessToken, RefreshToken, mot de passe de clés, UserID?, 
   - **Secret Service** (production) : un seul élément, schéma `pdrive`, attributs
     `{application: "pdrive", account: <nom d'utilisateur>}`, secret = JSON de la session.
   - **Fichier de session importée** (essais réels uniquement) : format de go-proton-api/rclone
-    (`client_uid`, `client_access_token`, `client_refresh_token`, `client_salted_key_pass` =
-    base64 standard du mot de passe de clés, `username`) ; champs inconnus conservés ; réécriture
+    (`client_uid` — l'`UID` de la session dans ce format, pas notre `ClientUID` —,
+    `client_access_token`, `client_refresh_token`, `client_salted_key_pass` = base64 standard du
+    mot de passe de clés, `username`), plus notre champ `pdrive_client_uid`, ajouté par une
+    réécriture atomique à la **première ouverture** par pdrive s'il manque (un champ présent mais
+    mal formé est refusé, jamais remplacé) ; champs inconnus conservés ; réécriture
     atomique (fichier temporaire dans le même dossier, `fsync`, `rename`, `fsync` du dossier),
     mode 0600 ; verrou exclusif `flock` sur le **dossier parent** pendant toute la durée de vie
     du processus (aucun fichier créé, et deux processus ne peuvent pas rafraîchir la même session).
@@ -406,9 +424,9 @@ Calqué sur le SDK (notes 02, 03, 10) :
     écriture (0 relecture sur 9 vérifications) ; formes des réponses `links` de nos dossiers, actifs
     et à la corbeille, identiques au faux serveur.
 - Envoi d'un nouveau fichier, posé au ticket 007 (`drive/upload.rs`,
-  `DriveClient::upload_new(dossier, nom, source: impl Read, taille, mtime, ClientUid) ->
-  UploadedFile { link_id, revision_id, size, sha1, blocks, confirmed }`), au format actuel des
-  clients officiels (« crypto 1.5 ») :
+  `DriveClient::upload_new(dossier, nom, source: impl Read, taille, mtime) ->
+  UploadedFile { link_id, revision_id, size, sha1, blocks, confirmed }` ; le `ClientUID` est
+  celui de la session, § 4.2), au format actuel des clients officiels (« crypto 1.5 ») :
   1. garde bac à sable sur le dossier (`precheck_destination`, puis ancêtres relus,
      `Reach::BelowOrSelf`) **avant toute requête** ;
   2. clé du fichier (AEAD, § 4.4), phrase secrète chiffrée pour la clé du dossier et signée
@@ -416,8 +434,13 @@ Calqué sur le SDK (notes 02, 03, 10) :
      `ContentKeyPacket` (PKESK v6) et sa signature ; brouillon `POST volumes/{v}/files` avec
      `SignatureAddress`, `ClientUID`, `MIMEType: application/octet-stream`,
      `IntendedUploadSize` arrondi comme le SDK JS (rien sous 200 000 octets, sinon un multiple de
-     100 000 : la taille exacte n'est pas révélée). 2500 → `AlreadyExists { conflict }` (brouillons
-     compris) ; une réponse perdue → `DraftUnknown` (un brouillon peut tenir le nom, ticket 008) ;
+     100 000 : la taille exacte n'est pas révélée). 2500 → `AlreadyExists { conflict }` si un
+     nœud validé tient le nom ; s'il s'agit d'un pur brouillon (`ConflictDraftRevisionID` sans
+     `ConflictRevisionID`, la règle du SDK C#) : **le nôtre** (même `ClientUID`) est supprimé (relu
+     comme brouillon, dans ce dossier, puis `delete_multiple`) et le brouillon recréé **une
+     fois** ; celui d'un autre client (ou sans `ClientUID`) → `DraftByOtherClient`, intact ; notre
+     brouillon impossible à supprimer, ou revenu aussitôt → `OwnDraftNotCleared`. Une réponse
+     perdue → `DraftUnknown` (un brouillon peut tenir le nom : le prochain envoi le supprimera) ;
   3. données de vérification ; le `ContentKeyPacket` **du serveur** est rouvert et doit donner
      la clé de contenu locale (sinon arrêt) ;
   4. bloc par bloc (4 Mio de clair, séquentiel) : lecture (SHA-1 au fil de l'eau), chiffrement,
@@ -441,9 +464,37 @@ Calqué sur le SDK (notes 02, 03, 10) :
   Mémoire mesurée (test `upload_memory`, octets du tas) : 20,4 Mio de pic pour 64 Mio, faux
   serveur compris. Pas encore : parallélisme (ticket 022), miniatures, chemin « petit fichier »,
   type MIME selon l'extension.
-- Nouvelle révision (ticket 008) : `CurrentRevisionID` (409 si le fichier a changé : conflit,
-  jamais forcé). Brouillon en conflit (2500 avec `ConflictDraftClientUID`) : supprimer uniquement
-  **notre** brouillon (même `ClientUID`, persistant dans la base d'état).
+- Nouvelle révision, posée au ticket 008 (`drive/upload.rs`,
+  `DriveClient::upload_revision(fichier, dossier parent, révision attendue, source, taille, mtime)
+  -> UploadedRevision { revision_id, size, sha1, blocks, confirmed }`). La révision attendue est
+  celle que l'appelant a synchronisée (plus tard : `synced.revision_id`, jamais un cache) :
+  1. garde bac à sable sur le fichier (`precheck_node`, `Reach::Below`), relecture par ID : même
+     parent (sa clé ouvre celle du fichier ; un renommage seul ne gêne pas), actif, et **révision
+     active = révision attendue**, sinon `RevisionChanged { current }` **sans aucune écriture**
+     (bug B249 de narrrl : un envoi parti d'un plan périmé écrasait la révision d'un autre
+     ordinateur) ;
+  2. clé du fichier (même décodage que le listing) et **clé de contenu existante**, rouverte
+     depuis le `ContentKeyPacket` : un fichier `SEIPDv1` (PKESK v3) reçoit des blocs `SEIPDv1`, un
+     `SEIPDv2` des `SEIPDv2` (le serveur refuse une révision d'un autre format, note 08 § 5.1
+     l. 26) ; aucune clé générée, ni nom, ni `Hash`, ni type MIME ;
+  3. `POST …/files/{l}/revisions` avec `CurrentRevisionID`, `ClientUID`, `IntendedUploadSize`
+     arrondie. Le serveur revérifie la révision (409) : la fenêtre entre la relecture et le
+     brouillon est fermée par lui. Réponses : 2500 nommant un brouillon de révision **à nous** →
+     relu `State = 0` (`GET …/revisions/{r}?PageSize=1`) puis `DELETE` (E9), et brouillon rouvert
+     **une fois** (comme le SDK C#) ; d'un autre client → `DraftByOtherClient { draft }`, intact
+     (l'appelant réessaiera plus tard) ; tout autre refus → **relecture** : révision active
+     changée → `RevisionChanged` (le code d'un `CurrentRevisionID` périmé n'est pas documenté,
+     on ne s'y fie pas), sinon un 409 → `DraftByOtherClient { draft: None }`, sinon
+     `DraftRefused` ; 2501 → `Vanished` ; pas de réponse → `DraftUnknown` ;
+  4. blocs, manifeste, xattr et validation **exactement** comme un nouveau fichier
+     (`fill_and_commit`, contrôle de chaque bloc contre la clé rendue par `/verification`).
+  Échec avant validation → **notre brouillon de révision** supprimé (relu brouillon puis E9),
+  jamais le lien (le fichier est actif). Validation perdue → relecture : notre révision active →
+  `Ok(ReadBack)` ; l'ancienne toujours active → `CommitUnconfirmed(NotCommitted)`, brouillon
+  laissé ; sinon `Unknown`. La révision remplacée devient obsolète et reste dans l'historique ;
+  pdrive ne supprime jamais une révision obsolète. Non vérifié sur le vrai serveur : code
+  et statut d'un `CurrentRevisionID` périmé, lecture `GET …/revisions/{r}` d'un brouillon, forme
+  de `ConflictDraftClientUID` (ticket 009).
 - Téléchargement, posé au ticket 006 (`drive/download.rs`, `DriveClient::download(fichier,
   dossier parent, destination: impl Write) -> DownloadReport`). **Un téléchargement qui ne
   vérifie pas n'est jamais publié** (les SDK, eux, écrivent avant de vérifier). Dans l'ordre,
@@ -500,7 +551,7 @@ recrée la base (et donc impose une resynchronisation par fusion, sans suppressi
 
 | Table | Contenu |
 | --- | --- |
-| `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), `ClientUID` de ce poste, nom d'hôte. |
+| `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
 | `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime_ns` local, `sha1` du clair, `revision_id` distant. Contrainte `UNIQUE(parent_id, name)`. |
 | `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `state` (actif/corbeille), `name` (ou erreur de déchiffrement), `revision_id`, `previous_revision_id`, `size`, `sha1`, `seen_generation`, `absent_strikes`. Aucun chemin stocké. |
 | `volume_state` | curseur d'événements, mode (`Bootstrap`/`Steady`/`Resync`/`Stopped(raison)`), génération. |
@@ -807,7 +858,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
 | `pdrive waybar` | § 12. |
-| `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Faute de base d'état (ticket 012), son `ClientUID` est tiré au hasard à chaque appel. |
+| `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Un fichier existant n'est remplacé qu'avec `put --replace` (ticket 008) : nouvelle révision sur celle vue à l'instant (le nom pris est appris du refus du serveur, sans recherche préalable, ou du chemin qui désigne le fichier), refusée si le fichier change ailleurs entre-temps ; sans l'option, `already exists (pass --replace to upload a new version of a file)`. Le `ClientUID` est celui de la session (champ `pdrive_client_uid` du fichier de session). |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` rend 3 si le démon ne tourne pas.
 
@@ -968,7 +1019,19 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    signature de la clé de contenu, blocs `SEIPDv2` et leur `EncSignature`, manifeste, xattr, clair).
    Pannes : `Fault::AnswerLate` (traite puis répond après le délai du client : validation perdue),
    `fault_matching` (n'importe quelle panne sur un motif), `discard_uploaded_content` (garde les
-   condensats, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
+   condensats, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire). Révisions
+   (ticket 008) : états brouillon / active / obsolète (`FakeFile.draft`, `active_revision`,
+   `obsolete_revisions`), `POST …/files/{l}/revisions` (`CurrentRevisionID` **exigé** et comparé
+   à la révision active, 409/2500 avec la révision active si périmé — code supposé —, **un seul
+   brouillon** par fichier, 409/2500 nommant le brouillon ouvert et son `ClientUID`, refus sur un
+   lien brouillon ou à la corbeille), validation qui rend l'ancienne révision obsolète, `DELETE
+   …/revisions/{r}` qui supprime un brouillon ou une révision obsolète (comme le vrai serveur :
+   c'est aux tests de vérifier que pdrive ne le demande jamais) et refuse l'active et le brouillon
+   d'un lien brouillon (2511), `GET …/revisions/{r}` qui sert aussi un brouillon (`State` 0) et une
+   révision obsolète (2) ; la cohérence de format (blocs v1 pour un PKESK v3) vaut pour chaque
+   révision ; `DriveBuilder::draft` ouvre un vrai brouillon (sans `ClientUID`) ;
+   `change_drive_before` (l'arbre change juste avant la première requête qui correspond : une
+   révision validée ailleurs entre la relecture et l'écriture). Le SRP du faux serveur utilise le côté serveur de `proton-srp` et le modulus
    réellement signé par Proton tiré de ses tests, pour que la vérification de signature reste active.
 5. **Vecteurs de test officiels** (MIT, copiés avec leur licence dans `crates/proton/tests/fixtures/`) :
    `proton-crypto-rs/proton-rpgp/test-data`, `dotnet-crypto/tests/data` (paquets de clé v4/v6,

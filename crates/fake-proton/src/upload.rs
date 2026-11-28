@@ -42,7 +42,7 @@ pub(crate) struct UploadToken {
 }
 
 /// 32 random bytes. The standard library's hasher seeds are plenty for a test value.
-fn random_code() -> Vec<u8> {
+pub(crate) fn random_code() -> Vec<u8> {
     (0_u8..4)
         .flat_map(|part| RandomState::new().hash_one(part).to_le_bytes())
         .collect()
@@ -207,14 +207,8 @@ pub(crate) fn create_file(
             total_encrypted_size: 0,
             content_key_packet: BASE64.encode(key_packet),
             content_key_packet_signature: key_signature.to_owned(),
-            draft: Some(FakeDraft {
-                revision_id: revision_id.clone(),
-                client_uid: client_uid.clone(),
-                verification_code: random_code(),
-                requested: Vec::new(),
-                blocks: Vec::new(),
-                encrypted_size: 0,
-            }),
+            draft: Some(FakeDraft::opened(revision_id.clone(), client_uid.clone())),
+            obsolete_revisions: Vec::new(),
         }),
     });
     Reply::ok(json!({
@@ -223,10 +217,11 @@ pub(crate) fn create_file(
     }))
 }
 
-/// The draft revision `revision_id` of the draft file `link_id`.
+/// The draft revision `revision_id` of the file `link_id`: the first revision of a draft file,
+/// or a new revision of an active one. [S] Nothing is uploaded to a trashed file.
 fn draft_of<'a>(drive: &'a FakeDrive, link_id: &str, revision_id: &str) -> Option<&'a FakeDraft> {
     find(drive, link_id)
-        .filter(|link| link.state == 0)
+        .filter(|link| link.state != 2)
         .and_then(|link| link.file.as_ref())
         .and_then(|file| file.draft.as_ref())
         .filter(|draft| draft.revision_id == revision_id)
@@ -238,10 +233,138 @@ fn draft_of_mut<'a>(
     revision_id: &str,
 ) -> Option<&'a mut FakeDraft> {
     find_mut(drive, link_id)
-        .filter(|link| link.state == 0)
+        .filter(|link| link.state != 2)
         .and_then(|link| link.file.as_mut())
         .and_then(|file| file.draft.as_mut())
         .filter(|draft| draft.revision_id == revision_id)
+}
+
+/// [V] `POST drive/v2/volumes/{v}/files/{l}/revisions` (`upload/apiService.ts:149-156`,
+/// `driveTypes.ts:5067-5093, 9740-9775`): a draft revision on an active file, answered
+/// `{ Revision: { ID } }`. [V] One draft at a time: 409, 2500 with the open draft and its
+/// client (line 11, `NewRevisionDraftProvider.cs:83-111`). [V] 409 too when `CurrentRevisionID`
+/// is no longer the active revision; [S] its code is not documented: 2500 with the active
+/// revision and no draft. [S] stricter: `CurrentRevisionID` is required (the JS and C# SDKs
+/// always send it; only the Go clients do not).
+pub(crate) fn create_revision(
+    drive: &mut FakeDrive,
+    link_id: &str,
+    body: &Value,
+    serial: u64,
+) -> Reply {
+    let fields = match object(
+        body,
+        &["CurrentRevisionID", "ClientUID", "IntendedUploadSize"],
+    ) {
+        Ok(fields) => fields,
+        Err(reply) => return reply,
+    };
+    let Some(expected) = fields
+        .get("CurrentRevisionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return invalid("CurrentRevisionID is required (fake-proton)");
+    };
+    let client_uid = match fields.get("ClientUID") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(uid)) if !uid.is_empty() => Some(uid.clone()),
+        Some(_) => return invalid("ClientUID is a string or null"),
+    };
+    if !matches!(fields.get("IntendedUploadSize"), None | Some(Value::Null))
+        && fields
+            .get("IntendedUploadSize")
+            .and_then(Value::as_u64)
+            .is_none()
+    {
+        return invalid("IntendedUploadSize is a size or null");
+    }
+    // [V] a draft link has no revisions to add to (line 12); a trashed file [S] neither.
+    let Some(link) = find_mut(drive, link_id).filter(|link| link.state == 1) else {
+        return not_exists();
+    };
+    let link_id = link.link_id.clone();
+    let Some(file) = link.file.as_mut() else {
+        return not_exists();
+    };
+    let active = file
+        .active_revision
+        .as_ref()
+        .map(|revision| revision.revision_id.clone());
+    let conflict = |draft: Option<&FakeDraft>| Reply {
+        status: 409,
+        body: json!({
+            "Code": 2500,
+            "Error": if draft.is_some() {
+                "Draft already exists on this revision"
+            } else {
+                "The submitted revision is no longer up to date"
+            },
+            "Details": {
+                "ConflictLinkID": link_id,
+                "ConflictRevisionID": active,
+                "ConflictDraftRevisionID": draft.map(|draft| draft.revision_id.clone()),
+                "ConflictDraftClientUID": draft.and_then(|draft| draft.client_uid.clone()),
+            },
+        }),
+        raw: None,
+        headers: Vec::new(),
+    };
+    if let Some(draft) = &file.draft {
+        return conflict(Some(draft));
+    }
+    if active.as_deref() != Some(expected) {
+        return conflict(None);
+    }
+    let revision_id = realistic_id(&format!("fake-draft-revision-{serial}"));
+    file.draft = Some(FakeDraft::opened(revision_id.clone(), client_uid));
+    Reply::ok(json!({ "Code": 1000, "Revision": { "ID": revision_id } }))
+}
+
+/// [V] `DELETE drive/v2/volumes/{v}/files/{l}/revisions/{r}` (`upload/apiService.ts:296-299`):
+/// deletes a draft revision, or an obsolete one, for good; [V] never the active one (2511,
+/// line 13), and [V] not the draft revision of a draft file, whose link is what gets deleted
+/// (`driveTypes.ts:1011-1016`): [S] 2511 too.
+pub(crate) fn delete_revision(
+    drive: &mut FakeDrive,
+    (link_id, revision_id): (&str, &str),
+) -> Reply {
+    let Some(file) = find_mut(drive, link_id)
+        .filter(|link| link.state != 2)
+        .and_then(|link| {
+            let state = link.state;
+            link.file.as_mut().map(|file| (state, file))
+        })
+    else {
+        return not_exists();
+    };
+    let (state, file) = file;
+    let active = file
+        .active_revision
+        .as_ref()
+        .is_some_and(|revision| revision.revision_id == revision_id);
+    let draft = file
+        .draft
+        .as_ref()
+        .is_some_and(|draft| draft.revision_id == revision_id);
+    if active || (draft && state == 0) {
+        return Reply::error(
+            422,
+            2511,
+            "The active revision, or the revision of a draft file, cannot be deleted",
+        );
+    }
+    if draft {
+        file.draft = None;
+        return Reply::ok(json!({ "Code": 1000 }));
+    }
+    let before = file.obsolete_revisions.len();
+    file.obsolete_revisions
+        .retain(|revision| revision.revision_id != revision_id);
+    if file.obsolete_revisions.len() == before {
+        return not_exists();
+    }
+    Reply::ok(json!({ "Code": 1000 }))
 }
 
 /// [V] `GET …/links/{l}/revisions/{r}/verification` (`driveTypes.ts:5185-5194`, line 18).
@@ -494,7 +617,7 @@ fn address_public_keys(addresses: &[FakeAddress], email: &str) -> Vec<proton_rpg
 
 /// [V] `PUT drive/v2/volumes/{v}/files/{l}/revisions/{r}` (`upload/apiService.ts:267-277`,
 /// `driveTypes.ts:4940-4983`, line 24): the draft revision becomes the active one, the draft
-/// file an active one.
+/// file an active one; [V] the revision it replaces, if any, becomes obsolete (line 25).
 pub(crate) fn commit(
     drive: &mut FakeDrive,
     addresses: &[FakeAddress],
@@ -586,7 +709,7 @@ pub(crate) fn commit(
         if let Some(file) = link.file.as_mut() {
             file.draft = None;
             file.total_encrypted_size = encrypted_size;
-            file.active_revision = Some(FakeRevision {
+            let superseded = file.active_revision.replace(FakeRevision {
                 revision_id: revision_id.to_owned(),
                 xattr: Some(xattr.to_owned()),
                 signature_email: Some(signer.to_owned()),
@@ -594,6 +717,7 @@ pub(crate) fn commit(
                 thumbnails: Vec::new(),
                 blocks,
             });
+            file.obsolete_revisions.extend(superseded);
         }
     }
     Reply::ok(json!({ "Code": 1000 }))
@@ -963,6 +1087,148 @@ mod tests {
             2001
         );
         assert_eq!(code_of(&world.commit(ids, &manifest(&[&first]))), 1000);
+    }
+
+    impl World {
+        /// A committed file of one block, and its link and active revision.
+        fn committed(&mut self, hash: &str) -> (String, String) {
+            let (link, revision) = self.draft(hash);
+            let data = block(2, 1);
+            let token = self.announce((&link, &revision), 1, &data);
+            assert_eq!(self.store(&token, &data).status, 200);
+            let reply = self.commit((&link, &revision), &manifest(&[&data]));
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            (link, revision)
+        }
+
+        fn new_revision(&mut self, link: &str, body: &Value) -> Reply {
+            self.serial += 1;
+            create_revision(&mut self.drive, link, body, self.serial)
+        }
+    }
+
+    #[test]
+    fn a_new_revision_is_opened_only_on_the_current_one_and_one_at_a_time() {
+        let mut world = world();
+        let (link, first) = world.committed(HASH);
+        let on = |revision: &str, client: &str| json!({ "CurrentRevisionID": revision, "ClientUID": client, "IntendedUploadSize": null });
+
+        // Stale or missing `CurrentRevisionID`: nothing opened.
+        let stale = world.new_revision(&link, &on("other-revision", "client-1"));
+        assert_eq!((stale.status, code_of(&stale)), (409, 2500));
+        assert_eq!(stale.body["Details"]["ConflictRevisionID"], first.as_str());
+        assert!(stale.body["Details"]["ConflictDraftRevisionID"].is_null());
+        let missing = world.new_revision(&link, &json!({ "ClientUID": "client-1" }));
+        assert_eq!(code_of(&missing), 2001);
+        assert_eq!(
+            code_of(&world.new_revision(&link, &json!({ "CurrentRevisionID": first, "Size": 1 }))),
+            2001
+        );
+        assert_eq!(
+            code_of(&world.new_revision("unknown", &on(&first, "c"))),
+            2501
+        );
+        let file = |world: &World| find(&world.drive, &link).unwrap().file.clone().unwrap();
+        assert!(file(&world).draft.is_none());
+
+        let opened = world.new_revision(&link, &on(&first, "client-1"));
+        assert_eq!(opened.status, 200, "{}", opened.body);
+        let second = opened.body["Revision"]["ID"].as_str().unwrap().to_owned();
+        // A second draft: refused, naming the open one and its client.
+        let again = world.new_revision(&link, &on(&first, "client-2"));
+        assert_eq!((again.status, code_of(&again)), (409, 2500));
+        assert_eq!(
+            again.body["Details"]["ConflictDraftRevisionID"],
+            second.as_str()
+        );
+        assert_eq!(again.body["Details"]["ConflictDraftClientUID"], "client-1");
+        assert_eq!(again.body["Details"]["ConflictRevisionID"], first.as_str());
+        // The file stays active, its revision unchanged, while the draft is filled.
+        assert_eq!(find(&world.drive, &link).unwrap().state, 1);
+        assert_eq!(
+            file(&world).active_revision.unwrap().revision_id,
+            first.as_str()
+        );
+
+        let data = block(2, 7);
+        let token = world.announce((&link, &second), 1, &data);
+        assert_eq!(world.store(&token, &data).status, 200);
+        let reply = world.commit((&link, &second), &manifest(&[&data]));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let committed = file(&world);
+        assert_eq!(committed.active_revision.unwrap().revision_id, second);
+        assert_eq!(committed.obsolete_revisions.len(), 1);
+        assert_eq!(committed.obsolete_revisions[0].revision_id, first);
+        assert!(committed.draft.is_none());
+    }
+
+    #[test]
+    fn a_revision_keeps_the_format_of_the_file() {
+        let mut world = world();
+        let (link, first) = world.committed(HASH);
+        let opened = world.new_revision(
+            &link,
+            &json!({ "CurrentRevisionID": first, "ClientUID": null, "IntendedUploadSize": null }),
+        );
+        let second = opened.body["Revision"]["ID"].as_str().unwrap().to_owned();
+        // A SEIPD v1 block in a file whose content key is in a PKESK v6 (line 26).
+        let v1 = block(1, 3);
+        let token = world.announce((&link, &second), 1, &v1);
+        assert_eq!(code_of(&world.store(&token, &v1)), 2000);
+    }
+
+    #[test]
+    fn only_draft_and_obsolete_revisions_are_deleted() {
+        let mut world = world();
+        let (link, first) = world.committed(HASH);
+        let body = json!({ "CurrentRevisionID": first, "ClientUID": "c", "IntendedUploadSize": 1 });
+        let second = world.new_revision(&link, &body).body["Revision"]["ID"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            code_of(&delete_revision(&mut world.drive, (&link, &first))),
+            2511
+        );
+        assert_eq!(
+            code_of(&delete_revision(&mut world.drive, (&link, &second))),
+            1000
+        );
+        assert!(
+            find(&world.drive, &link)
+                .unwrap()
+                .file
+                .as_ref()
+                .unwrap()
+                .draft
+                .is_none()
+        );
+        assert_eq!(
+            code_of(&delete_revision(&mut world.drive, (&link, &second))),
+            2501
+        );
+        // The draft revision of a draft file: the link is what gets deleted.
+        let (draft_link, draft_revision) = world.draft("b".repeat(64).as_str());
+        assert_eq!(
+            code_of(&delete_revision(
+                &mut world.drive,
+                (&draft_link, &draft_revision)
+            )),
+            2511
+        );
+        // An obsolete revision can be deleted, as on the real server: a client must never ask.
+        let third = world.new_revision(&link, &body).body["Revision"]["ID"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let data = block(2, 4);
+        let token = world.announce((&link, &third), 1, &data);
+        world.store(&token, &data);
+        world.commit((&link, &third), &manifest(&[&data]));
+        assert_eq!(
+            code_of(&delete_revision(&mut world.drive, (&link, &first))),
+            1000
+        );
     }
 
     #[test]
