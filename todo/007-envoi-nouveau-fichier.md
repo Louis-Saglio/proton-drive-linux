@@ -97,3 +97,6 @@ Nouvelle révision d'un fichier existant (008), miniatures, chemin « petit fich
   téléchargement mesure ≈ 25 Mio, faux serveur compris.
 - Garde du stockage : `api::BlockUrl` (HTTPS `*.proton.me`, ou la base du faux serveur) vaut aussi
   pour les URLs d'envoi.
+
+## À faire d'abord (ajouté par Hermes, 28/11 02:45)
+Le gate est passé au ROUGE une fois après le ticket 006 : `crates/proton/tests/download_memory.rs` a mesuré une croissance de 35 952 Kio pour une borne de 32 Mio, alors qu'il passe 3 fois sur 3 lancé seul et que le gate complet est repassé vert. La machine est très chargée cette nuit (une dizaine d'agents). Un test mesuré sur le RSS du processus est instable. Rends-le déterministe, par exemple en comptant les octets alloués avec un allocateur global de test plutôt que le RSS, et garde une borne qui prouve bien « quelques blocs au plus ». Ne te contente pas d'élargir la borne.
