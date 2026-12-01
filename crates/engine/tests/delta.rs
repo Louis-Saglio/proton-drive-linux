@@ -143,7 +143,7 @@ fn absent_under_a_deleted_folder_is_deleted_locally_but_needs_its_own_proof_remo
     let link = world.synced[&world.synced_id("docs/a.txt").0]
         .remote
         .0
-        .clone();
+        .to_string();
     world.gone.insert(link, RemoteGone::Trashed);
     assert_eq!(
         deltas(&world, "docs/a.txt"),

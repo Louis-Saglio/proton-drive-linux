@@ -10,6 +10,13 @@ Faire tourner le vrai démon (pas `--once`) contre le vrai compte, sur un sous-d
 
 ## Règles
 
+**Consigne de Louis du 01/12 (voir `BRIEF.md`, prioritaire)** : essai court et sobre, pas
+« une dizaine de minutes » à tout prix. Quelques petits fichiers, un seul passage, requêtes
+comptées et consignées, budget indicatif 200 requêtes, arrêt au moindre 429/9001/2028. Les mesures
+de latence se font sur ce seul passage, sans répétition. Si l'exclusion démon en marche coûte trop
+de requêtes, la laisser à l'essai du ticket 019 et le dire.
+
+
 Celles des tickets 004, 009 et 016 (relire `BRIEF.md`) : session importée, bac à sable, dossier
 local et base d'état temporaires, aucun accès hors du dossier de test, arrêt sur 9001 / 401 après
 rafraîchissement / réponse inattendue, cadence d'événements ≥ 30 s.

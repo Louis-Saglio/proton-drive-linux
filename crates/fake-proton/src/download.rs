@@ -329,7 +329,7 @@ pub(crate) fn storage(
             })
     });
     match block {
-        Some(block) => Reply::bytes(block.data.clone()),
+        Some(block) => Reply::bytes(block.data.to_vec()),
         None => expired(),
     }
 }

@@ -604,10 +604,10 @@ fn fake_with_files() -> FakeProton {
     drive.folder(&tests, "folder").unwrap();
     let mut drive = drive.build();
     // The listed hashes stay those of the upload, as on the real server.
-    let altered = &mut blocks_of(&mut drive, &ids[1])[1].data;
+    let altered = std::sync::Arc::make_mut(&mut blocks_of(&mut drive, &ids[1])[1].data);
     let middle = altered.len() / 2;
     altered[middle] ^= 0x01;
-    let truncated = &mut blocks_of(&mut drive, &ids[2])[3].data;
+    let truncated = std::sync::Arc::make_mut(&mut blocks_of(&mut drive, &ids[2])[3].data);
     let half = truncated.len() / 2;
     truncated.truncate(half);
     FakeProton::start(FakeUser {

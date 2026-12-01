@@ -6,6 +6,7 @@
 //! never a plaintext. The builder alone holds the unlocked keys, while it makes the tree.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -44,8 +45,10 @@ pub struct FakeFolder {
 pub struct FakeBlock {
     /// From 1.
     pub index: u64,
-    /// The data packet, exactly as uploaded. A test may alter it to see the client catch it.
-    pub data: Vec<u8>,
+    /// The data packet, exactly as uploaded. A test may alter it (`Arc::make_mut`) to see the
+    /// client catch it. Shared: a file of gigabytes of zeros holds one block for all its
+    /// indices, and cloning the Drive does not copy its content.
+    pub data: Arc<Vec<u8>>,
     /// Base64 of the SHA-256 of `data` as uploaded: [V] computed by the server at upload
     /// (`driveTypes.ts:5250-5253`), so it does not follow a later alteration of `data`.
     pub hash: String,
@@ -288,6 +291,10 @@ enum FileBody<'a> {
     /// Declared attributes and no blocks: a file for listings.
     Declared(&'a FileSpec),
     Content(&'a [u8], &'a ContentOptions),
+    /// So many zero bytes, as an official client writes them today: one encrypted block shared
+    /// by every full index (and one for a shorter last block), so that a file of gigabytes
+    /// weighs two blocks in the fake.
+    Zeros(u64),
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -631,7 +638,7 @@ pub fn inspect_file(
     for block in &blocks {
         let plaintext = Decryptor::new(DEFAULT_PROFILE.clone())
             .with_session_key(&session_key)
-            .decrypt(&block.data, DataEncoding::Unarmored)
+            .decrypt(block.data.as_slice(), DataEncoding::Unarmored)
             .map(proton_rpgp::DataVerificationResult::into_unverified_data)
             .map_err(failed)?;
         block_signatures.push(
@@ -780,6 +787,23 @@ impl DriveBuilder {
         )
     }
 
+    /// A file of `size` zero bytes in blocks of 4 MiB, as [`DriveBuilder::file_with_content`]
+    /// makes it with [`ContentOptions::current`], but holding two encrypted blocks whatever its
+    /// size (every full block is the same packet): to download gigabytes from the fake.
+    pub fn file_of_zeros(
+        &mut self,
+        parent: &str,
+        name: &str,
+        size: u64,
+    ) -> Result<String, KeyFactoryError> {
+        self.node(
+            Some(parent),
+            name,
+            Some(FileBody::Zeros(size)),
+            Damage::None,
+        )
+    }
+
     /// A folder (`spec` = `None`) or a file, with `damage`.
     pub fn damaged(
         &mut self,
@@ -862,7 +886,7 @@ impl DriveBuilder {
         body: &FileBody<'_>,
     ) -> Result<FakeFile, KeyFactoryError> {
         let (content, options) = match body {
-            FileBody::Declared(_) => (&[][..], ContentOptions::current()),
+            FileBody::Declared(_) | FileBody::Zeros(_) => (&[][..], ContentOptions::current()),
             FileBody::Content(content, options) => (*content, (*options).clone()),
         };
         let session_key = match options.format {
@@ -884,24 +908,63 @@ impl DriveBuilder {
                 .sign_detached(session_key.export_bytes().as_ref(), DataEncoding::Armored)
                 .map_err(failed)?,
         )?;
-        let blocks: Vec<FakeBlock> = content
-            .chunks(options.block_size.max(1))
-            .zip(1_u64..)
-            .map(|(chunk, index)| {
-                // [V] a lone data packet under the content's session key, no key packet, not
-                // compressed (`driveCrypto.ts:768-794`).
-                let data = Encryptor::new(DEFAULT_PROFILE.clone())
-                    .with_session_key(&session_key)
-                    .encrypt_raw(chunk, DataEncoding::Unarmored)
-                    .map_err(failed)?;
-                Ok(FakeBlock {
-                    index,
-                    hash: BASE64.encode(sha2::Sha256::digest(&data)),
-                    data,
-                    enc_signature: None,
-                })
+        // [V] a lone data packet under the content's session key, no key packet, not
+        // compressed (`driveCrypto.ts:768-794`).
+        let encrypt = |chunk: &[u8]| -> Result<FakeBlock, KeyFactoryError> {
+            let data = Encryptor::new(DEFAULT_PROFILE.clone())
+                .with_session_key(&session_key)
+                .encrypt_raw(chunk, DataEncoding::Unarmored)
+                .map_err(failed)?;
+            Ok(FakeBlock {
+                index: 0,
+                hash: BASE64.encode(sha2::Sha256::digest(&data)),
+                data: Arc::new(data),
+                enc_signature: None,
             })
-            .collect::<Result<_, KeyFactoryError>>()?;
+        };
+        let block_sizes: Vec<usize> = match body {
+            FileBody::Zeros(size) => {
+                let block_size = u64::try_from(options.block_size.max(1)).unwrap_or(u64::MAX);
+                let last = size % block_size;
+                std::iter::repeat_n(
+                    options.block_size.max(1),
+                    usize::try_from(size / block_size).unwrap_or(0),
+                )
+                .chain((last > 0).then(|| usize::try_from(last).unwrap_or(0)))
+                .collect()
+            }
+            _ => content
+                .chunks(options.block_size.max(1))
+                .map(<[u8]>::len)
+                .collect(),
+        };
+        let blocks: Vec<FakeBlock> = match body {
+            FileBody::Zeros(_) => {
+                let mut encrypted: HashMap<usize, FakeBlock> = HashMap::new();
+                let mut blocks = Vec::with_capacity(block_sizes.len());
+                for (length, index) in block_sizes.iter().zip(1_u64..) {
+                    let block = if let Some(block) = encrypted.get(length) {
+                        block.clone()
+                    } else {
+                        let block = encrypt(&vec![0; *length])?;
+                        encrypted.insert(*length, block.clone());
+                        block
+                    };
+                    blocks.push(FakeBlock { index, ..block });
+                }
+                blocks
+            }
+            _ => content
+                .chunks(options.block_size.max(1))
+                .zip(1_u64..)
+                .map(|(chunk, index)| {
+                    Ok(FakeBlock {
+                        index,
+                        ..encrypt(chunk)?
+                    })
+                })
+                .collect::<Result<_, KeyFactoryError>>()?,
+        };
         let thumbnails: Vec<FakeThumbnail> = options
             .thumbnails
             .iter()
@@ -943,10 +1006,6 @@ impl DriveBuilder {
                 )
             })
             .transpose()?;
-        let block_sizes: Vec<usize> = content
-            .chunks(options.block_size.max(1))
-            .map(<[u8]>::len)
-            .collect();
         let attributes = match body {
             FileBody::Declared(spec) => Some(serde_json::json!({
                 "Common": {
@@ -956,6 +1015,21 @@ impl DriveBuilder {
                     "Digests": { "SHA1": spec.sha1 },
                 }
             })),
+            FileBody::Zeros(size) => {
+                let mut sha1 = sha1::Sha1::new();
+                let zeros = vec![0; options.block_size.max(1)];
+                for length in &block_sizes {
+                    sha1.update(zeros.get(..*length).unwrap_or_default());
+                }
+                Some(serde_json::json!({
+                    "Common": {
+                        "ModificationTime": "2026-11-01T10:00:00.000Z",
+                        "Size": size,
+                        "BlockSizes": block_sizes,
+                        "Digests": { "SHA1": hex(&sha1.finalize()) },
+                    }
+                }))
+            }
             FileBody::Content(..) => {
                 let (size, sha1_of) = match options.declared {
                     Declared::Nothing => (None, &[][..]),
@@ -988,7 +1062,7 @@ impl DriveBuilder {
         let total_encrypted_size = match body {
             // Roughly what OpenPGP adds; deliberately not the plaintext size.
             FileBody::Declared(spec) => spec.size + 600,
-            FileBody::Content(..) => blocks
+            FileBody::Content(..) | FileBody::Zeros(_) => blocks
                 .iter()
                 .map(|block| u64::try_from(block.data.len()).unwrap_or(u64::MAX))
                 .sum(),

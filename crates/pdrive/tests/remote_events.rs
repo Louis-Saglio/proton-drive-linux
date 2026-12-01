@@ -145,21 +145,23 @@ impl RemoteDrive for Hooked {
     fn upload_revision(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         expected: &RevisionId,
         source: &mut dyn std::io::Read,
         size: FileSize,
         modified: ModificationTime,
     ) -> Result<UploadedRevision, UploadRevisionError> {
         self.drive
-            .upload_revision(link, expected, source, size, modified)
+            .upload_revision(link, parent, expected, source, size, modified)
     }
     fn download(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         revision: &RevisionId,
         destination: &mut dyn std::io::Write,
     ) -> Result<Downloaded, DownloadError> {
-        self.drive.download(link, revision, destination)
+        self.drive.download(link, parent, revision, destination)
     }
     fn move_node(
         &mut self,
@@ -786,9 +788,10 @@ fn t14_hundreds_of_events_elsewhere_on_the_volume_change_nothing() {
             .unwrap();
     }
     for index in 0..250 {
-        world
-            .drive()
-            .push_event(EventKind::Create, Some(LinkId(format!("rootless-{index}"))));
+        world.drive().push_event(
+            EventKind::Create,
+            Some(LinkId(format!("rootless-{index}").into())),
+        );
     }
     let mirror = world.db().load_mirror().unwrap();
     let run = world.run();

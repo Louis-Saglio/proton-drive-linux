@@ -646,9 +646,7 @@ Calqué sur le SDK (notes 02, 03, 10) :
   le ticket 022.
 - Posé au ticket 014 : `read_link_states(client, my_files, ids) -> {LinkId: LinkState { parent,
   state }}` (lecture seule par lots, rien de déchiffré, permise partout comme un listing : sert à
-  relire un nœud synchronisé absent du listing, § 7.2) ; `ListedNode::set_revision` (le nœud
-  listé après un envoi de révision par ce client, pour qu'une corbeille plus loin dans le plan
-  compare la bonne révision) ; `AuthenticatedClient::is_signed_out` (session morte, quel que soit
+  relire un nœud synchronisé absent du listing, § 7.2) ; `AuthenticatedClient::is_signed_out` (session morte, quel que soit
   le type d'erreur qui l'a portée : l'orchestrateur arrête tout).
 - Posé au ticket 015 : `events.rs` — `latest_event(client, volume) -> EventId` et
   `events_since(client, volume, curseur) -> EventPage::{Events { events, next, pagination },
@@ -663,10 +661,27 @@ Calqué sur le SDK (notes 02, 03, 10) :
   clé_du_parent)` → `NodeRead::{Decoded, Locked(LockedNode { parent, kind, state, revision })}` :
   déchiffré seulement quand l'appelant donne la clé du parent. `ApiBase::target()`.
 - Événements : § 7.2.
+- Posé au ticket 022 : `SeenFile { link_id, parent, revision }` (un fichier tel que l'appelant
+  l'a vu, sans son nœud déchiffré), `DriveClient::download_seen` et `upload_revision_seen`.
+  `download` et `upload_revision` (sur un `RemoteNode`, pour `pdrive get`/`put --replace` et les
+  tests) n'en sont plus que des enveloppes : la relecture par ID qui ouvrait déjà chacune de ces
+  opérations vérifie la place et la révision, et déchiffre ce que l'opération demande. C'est ce
+  qui permet à la synchronisation de ne plus garder aucun nœud de fichier en mémoire (§ 5).
 
-Mémoire : au plus deux blocs de 4 Mio en vol par transfert et quatre transferts simultanés, soit
-une borne d'environ 50 Mio quelle que soit la taille des fichiers. Aujourd'hui (tickets 006–007),
-un bloc à la fois par transfert : ≈ 20 Mio de tas au pic, envoi comme téléchargement.
+Mémoire : **un bloc à la fois, un transfert à la fois**, ≈ 20 Mio de tas au pic, envoi comme
+téléchargement, quelle que soit la taille du fichier. Le plan initial (deux blocs en vol par
+transfert, quatre transferts simultanés) est **abandonné** (consigne de Louis du 01/12, BRIEF :
+pas de transferts parallèles vers Proton). Mesuré au ticket 022 (binaire release contre le faux
+serveur, `VmHWM` du processus entier) : 64 Mio et 5 Gio se téléchargent avec le même pic
+(42,1 et 38,4 Mio ; 5 Gio en 17,4 s) et s'envoient avec le même pic (43,1 et 43,3 Mio ; 5 Gio en
+33,4 s, depuis un fichier creux).
+
+**Limite connue, non traitée** : `XAttr` est limité à 65 535 octets
+(`ExtendedAttributesMaxSizeInBytes` des clients web, sans dire s'il compte le clair, le
+compressé ou l'armure) et `BlockSizes` y grandit d'environ 8 octets par bloc de 4 Mio. Au-delà
+d'environ 30 Gio, un envoi pourrait être refusé à la validation (brouillon supprimé, erreur
+rapportée, aucune perte) au lieu d'être refusé d'avance. À vérifier dans le code des SDK si des
+fichiers de cette taille deviennent un besoin.
 
 ---
 
@@ -747,6 +762,36 @@ L'observation locale (arbre scanné) est en mémoire : environ 200 octets par en
 100 000 fichiers. Elle est reconstruite au démarrage par un scan complet. Mesuré au ticket 012
 (`tests/scan_large.rs`, build de test non optimisé) : 50 000 fichiers en 0,2 s, 148 octets par
 entrée gardés (7,1 Mio), pic de 13,1 Mio pendant le scan.
+
+Revu au ticket 022 (mesures en release sur 2 500 fichiers en 100 dossiers, `tests/scale.rs`) :
+
+- **Identifiants partagés** : `LinkId` et `RevisionId` du moteur sont des `Arc<str>` (une copie
+  est un compteur, pas 120 octets de tas) ; `SharedIds` (`state.rs`) fait qu'un cycle charge
+  chaque identifiant une seule fois pour l'état synchronisé et le miroir
+  (`load_synced_sharing`, `load_mirror_sharing`). Le miroir passe de 549 à 188 octets par entrée,
+  l'observation distante de 604 à 218.
+- **Plus de copies par cycle** : l'orchestrateur ne clone plus l'état synchronisé (il prend
+  les lignes une fois le plan fait, `SyncedTree::into_nodes`) et libère les copies du cycle
+  précédent avant les chargements du suivant.
+- **Aucun nœud de fichier gardé par l'adaptateur Proton** : il ne garde que les dossiers (leurs
+  clés évitent les dérivations répétées) ; un téléchargement ou une nouvelle révision nomme le
+  fichier par la place et la révision du miroir (`SeenFile`, § 4.5 ; le port `RemoteDrive` reçoit
+  le parent attendu), un déplacement ou une corbeille relit le nœud. Chaque fichier lu gardait
+  ≈ 5 Kio (la clé déverrouillée d'un dossier, 2 Kio, était en place dans chaque `ListedNode`).
+  Les 100 éditions passent de 1 413 à 1 215 requêtes.
+- Mesures (`VmHWM` du binaire, tas en processus) : premier envoi 30,1 Mio (44,0 avant), premier
+  téléchargement 26,4 Mio et 10,5 Mio de tas (20,7 avant), exécution sans changement 23,9 Mio,
+  5,9 Mio de tas, 0,1 s et 11 requêtes sans aucune liste de l'arbre.
+
+**Limite connue** (consigne de Louis du 01/12 : pas d'exigence de montée en charge) : le tas
+d'une exécution croît d'environ 2,4 Kio par entrée sans changement et de 4,2 Kio pendant un
+premier téléchargement — par extrapolation, ≈ 250 Mio et ≈ 420 Mio de pic à 100 000 fichiers,
+au-dessus des 200 Mio visés au départ. Les plus gros postes, à 2 600 entrées : `reconcile`
+(≈ 1 Kio par entrée au pic), la validation de `SyncedTree::new` (≈ 1 Kio au pic), l'état
+synchronisé gardé (538 octets), l'observation distante (218), le scan (209), le miroir (188) ;
+le coût d'un très gros dossier exclu (§ 6.5) n'a pas été mesuré. La mesure à 50 000 fichiers n'a
+pas été menée à terme (arrêtée à la demande de Louis) : le premier envoi y dépassait 25 min contre
+le faux serveur, sans qu'on sache encore quelle part revenait à pdrive.
 
 ---
 
@@ -962,7 +1007,7 @@ Mis en œuvre au ticket 019 (`crates/engine/src/exclusion.rs`, `crates/pdrive/sr
   côtés est trouvé où le dossier fusionné est) et prises aux copies de conflit.
 - **Le miroir suit aussi les sous-arbres exclus** (aucun changement à § 7.2) : `exclude remove`
   trouve tout de suite ce qu'il faut télécharger. Le coût (relectures des événements d'un dossier
-  exclu) est à mesurer au ticket 022. Une ligne `synced` oubliée garde dans le miroir son nœud
+  exclu) n'a pas été mesuré (limite connue, § 5). Une ligne `synced` oubliée garde dans le miroir son nœud
   encore actif (seuls les verdicts partent avec elle, et ce que pdrive met lui-même à la corbeille
   Proton) : sans cela, un fichier déplacé dans un dossier exclu par un autre client n'était plus
   connu du miroir et ne revenait jamais à l'inclusion (trouvé par la répétition de l'essai réel).
@@ -1130,8 +1175,10 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   **Le rescan est complet** : chaque exécution du démon reprend `sync_once`, scan complet
   compris (0,2 s pour 50 000 fichiers, ticket 012), au lieu d'un rescan partiel des dossiers
   sales ; la règle héritée du ticket 012 (source et destination d'un déplacement rescannées
-  ensemble) est donc tenue d'office. Le rescan partiel attendra une mesure qui le justifie
-  (ticket 022).
+  ensemble) est donc tenue d'office. Le rescan partiel attendra une mesure qui le justifie :
+  au ticket 022, une exécution sans changement sur 5 000 fichiers (scan, garde, événements,
+  réconciliation) prend 0,1 s en release et ne relit rien à distance (11 requêtes, aucune liste
+  de l'arbre) ; son coût est sa mémoire (§ 5), pas sa durée.
 - **Stabilité avant envoi** : un fichier n'est envoyé que s'il n'a reçu aucun événement depuis 2 s et
   que deux `stat` successifs concordent ; après l'envoi, s'il a changé pendant la lecture (taille,
   `mtime_ns`, `ctime`), la révision est considérée comme « déchirée » et un nouvel envoi est planifié
@@ -1419,8 +1466,9 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
 - **Fils.** *Contrôle* (seul à écrire la base et à se servir des ports ; transferts compris, un à
   la fois), *inotify* (§ 7.1), *signaux* (`signal-hook`), *IPC* (ticket 018, § 11 : un fil qui
   accepte, un par connexion). Un seul canal `mpsc` les relie au contrôle. Les
-  **travailleurs** (transferts parallèles) et un **fil d'événements** séparé sont repoussés au
-  ticket 022 : tant que les transferts sont faits par le fil de contrôle, des pages d'événements
+  **travailleurs** (transferts parallèles) et un **fil d'événements** séparé ne sont **pas
+  faits, par décision** (consigne de Louis du 01/12, BRIEF : pas de transferts parallèles vers
+  Proton, le limiteur n'est jamais relevé) ; de plus, tant que les transferts sont faits par le fil de contrôle, des pages d'événements
   lues en parallèle ne pourraient pas être ingérées plus tôt (le contrôle, seul écrivain, est
   occupé), et le parallélisme est à mesurer avant d'être payé en complexité. L'état est publié
   dans un instantané partagé (§ 11) et journalisé quand son état ou sa raison change.
@@ -1600,7 +1648,9 @@ Posé au ticket 014 :
   disk that is not mounted? nothing was deleted)`).
   `--stats` (ticket 016) ajoute, en dernière ligne de la sortie d'erreur, ce que l'exécution a
   coûté : `Stats: N requests to Proton (R retried), B block transfers, E events in P pages (S
-  resynced), K session refreshes, X s waiting for reads to catch up, Y s paced, Z s in all`.
+  resynced), K session refreshes, X s waiting for reads to catch up, Y s paced, Z s in all, peak
+  memory M MiB` (le dernier champ depuis le ticket 022 : `VmHWM` de `/proc/self/status`, lu à la
+  fin ; `peak memory unknown` s'il est illisible).
   Compteurs d'`ApiClient::traffic()` (chaque tentative, API et blocs séparés ; attente du
   limiteur et entre tentatives), de l'adaptateur `ProtonDrive::events_read()` et de l'horloge
   (`wait_until`). Que des nombres et des durées : rien de la session, du compte ni des fichiers.
@@ -1954,7 +2004,25 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    graines passées au ticket 015, après neuf défauts de l'orchestration trouvés et corrigés). Faux serveur : journal
    d'événements calculé par différence d'état autour de chaque requête ou changement de test
    (`fake-proton/src/events.rs`).
-8. **Essais réels** (§ 14), hors gate.
+   Revu au ticket 022 : la différence est faite contre l'état que le journal a décrit en
+   dernier (`Journal::seen`), sans rien copier, et seulement après une requête qui peut changer
+   un lien (les lectures, `drive/blocks` et le stockage n'y passent pas, sauf un changement de
+   test au téléchargement d'un bloc) ; avant, chaque requête copiait le Drive entier et cherchait
+   les liens supprimés en quadratique, ce qui rendait 50 000 liens impraticables.
+8. **Gros volumes** (ticket 022, `crates/pdrive/tests/scale.rs`, **ignorés**, lancés en release :
+   `cargo test --release -p pdrive --test scale -- --ignored --nocapture --test-threads=1`) :
+   2 500 fichiers en 100 dossiers par défaut (premier envoi, exécution sans changement, 100
+   éditions, premier téléchargement par un autre poste, en processus aussi pour le tas), fichiers
+   de 64 Mio et 5 Gio dans les deux sens (même pic exigé) ; moins de 3 min en tout. Mesures : pic du noyau du binaire (`VmHWM`, dernière ligne
+   de `--stats`), tas en processus (`peak_alloc`, une exécution entière par `pdrive::run`, puis
+   structure par structure), CPU du faux serveur (`/proc/self/stat`). `PDRIVE_SCALE_TOP` règle la
+   taille. Le faux serveur s'y prête : `log_paths_only` (journal des requêtes sans en-têtes ni
+   corps), `DriveBuilder::file_of_zeros` (gigaoctets de zéros tenus en deux blocs partagés,
+   `FakeBlock::data` étant un `Arc`), `TCP_NODELAY` sur sa socket d'écoute (sans lui, chaque
+   réponse de plus de 1 Kio attendait 40 ms l'acquittement retardé du client : 229 s au lieu de
+   18 s pour 1 250 fichiers). Les bornes de mémoire des transferts restent vérifiées dans la gate
+   sur 64 Mio (`download_memory.rs`, `upload_memory.rs`).
+9. **Essais réels** (§ 14), hors gate.
 
 `./gate.sh` : `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`
 (lints du workspace : `pedantic`, interdiction de `unwrap`/`expect`/`panic`/indexation en code de

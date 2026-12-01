@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// Linux (`NAME_MAX`) and the engine's own limit for a name on either side.
 pub const MAX_NAME_BYTES: usize = 255;
@@ -132,12 +133,16 @@ pub struct LocalIdentity {
 pub struct SyncedId(pub u64);
 
 /// A remote node (file or folder). Opaque: the remote adapter validated it.
+///
+/// Shared rather than owned: Proton's identifiers are 88 characters, and a run holds each one in
+/// the synced state, the mirror, the observation and the plan; a copy is a reference count, not
+/// 120 bytes of heap (ticket 022: a tree of 100 000 files).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct LinkId(pub String);
+pub struct LinkId(pub Arc<str>);
 
-/// A revision of a remote file.
+/// A revision of a remote file. Shared, like [`LinkId`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RevisionId(pub String);
+pub struct RevisionId(pub Arc<str>);
 
 /// A remote volume (for the root guard).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -365,7 +370,7 @@ impl SyncedTree {
                     return Err(InvalidSyncedTree::ParentNotFolder(row.id));
                 }
             }
-            if !names.insert((row.parent, row.name.clone())) {
+            if !names.insert((row.parent, &row.name)) {
                 return Err(InvalidSyncedTree::DuplicateName(row.id));
             }
             // Files may share an inode: the links of a hard-linked file are synced by path, one
@@ -426,6 +431,12 @@ impl SyncedTree {
     #[must_use]
     pub fn nodes(&self) -> &[SyncedNode] {
         &self.nodes
+    }
+
+    /// The rows, parents before children, without the index.
+    #[must_use]
+    pub fn into_nodes(self) -> Vec<SyncedNode> {
+        self.nodes
     }
 
     #[must_use]

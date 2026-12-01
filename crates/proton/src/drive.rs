@@ -475,6 +475,16 @@ impl UnlockedFolder {
     }
 }
 
+/// A file as a caller last saw it: where, and with which active revision. A download or a new
+/// revision rechecks all three against a fresh read before anything else, so that a caller
+/// (the sync) needs not keep every file's decrypted node to name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenFile<'s> {
+    pub link_id: &'s LinkId,
+    pub parent: &'s LinkId,
+    pub revision: &'s RevisionId,
+}
+
 /// A node with, for a folder whose key unlocked, what is needed to go further down.
 #[derive(Debug)]
 pub struct ListedNode {
@@ -496,12 +506,6 @@ impl ListedNode {
     #[must_use]
     pub fn into_node(self) -> RemoteNode {
         self.node
-    }
-
-    /// After this client committed `revision` of the file: the node as the server now has it,
-    /// so that a later write on it (a trash checks the revision) acts on what is there.
-    pub fn set_revision(&mut self, revision: RevisionId) {
-        self.node.revision = Some(revision);
     }
 }
 

@@ -481,7 +481,7 @@ fn folder_trashed_remotely_known_only_at_its_top_waits_for_its_children_s_verdic
     let link = world.synced[&world.synced_id("docs/a.txt").0]
         .remote
         .0
-        .clone();
+        .to_string();
     world.gone.insert(link, pdrive_engine::RemoteGone::Trashed);
     assert_eq!(plan(&world), lines(&["trash-local docs"]));
     settle(&mut world);

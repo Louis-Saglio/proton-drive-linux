@@ -17,8 +17,8 @@ use serde::Deserialize;
 use sha1::Digest as _;
 
 use super::{
-    DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, UnexpectedLink, UnlockedFolder,
-    decode_node_keeping_file_key, own_public_keys, present, read_links,
+    DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, SeenFile, UnexpectedLink,
+    UnlockedFolder, decode_node_keeping_file_key, own_public_keys, present, read_links,
 };
 use crate::account::ByteCount;
 use crate::api::{
@@ -357,7 +357,7 @@ impl DriveClient<'_> {
     /// One page of the revision's blocks, from `from_index` (note 03 § 10.1).
     fn revision_page(
         &self,
-        file: &RemoteNode,
+        file: &SeenFile<'_>,
         revision: &RevisionId,
         from_index: u64,
     ) -> Result<RawRevisionPage, DownloadError> {
@@ -451,20 +451,51 @@ impl DriveClient<'_> {
             return Err(DownloadError::NotAFile);
         }
         let revision = match (&file.revision, file.state) {
-            (Some(revision), NodeState::Active) => revision.clone(),
+            (Some(revision), NodeState::Active) => revision,
             (None, _) | (_, NodeState::Draft) => return Err(DownloadError::Draft),
             (Some(_), NodeState::Trashed) => return Err(DownloadError::Changed),
         };
-        if file.parent.as_ref() != Some(&parent.link_id) {
+        let Some(file_parent) = file.parent.as_ref() else {
+            return Err(DownloadError::WrongParent);
+        };
+        self.download_seen(
+            &SeenFile {
+                link_id: &file.link_id,
+                parent: file_parent,
+                revision,
+            },
+            parent,
+            destination,
+        )
+    }
+
+    /// [`DriveClient::download`] of a file the caller knows only by where it saw it and which
+    /// revision was active then (a sync's mirror), without its decrypted node: the fresh read
+    /// checks both, and decrypts what the download needs.
+    pub fn download_seen(
+        &self,
+        file: &SeenFile<'_>,
+        parent: &UnlockedFolder,
+        destination: &mut impl Write,
+    ) -> Result<DownloadReport, DownloadError> {
+        precheck_node(
+            &self.sandbox,
+            &self.my_files.root.link_id,
+            file.link_id,
+            Some(file.parent),
+        )
+        .map_err(DownloadError::Sandbox)?;
+        if *file.parent != parent.link_id {
             return Err(DownloadError::WrongParent);
         }
+        let revision = file.revision.clone();
         let fresh = read_links(
             self.client,
             &self.my_files.volume,
-            std::slice::from_ref(&file.link_id),
+            std::slice::from_ref(file.link_id),
         )
         .map_err(DownloadError::Read)?;
-        let current = fresh.get(&file.link_id).ok_or(DownloadError::Vanished)?;
+        let current = fresh.get(file.link_id).ok_or(DownloadError::Vanished)?;
         // A rename does not matter to the content; a move does (the file's key is unlocked with
         // its parent's), and so does any other revision.
         let current_revision = current
@@ -479,7 +510,7 @@ impl DriveClient<'_> {
         {
             return Err(DownloadError::Changed);
         }
-        self.check(&fresh, &[(&file.link_id, Reach::Below)])
+        self.check(&fresh, &[(file.link_id, Reach::Below)])
             .map_err(DownloadError::Ancestry)?;
         let now = self
             .client

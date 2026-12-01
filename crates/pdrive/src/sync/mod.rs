@@ -47,7 +47,7 @@ use crate::remote::{self, ObserveRootError, RemoteDrive};
 use crate::state::{
     AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, Generation,
     Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
-    RetrySubject, Settings, StateDb, UnixSeconds, remote_observation,
+    RetrySubject, Settings, SharedIds, StateDb, UnixSeconds, remote_observation,
 };
 use pdrive_engine::remote_decision::{DirtyReason, descendants};
 
@@ -1102,10 +1102,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 };
                 let attempt =
                     self.attempt(&intent, &subject, &source.to_string(), now, |runner| {
+                        let parent = runner.mirror_parent(link)?;
                         runner.upload(source, expected, |remote, reader| {
                             remote
                                 .upload_revision(
                                     link,
+                                    &parent,
                                     expected_revision,
                                     reader,
                                     expected.signature.size,
@@ -1782,17 +1784,28 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         Ok((uploaded, *expected))
     }
 
+    /// The folder the mirror has `link` in: where a download or a new revision expects it, so
+    /// that the remote side needs no node of its own to name it (ticket 022).
+    fn mirror_parent(&self, link: &LinkId) -> Result<LinkId, Effecting> {
+        self.mirror
+            .get(link)
+            .filter(|node| node.presence == MirrorPresence::Active)
+            .map(|node| node.parent.clone())
+            .ok_or_else(|| Effecting::Replan("the node is no longer in the mirror".to_owned()))
+    }
+
     /// Downloads into a new temporary file; a failure discards it.
     fn download(
         &mut self,
         link: &LinkId,
         revision: &RevisionId,
     ) -> Result<(L::Temp, Sha1Digest), Effecting> {
+        let parent = self.mirror_parent(link)?;
         let mut temp = self
             .local
             .create_temp()
             .map_err(|error| Effecting::Failed(error.to_string()))?;
-        match self.remote.download(link, revision, &mut temp) {
+        match self.remote.download(link, &parent, revision, &mut temp) {
             Ok(downloaded) => Ok((temp, downloaded.sha1)),
             Err(error) => {
                 self.local.discard_temp(temp);
@@ -1987,12 +2000,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         let mut requests: Vec<HashRequest> = Vec::new();
         for cycle in 0..MAX_CYCLES {
             let verify: &[LocalPath] = if cycle == 0 { &recovery.verify } else { &[] };
-            let synced = self.db.load_synced().map_err(state)?;
-            self.rows = synced
-                .nodes()
-                .iter()
-                .map(|node| (node.id, node.clone()))
-                .collect();
+            // The previous cycle's copies go before this one loads its own: a tree of 100 000
+            // nodes must not be held twice (ticket 022).
+            self.rows = HashMap::new();
+            self.mirror = HashMap::new();
+            let mut shared = SharedIds::default();
+            let synced = self.db.load_synced_sharing(&mut shared).map_err(state)?;
             let Some(mut observed) = self.scan(&synced, &requests, verify)? else {
                 return Ok(Outcome::Incomplete);
             };
@@ -2016,7 +2029,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 remote_mirror::refresh(self.db, self.remote, &root, self.interrupt, clock)?;
             let now = clock.now();
             let generation = refreshed.generation;
-            let mirror_nodes = self.db.load_mirror().map_err(state)?;
+            let mirror_nodes = self.db.load_mirror_sharing(&mut shared).map_err(state)?;
+            drop(shared);
             let remote_view = remote_observation(root, &mirror_nodes).map_err(state)?;
             self.mirror = mirror_nodes
                 .into_iter()
@@ -2061,6 +2075,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             }
             requests.clone_from(&plan.hash_requests);
             let guarded = hold_deletions(plan, &synced, refreshed.mode, deletions);
+            // From here on, the rows follow each action's transaction; the tree the plan was
+            // made from is not needed any more.
+            self.rows = synced
+                .into_nodes()
+                .into_iter()
+                .map(|node| (node.id, node))
+                .collect();
             let pending: Vec<LocalPath> = guarded
                 .plan
                 .actions

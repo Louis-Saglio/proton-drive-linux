@@ -31,7 +31,7 @@ use sha1::Digest as _;
 
 use super::{
     BatchResponse, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError, NodeKind,
-    ReadLinksError, RemoteNode, Sha1Digest, UnexpectedLink, UnlockedFolder, api_failure,
+    ReadLinksError, RemoteNode, SeenFile, Sha1Digest, UnexpectedLink, UnlockedFolder, api_failure,
     decode_node_keeping_file_key, present, read_links, share_signer,
 };
 use crate::account::ByteCount;
@@ -1202,10 +1202,45 @@ impl DriveClient<'_> {
         if file.kind != NodeKind::File {
             return Err(UploadRevisionError::NotAFile);
         }
-        if file.parent.as_ref() != Some(&parent.link_id) {
+        let Some(file_parent) = file.parent.as_ref() else {
+            return Err(UploadRevisionError::WrongParent);
+        };
+        self.upload_revision_seen(
+            &SeenFile {
+                link_id: &file.link_id,
+                parent: file_parent,
+                revision: expected,
+            },
+            parent,
+            source,
+            size,
+            modification_time,
+        )
+    }
+
+    /// [`DriveClient::upload_revision`] on a file the caller knows only by where it saw it and
+    /// which revision it synced (`file.revision`, the expected one), without its decrypted node:
+    /// the fresh read checks both, and decrypts what the upload needs.
+    pub fn upload_revision_seen(
+        &self,
+        file: &SeenFile<'_>,
+        parent: &UnlockedFolder,
+        source: &mut impl Read,
+        size: ByteCount,
+        modification_time: Option<ModificationTime>,
+    ) -> Result<UploadedRevision, UploadRevisionError> {
+        precheck_node(
+            &self.sandbox,
+            &self.my_files.root.link_id,
+            file.link_id,
+            Some(file.parent),
+        )
+        .map_err(UploadRevisionError::Sandbox)?;
+        if *file.parent != parent.link_id {
             return Err(UploadRevisionError::WrongParent);
         }
-        let link_id = &file.link_id;
+        let expected = file.revision;
+        let link_id = file.link_id;
         let fresh = read_links(
             self.client,
             &self.my_files.volume,

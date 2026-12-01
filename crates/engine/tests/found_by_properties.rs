@@ -111,7 +111,7 @@ fn only_files_may_share_an_inode_in_the_synced_state() {
         id: SyncedId(id),
         parent: SyncedParent::Root,
         name: NodeName::new(name.to_owned()).unwrap(),
-        remote: LinkId(format!("L{id}")),
+        remote: LinkId(format!("L{id}").into()),
         kind: SyncedKind::File(SyncedFile {
             local: LocalFileBinding::Bound(LocalFileState {
                 identity,
@@ -121,14 +121,14 @@ fn only_files_may_share_an_inode_in_the_synced_state() {
                 },
             }),
             sha1: Sha1Digest([0; 20]),
-            revision: RevisionId("R".to_owned()),
+            revision: RevisionId("R".into()),
         }),
     };
     let folder = |id: u64, name: &str| SyncedNode {
         id: SyncedId(id),
         parent: SyncedParent::Root,
         name: NodeName::new(name.to_owned()).unwrap(),
-        remote: LinkId(format!("L{id}")),
+        remote: LinkId(format!("L{id}").into()),
         kind: SyncedKind::Folder { local: identity },
     };
     assert!(SyncedTree::new(vec![file(1, "x"), file(2, "y")]).is_ok());

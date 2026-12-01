@@ -393,7 +393,13 @@ fn stats_count_what_the_run_sent_and_read() {
         stderr.contains("(0 resynced), 0 session refreshes, 0.0 s waiting for reads to catch up, "),
         "{stderr}"
     );
-    assert!(stderr.ends_with(" s in all\n"), "{stderr}");
+    // The kernel's high-water mark of the process, last (ticket 022).
+    let peak = stderr
+        .trim_end()
+        .split_once(" s in all, peak memory ")
+        .and_then(|(_, peak)| peak.strip_suffix(" MiB"))
+        .and_then(|peak| peak.parse::<f64>().ok());
+    assert!(peak.is_some_and(|peak| peak > 1.0), "{stderr}");
 }
 
 #[test]

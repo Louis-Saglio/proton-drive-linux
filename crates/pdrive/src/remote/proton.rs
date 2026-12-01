@@ -26,7 +26,7 @@ use pdrive_proton::account::{AccountKeys, ByteCount};
 use pdrive_proton::api::{ApiCode, SendError, Target};
 use pdrive_proton::drive::{
     self as proton_drive, AbortCause, BatchOutcome, DriveClient, ListedNode, MyFiles, NewName,
-    NodeKind, NodeRead, NodeState, Resolved, UnlockedFolder, read_link_states,
+    NodeKind, NodeRead, NodeState, Resolved, SeenFile, UnlockedFolder, read_link_states,
 };
 use pdrive_proton::events::{self as proton_events, EventsSinceError};
 use pdrive_proton::ids;
@@ -62,7 +62,11 @@ pub struct ProtonDrive<'a> {
     drive: DriveClient<'a>,
     /// The synced folder, as `pdrive sync` resolved it from the path recorded at init.
     root: Resolved<'a>,
-    /// Every node decrypted so far (all below the synced folder), folders with their key.
+    /// The folders decrypted so far (all below the synced folder), with their key: unlocking
+    /// one costs a key derivation, and every child needs its parent's. Files are not kept: a
+    /// download or a new revision names a file by the mirror's view, and a move or a trash reads
+    /// it afresh; keeping every file read would hold kilobytes per node of a tree of 100 000
+    /// (ticket 022).
     listed: HashMap<ids::LinkId, ListedNode>,
     events_read: EventsRead,
 }
@@ -79,19 +83,19 @@ pub struct EventsRead {
 }
 
 fn engine_link(link: &ids::LinkId) -> LinkId {
-    LinkId(link.as_str().to_owned())
+    LinkId(link.as_str().into())
 }
 
 fn proton_link(link: &LinkId) -> Option<ids::LinkId> {
-    ids::LinkId::new(link.0.clone()).ok()
+    ids::LinkId::new(link.0.to_string()).ok()
 }
 
 fn proton_revision(revision: &RevisionId) -> Option<ids::RevisionId> {
-    ids::RevisionId::new(revision.0.clone()).ok()
+    ids::RevisionId::new(revision.0.to_string()).ok()
 }
 
 fn engine_revision(revision: &ids::RevisionId) -> RevisionId {
-    RevisionId(revision.as_str().to_owned())
+    RevisionId(revision.as_str().into())
 }
 
 fn engine_sha1(sha1: proton_drive::Sha1Digest) -> Sha1Digest {
@@ -218,16 +222,30 @@ impl<'a> ProtonDrive<'a> {
         Ok(true)
     }
 
-    /// The node `link`, read and decrypted now if this process has not read it yet.
-    fn ensure_node(&mut self, link: &LinkId) -> Result<bool, Fetch> {
+    /// The node `link` as Proton has it now, decrypted; `None` if it is gone or not below the
+    /// synced root, or cannot be decrypted.
+    fn read_node(&mut self, link: &LinkId) -> Result<Option<ListedNode>, Fetch> {
         let Some(id) = proton_link(link) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if self.listed.contains_key(&id) {
-            return Ok(true);
+        let mut read = self.read_raw(std::slice::from_ref(&id))?;
+        let parent = match read.remove(&id) {
+            Some(NodeRead::Decoded(listed)) => return Ok(Some(*listed)),
+            Some(NodeRead::Locked(locked)) => locked.parent,
+            None => None,
+        };
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        if !self.unlock(&parent, &mut HashSet::new())? {
+            return Ok(None);
         }
-        self.read_decoded(std::slice::from_ref(&id))?;
-        Ok(self.listed.contains_key(&id))
+        Ok(
+            match self.read_raw(std::slice::from_ref(&id))?.remove(&id) {
+                Some(NodeRead::Decoded(listed)) => Some(*listed),
+                Some(NodeRead::Locked(_)) | None => None,
+            },
+        )
     }
 
     /// The folder `link` (the synced root or below), unlocked now if it is not yet.
@@ -238,7 +256,7 @@ impl<'a> ProtonDrive<'a> {
         self.unlock(&id, &mut HashSet::new())
     }
 
-    /// Reads `ids`, unlocking the parents of those below the synced root, and keeps every node
+    /// Reads `ids`, unlocking the parents of those below the synced root, and keeps every folder
     /// decrypted.
     fn read_decoded(
         &mut self,
@@ -265,15 +283,13 @@ impl<'a> ProtonDrive<'a> {
         let mut answer = HashMap::with_capacity(reads.len());
         for (id, read) in reads {
             answer.insert(id.clone(), engine_read(&read));
-            if let NodeRead::Decoded(listed) = read {
+            if let NodeRead::Decoded(listed) = read
+                && listed.folder().is_some()
+            {
                 self.listed.insert(id, *listed);
             }
         }
         Ok(answer)
-    }
-
-    fn node(&self, link: &LinkId) -> Option<&ListedNode> {
-        self.listed.get(&proton_link(link)?)
     }
 
     /// Whether the node of the last listing is still where the plan expects it.
@@ -284,21 +300,6 @@ impl<'a> ProtonDrive<'a> {
                 .name
                 .as_ref()
                 .is_ok_and(|name| name.as_str() == place.name.as_str())
-    }
-
-    /// The node `link` and its parent folder, ready for a write on the node's content.
-    fn ensure_node_and_parent(&mut self, link: &LinkId) -> Result<bool, Fetch> {
-        if !self.ensure_node(link)? {
-            return Ok(false);
-        }
-        let parent = self
-            .node(link)
-            .and_then(|listed| listed.node().parent.as_ref())
-            .map(engine_link);
-        match parent {
-            Some(parent) => self.ensure_folder(&parent),
-            None => Ok(false),
-        }
     }
 
     fn new_name(place: &RemotePlace) -> Result<NewName, String> {
@@ -548,6 +549,7 @@ impl RemoteDrive for ProtonDrive<'_> {
     fn upload_revision(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         expected: &RevisionId,
         mut source: &mut dyn Read,
         size: FileSize,
@@ -558,43 +560,34 @@ impl RemoteDrive for ProtonDrive<'_> {
                 "the synced revision is not a valid identifier".to_owned(),
             ));
         };
-        match self.ensure_node_and_parent(link) {
+        let (Some(file), Some(parent_id)) = (proton_link(link), proton_link(parent)) else {
+            return Err(UploadRevisionError::Changed);
+        };
+        match self.ensure_folder(parent) {
             Ok(true) => {}
             Ok(false) => return Err(UploadRevisionError::Changed),
             Err(Fetch::SignedOut) => return Err(UploadRevisionError::SignedOut),
             Err(Fetch::Failed(message)) => return Err(UploadRevisionError::Failed(message)),
         }
-        let Some(listed) = self.node(link) else {
+        let Some(folder) = self.folder(parent) else {
             return Err(UploadRevisionError::Changed);
         };
-        let Some(parent) = listed
-            .node()
-            .parent
-            .as_ref()
-            .and_then(|parent| self.folder(&engine_link(parent)))
-        else {
-            return Err(UploadRevisionError::Changed);
-        };
-        let result = self.drive.upload_revision(
-            listed.node(),
-            parent,
-            &expected,
+        let result = self.drive.upload_revision_seen(
+            &SeenFile {
+                link_id: &file,
+                parent: &parent_id,
+                revision: &expected,
+            },
+            folder,
             &mut source,
             ByteCount::new(size.0),
             proton_time(modified),
         );
         match result {
-            Ok(uploaded) => {
-                // The listed node now has this revision: a trash later in the plan checks it.
-                if let Some(listed) = proton_link(link).and_then(|link| self.listed.get_mut(&link))
-                {
-                    listed.set_revision(uploaded.revision_id.clone());
-                }
-                Ok(UploadedRevision {
-                    revision: engine_revision(&uploaded.revision_id),
-                    sha1: engine_sha1(uploaded.sha1),
-                })
-            }
+            Ok(uploaded) => Ok(UploadedRevision {
+                revision: engine_revision(&uploaded.revision_id),
+                sha1: engine_sha1(uploaded.sha1),
+            }),
             Err(_) if self.client.is_signed_out() => Err(UploadRevisionError::SignedOut),
             Err(proton_drive::UploadRevisionError::RevisionChanged { .. }) => {
                 Err(UploadRevisionError::RevisionChanged)
@@ -621,37 +614,32 @@ impl RemoteDrive for ProtonDrive<'_> {
     fn download(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         revision: &RevisionId,
         mut destination: &mut dyn Write,
     ) -> Result<Downloaded, DownloadError> {
-        match self.ensure_node_and_parent(link) {
+        let (Some(file), Some(parent_id), Some(revision)) = (
+            proton_link(link),
+            proton_link(parent),
+            proton_revision(revision),
+        ) else {
+            return Err(DownloadError::Changed);
+        };
+        match self.ensure_folder(parent) {
             Ok(true) => {}
             Ok(false) => return Err(DownloadError::Changed),
             Err(Fetch::SignedOut) => return Err(DownloadError::SignedOut),
             Err(Fetch::Failed(message)) => return Err(DownloadError::Failed(message)),
         }
-        let Some(listed) = self.node(link) else {
+        let Some(folder) = self.folder(parent) else {
             return Err(DownloadError::Changed);
         };
-        if listed
-            .node()
-            .revision
-            .as_ref()
-            .map(engine_revision)
-            .as_ref()
-            != Some(revision)
-        {
-            return Err(DownloadError::Changed);
-        }
-        let Some(parent) = listed
-            .node()
-            .parent
-            .as_ref()
-            .and_then(|parent| self.folder(&engine_link(parent)))
-        else {
-            return Err(DownloadError::Changed);
+        let seen = SeenFile {
+            link_id: &file,
+            parent: &parent_id,
+            revision: &revision,
         };
-        match self.drive.download(listed.node(), parent, &mut destination) {
+        match self.drive.download_seen(&seen, folder, &mut destination) {
             Ok(report) => Ok(Downloaded {
                 sha1: engine_sha1(report.sha1),
             }),
@@ -672,19 +660,23 @@ impl RemoteDrive for ProtonDrive<'_> {
         to: &RemotePlace,
     ) -> Result<(), MoveError> {
         let name = Self::new_name(to).map_err(MoveError::Failed)?;
-        let ready = self.ensure_node(link).and_then(|node| {
-            Ok(node && self.ensure_folder(&from.parent)? && self.ensure_folder(&to.parent)?)
-        });
-        match ready {
-            Ok(true) => {}
-            Ok(false) => return Err(MoveError::Changed),
+        let ready = self
+            .ensure_folder(&from.parent)
+            .and_then(|from_ready| Ok(from_ready && self.ensure_folder(&to.parent)?))
+            .and_then(|folders_ready| {
+                if folders_ready {
+                    self.read_node(link)
+                } else {
+                    Ok(None)
+                }
+            });
+        let listed = match ready {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Err(MoveError::Changed),
             Err(Fetch::SignedOut) => return Err(MoveError::SignedOut),
             Err(Fetch::Failed(message)) => return Err(MoveError::Failed(message)),
-        }
-        let Some(listed) = self.node(link) else {
-            return Err(MoveError::Changed);
         };
-        if !Self::is_at(listed, from) {
+        if !Self::is_at(&listed, from) {
             return Err(MoveError::Changed);
         }
         let (Some(source), Some(destination)) =
@@ -725,10 +717,11 @@ impl RemoteDrive for ProtonDrive<'_> {
                     error => MoveError::Failed(error.to_string()),
                 })
         }?;
-        // The node as it is now: a later action of the plan (a parked node moved again, then
-        // trashed) acts on its new place.
-        let link = moved.node().link_id.clone();
-        self.listed.insert(link, moved);
+        // A folder as it is now, its key kept for what is written in it later.
+        if moved.folder().is_some() {
+            let link = moved.node().link_id.clone();
+            self.listed.insert(link, moved);
+        }
         Ok(())
     }
 
@@ -738,16 +731,13 @@ impl RemoteDrive for ProtonDrive<'_> {
         expected: &RemotePlace,
         expected_revision: Option<&RevisionId>,
     ) -> Result<(), TrashError> {
-        match self.ensure_node(link) {
-            Ok(true) => {}
-            Ok(false) => return Err(TrashError::Changed),
+        let listed = match self.read_node(link) {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Err(TrashError::Changed),
             Err(Fetch::SignedOut) => return Err(TrashError::SignedOut),
             Err(Fetch::Failed(message)) => return Err(TrashError::Failed(message)),
-        }
-        let Some(listed) = self.node(link) else {
-            return Err(TrashError::Changed);
         };
-        if !Self::is_at(listed, expected)
+        if !Self::is_at(&listed, expected)
             || listed
                 .node()
                 .revision

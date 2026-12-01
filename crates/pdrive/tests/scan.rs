@@ -282,11 +282,11 @@ fn synced_file(id: u64, file_name: &str, state: LocalFileState) -> SyncedNode {
         id: SyncedId(id),
         parent: SyncedParent::Root,
         name: name(file_name),
-        remote: LinkId(format!("link-{id}")),
+        remote: LinkId(format!("link-{id}").into()),
         kind: SyncedKind::File(SyncedFile {
             local: LocalFileBinding::Bound(state),
             sha1: Sha1Digest([0; 20]),
-            revision: RevisionId("r".to_owned()),
+            revision: RevisionId("r".into()),
         }),
     }
 }
@@ -439,11 +439,11 @@ fn the_root_marker_is_written_once_and_the_guard_recognizes_its_root() {
     };
     let remote_record = RemoteRootRecord {
         volume: VolumeId("v".to_owned()),
-        link: LinkId("root".to_owned()),
+        link: LinkId("root".into()),
     };
     let remote = RemoteRootObservation {
         volume: VolumeId("v".to_owned()),
-        link: LinkId("root".to_owned()),
+        link: LinkId("root".into()),
         status: RemoteRootStatus::Active,
     };
     let synced = SyncedTree::new(vec![synced_file(

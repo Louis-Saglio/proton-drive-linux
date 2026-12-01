@@ -112,3 +112,85 @@ plusieurs Go : mémoire bornée, pas de travail quadratique, transferts en flux.
   dossiers exclus et les examiner `Deep` à l'inclusion.
 - `reconcile` et `pair` calculent l'appartenance aux dossiers exclus par une remontée des parents
   mise en cache (linéaire) ; `exclusion::excludable` refait un `pair` complet par dossier exclu.
+
+## Notes d'implémentation
+
+Consigne de Louis reçue en cours de ticket (01/12) : **pas d'exigence de montée en charge**, ne
+rien solliciter chez Proton. La phase « 50 000 fichiers » n'a donc **pas été menée à terme** (le
+processus a été arrêté à sa demande pendant le premier envoi, après plus de 25 min contre le faux
+serveur) ; les objectifs chiffrés du ticket deviennent des limites connues, écrites dans
+`ARCHITECTURE.md` § 4.5 et § 5. Aucun appel au vrai serveur dans ce ticket (aucun essai réel).
+Les tickets de suite ouverts en cours de route (026 « mémoire à 100 000 fichiers », 027
+« transferts parallèles et limite `XAttr` ») ont été supprimés comme demandé.
+
+### Fait
+
+- **Mesure** : `crates/pdrive/tests/scale.rs` (ignoré, release, < 3 min) : le binaire contre le
+  faux serveur sur un arbre de 2 500 fichiers en 100 dossiers par défaut (`PDRIVE_SCALE_TOP`
+  l'agrandit : 40 donne les 50 000 fichiers en 2 000 dossiers du ticket) — premier envoi,
+  exécution sans changement (aucune liste de l'arbre distant exigée, < 20 requêtes), 100 éditions,
+  premier téléchargement par un second poste, puis le même en processus pour le tas ; fichiers de
+  64 Mio et 5 Gio téléchargés puis envoyés (fichier creux), avec un pic exigé identique à 8 Mio
+  près. `pdrive sync --once --stats` finit désormais par `peak memory N MiB` (`VmHWM` de
+  `/proc/self/status`, fonction pure `peak_resident` testée).
+- **Faux serveur** (il était le goulot, pas pdrive) : `TCP_NODELAY` sur la socket d'écoute (Nagle
+  + ACK retardé : 40 ms par réponse de plus de 1 Kio ; 1 250 fichiers en 229 s → 18 s) ; journal
+  d'événements par différence contre le dernier état décrit, sans copie et seulement après une
+  requête qui peut changer un lien (avant : copie du Drive entier par requête et recherche
+  quadratique des liens supprimés) ; `log_paths_only` ; `DriveBuilder::file_of_zeros` (5 Gio en
+  deux blocs partagés, `FakeBlock::data` devient un `Arc<Vec<u8>>`).
+- **pdrive, mémoire** : `LinkId`/`RevisionId` en `Arc<str>` ; `SharedIds` au chargement de l'état
+  synchronisé et du miroir (miroir 549 → 188 octets par entrée, observation distante 604 → 218) ;
+  plus de clone de l'état synchronisé par cycle (`SyncedTree::into_nodes`), copies du cycle
+  précédent libérées avant les chargements ; validation de `SyncedTree::new` sans copier les
+  noms ; l'adaptateur Proton ne garde plus que les dossiers (`ListedNode` d'un fichier coûtait
+  ≈ 5 Kio : la clé d'un dossier, 2 Kio, y était stockée en place). Pour cela,
+  `DriveClient::download_seen` / `upload_revision_seen` (`SeenFile { link_id, parent, revision }`)
+  et le port `RemoteDrive::download` / `upload_revision` reçoivent le parent attendu (pris dans le
+  miroir par l'orchestrateur ; `MemoryDrive` vérifie le parent comme Proton). Un déplacement ou une
+  corbeille relit le nœud par ID (une requête de plus, pour ces actions rares). `ListedNode::set_revision`
+  supprimé (plus d'appelant).
+- **Test rendu explicite** : `cli_status::a_file_being_written_is_syncing_until_it_is_uploaded`
+  dépendait, sans le dire, des 40 ms par réponse du faux serveur pour voir « Syncing 2 files » ;
+  l'envoi y est désormais ralenti d'une seconde par une panne injectée (`Fault::Delay`), ce qui
+  garantit la fenêtre au lieu de compter sur un délai TCP accidentel.
+
+### Mesures (release, faux serveur, `VmHWM` du binaire)
+
+| Scénario | Avant | Après |
+| --- | --- | --- |
+| 2 500 fichiers, premier envoi | 44,0 Mio | 30,1 Mio, 30,0 s, 22 940 requêtes |
+| sans changement | 26,9 Mio | 23,9 Mio, 0,1 s, 11 requêtes, 0 liste de l'arbre |
+| 100 éditions | 33,2 Mio, 1 413 requêtes | 30,0 Mio, 1,4 s, 1 215 requêtes |
+| premier téléchargement (autre poste) | 39,3 Mio ; tas 20,7 Mio (*) | 26,4 Mio, 38,6 s ; tas 10,5 Mio |
+| 64 Mio ↓ / ↑ | — | 42,1 / 43,1 Mio |
+| 5 Gio ↓ / ↑ | 46,5 / 44,8 Mio | 38,4 Mio en 17,4 s / 43,3 Mio en 33,4 s |
+
+(*) tas mesuré après le passage des identifiants en `Arc<str>`, avant les autres corrections.
+
+Tas par entrée (2 600 entrées) : exécution sans changement ≈ 2,4 Kio (dont `reconcile` ≈ 1 Kio et
+la validation de `SyncedTree` ≈ 1 Kio au pic, état synchronisé 538 o, observation 218 o, scan
+209 o, miroir 188 o), premier téléchargement ≈ 4,2 Kio. À 5 000 fichiers (avant les corrections
+de mémoire) : premier envoi 111 s / 68 Mio, sans changement 0,1 s / 36,5 Mio.
+
+### Limites connues (dans `ARCHITECTURE.md`)
+
+- Par extrapolation, ≈ 250 Mio (sans changement) et ≈ 420 Mio (premier téléchargement) à
+  100 000 fichiers : au-dessus des 200 Mio visés ; pas d'exigence de Louis, non poursuivi.
+- Temps du premier envoi superlinéaire à 50 000 fichiers contre le faux serveur, part de pdrive
+  non mesurée (mesure arrêtée). Le faux serveur garde des recherches linéaires de liens.
+- Coût d'un très gros dossier exclu non mesuré.
+- Transferts : un bloc à la fois, un transfert à la fois (le parallélisme est abandonné : BRIEF).
+- `XAttr` limité à 65 535 octets (`BlockSizes` ≈ 8 octets par bloc) : au-delà d'environ 30 Gio, un
+  envoi serait refusé à la validation plutôt que d'avance ; la règle exacte n'est pas vérifiée.
+- Le rescan reste complet à chaque exécution du démon (0,1 s sur 5 000 fichiers) : le rescan
+  partiel n'est pas justifié par les mesures.
+
+### Choix
+
+- `download_seen` / `upload_revision_seen` gardent les types d'erreur de `download` /
+  `upload_revision`, dont ils sont le cœur (les seconds n'en sont que des enveloppes) ; `Fetch`
+  et `Effecting` restent les erreurs partagées des aides de l'adaptateur et de l'orchestrateur,
+  comme avant ce ticket : le ticket 025 tranchera ces écarts au skill avec le reste.
+- Outils de profilage absents (`missing_tools.md`) : mesures par `VmHWM`, `peak_alloc` et
+  `/proc/self/stat`.

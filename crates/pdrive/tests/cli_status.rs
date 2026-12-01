@@ -579,6 +579,13 @@ fn a_file_being_written_is_syncing_until_it_is_uploaded() {
     // Uploads wait for 3 s of quiet: long enough to look at the file in between.
     let daemon = world.daemon("poll_ms=300,settle_ms=3000,settle_limit_ms=6000,stop_grace_ms=2000");
     world.wait_state(&daemon, "up_to_date");
+    // Each upload takes a second: whether the folder is created while the files settle or in
+    // the run that uploads them, both files are syncing long enough to be seen, however fast
+    // the fake server answers otherwise.
+    world.fake.fault_matching(
+        |request| request.method == "POST" && request.path.starts_with("storage/uploads"),
+        Fault::Delay(Duration::from_secs(1)),
+    );
     world.write("docs/fresh.txt", b"just written");
     world.write("docs/other.txt", b"just written too");
     assert!(

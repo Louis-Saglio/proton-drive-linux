@@ -36,7 +36,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
     let mut synced = Vec::new();
     let mut entries = Vec::new();
     let mut nodes = Vec::new();
-    let root = LinkId("ROOT".to_owned());
+    let root = LinkId("ROOT".into());
     let mut next = 1_u64;
     let mut expected_uploads = 0;
     let mut expected_downloads = 0;
@@ -44,7 +44,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
     for folder in 0..FOLDERS {
         let folder_id = next;
         next += 1;
-        let folder_link = LinkId(format!("F{folder}"));
+        let folder_link = LinkId(format!("F{folder}").into());
         let folder_identity = LocalIdentity {
             device: 1,
             inode: folder_id,
@@ -80,8 +80,8 @@ fn twenty_thousand_nodes_are_planned_quickly() {
                 inode: id,
             };
             let file_name = format!("file{file}.txt");
-            let link = LinkId(format!("L{folder}-{file}"));
-            let revision = RevisionId(format!("R{folder}-{file}"));
+            let link = LinkId(format!("L{folder}-{file}").into());
+            let revision = RevisionId(format!("R{folder}-{file}").into());
             synced.push(SyncedNode {
                 id: SyncedId(id),
                 parent: SyncedParent::Node(SyncedId(folder_id)),
@@ -133,11 +133,11 @@ fn twenty_thousand_nodes_are_planned_quickly() {
         for added in 0..10 {
             expected_downloads += 1;
             nodes.push(RemoteNode {
-                link: LinkId(format!("N{folder}-{added}")),
+                link: LinkId(format!("N{folder}-{added}").into()),
                 parent: folder_link.clone(),
                 name: RemoteName::Valid(name(format!("new{added}.txt"))),
                 kind: RemoteKind::File(RemoteFile {
-                    revision: RevisionId(format!("NR{folder}-{added}")),
+                    revision: RevisionId(format!("NR{folder}-{added}").into()),
                     sha1: Some(digest(&format!("new {folder} {added}"))),
                 }),
             });

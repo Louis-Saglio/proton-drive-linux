@@ -268,20 +268,24 @@ pub trait RemoteDrive {
         modified: ModificationTime,
     ) -> Result<UploadedFile, UploadError>;
 
-    /// A new revision of `link`, on top of `expected` (never forced).
+    /// A new revision of `link`, still in the folder `parent`, on top of `expected` (never
+    /// forced).
     fn upload_revision(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         expected: &RevisionId,
         source: &mut dyn Read,
         size: FileSize,
         modified: ModificationTime,
     ) -> Result<UploadedRevision, UploadRevisionError>;
 
-    /// `revision` of `link`, which must still be its active one, verified, into `destination`.
+    /// `revision` of `link`, which must still be its active one and still in the folder
+    /// `parent`, verified, into `destination`.
     fn download(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         revision: &RevisionId,
         destination: &mut dyn Write,
     ) -> Result<Downloaded, DownloadError>;

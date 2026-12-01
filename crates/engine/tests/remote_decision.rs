@@ -18,7 +18,7 @@ const NOW: UnixSeconds = UnixSeconds(1_000_000);
 const GENERATION: Generation = Generation(3);
 
 fn link(name: &str) -> LinkId {
-    LinkId(name.to_owned())
+    LinkId(name.into())
 }
 
 fn line(name: &str, reason: DirtyReason) -> DirtyLine {
@@ -27,8 +27,8 @@ fn line(name: &str, reason: DirtyReason) -> DirtyLine {
 
 fn file_kind(revision: &str, previous: Option<&str>) -> MirrorKind {
     MirrorKind::File(MirrorFile {
-        revision: RevisionId(revision.to_owned()),
-        previous_revision: previous.map(|previous| RevisionId(previous.to_owned())),
+        revision: RevisionId(revision.into()),
+        previous_revision: previous.map(|previous| RevisionId(previous.into())),
         size: None,
         sha1: Some(Sha1Digest([revision.len().try_into().unwrap(); 20])),
     })

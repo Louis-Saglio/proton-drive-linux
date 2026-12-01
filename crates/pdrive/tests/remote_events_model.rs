@@ -408,10 +408,16 @@ impl World {
                 let node = self.remote.nodes().get(&link).unwrap();
                 let detail = match &node.kind {
                     MemoryRemoteKind::Folder => "folder".to_owned(),
-                    MemoryRemoteKind::File { revisions } => revisions.last().unwrap().0.0.clone(),
+                    MemoryRemoteKind::File { revisions } => {
+                        revisions.last().unwrap().0.0.to_string()
+                    }
                 };
                 let _ = path;
-                (link.0, format!("{}/{}", node.parent.0, node.name), detail)
+                (
+                    link.0.to_string(),
+                    format!("{}/{}", node.parent.0, node.name),
+                    detail,
+                )
             })
             .collect()
     }
@@ -430,9 +436,13 @@ impl World {
                 };
                 let detail = match node.kind {
                     MirrorKind::Folder(_) => "folder".to_owned(),
-                    MirrorKind::File(file) => file.revision.0,
+                    MirrorKind::File(file) => file.revision.0.to_string(),
                 };
-                (node.link.0, format!("{}/{name}", node.parent.0), detail)
+                (
+                    node.link.0.to_string(),
+                    format!("{}/{name}", node.parent.0),
+                    detail,
+                )
             })
             .collect()
     }

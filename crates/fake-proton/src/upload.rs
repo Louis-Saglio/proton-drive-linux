@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -585,11 +586,11 @@ pub(crate) fn store_block(
     let block = FakeBlock {
         index: issued.index,
         hash: BASE64.encode(sha2::Sha256::digest(data)),
-        data: if discard_content {
+        data: Arc::new(if discard_content {
             Vec::new()
         } else {
             data.to_vec()
-        },
+        }),
         enc_signature: Some(requested.enc_signature.clone()),
     };
     let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -952,7 +953,7 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(revision.blocks.len(), 2);
-        assert_eq!(revision.blocks[1].data, second);
+        assert_eq!(*revision.blocks[1].data, second);
         // Committed once: a second commit finds no draft.
         assert_eq!(
             code_of(&world.commit(ids, &manifest(&[&first, &second]))),

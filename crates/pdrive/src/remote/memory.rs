@@ -180,8 +180,8 @@ impl MemoryDrive {
     pub fn new() -> Self {
         let mut drive = Self {
             volume: VolumeId(MEMORY_VOLUME.to_owned()),
-            my_files: LinkId("memory-my-files".to_owned()),
-            root: LinkId("memory-root".to_owned()),
+            my_files: LinkId("memory-my-files".into()),
+            root: LinkId("memory-root".into()),
             root_status: RemoteRootStatus::Active,
             nodes: BTreeMap::new(),
             next_id: 1,
@@ -219,13 +219,13 @@ impl MemoryDrive {
     }
 
     fn new_link(&mut self) -> LinkId {
-        let link = LinkId(format!("memory-link-{}", self.next_id));
+        let link = LinkId(format!("memory-link-{}", self.next_id).into());
         self.next_id += 1;
         link
     }
 
     fn new_revision(&mut self) -> RevisionId {
-        let revision = RevisionId(format!("memory-revision-{}", self.next_id));
+        let revision = RevisionId(format!("memory-revision-{}", self.next_id).into());
         self.next_id += 1;
         revision
     }
@@ -975,12 +975,17 @@ impl RemoteDrive for MemoryDrive {
     fn upload_revision(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         expected: &RevisionId,
         source: &mut dyn Read,
         size: FileSize,
         _modified: ModificationTime,
     ) -> Result<UploadedRevision, UploadRevisionError> {
-        let Some((_, active)) = self.active_file(link) else {
+        // Like Proton: a rename does not matter, a move does.
+        let Some((_, active)) = self
+            .active_file(link)
+            .filter(|(node, _)| node.parent == *parent)
+        else {
             return Err(UploadRevisionError::Changed);
         };
         if active != expected {
@@ -1018,10 +1023,15 @@ impl RemoteDrive for MemoryDrive {
     fn download(
         &mut self,
         link: &LinkId,
+        parent: &LinkId,
         revision: &RevisionId,
         destination: &mut dyn Write,
     ) -> Result<Downloaded, DownloadError> {
-        let Some((node, active)) = self.active_file(link) else {
+        // Like Proton: a rename does not matter, a move does.
+        let Some((node, active)) = self
+            .active_file(link)
+            .filter(|(node, _)| node.parent == *parent)
+        else {
             return Err(DownloadError::Changed);
         };
         if active != revision {

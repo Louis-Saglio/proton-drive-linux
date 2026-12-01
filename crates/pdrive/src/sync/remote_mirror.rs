@@ -37,7 +37,7 @@ use crate::remote::{
     EventPage, EventsError, LatestEventError, ListChildrenError, Pagination, ReadNodesError,
     ReadPlacementsError, RemoteDrive,
 };
-use crate::state::{EventCursor, StateDb, StateTransaction, VolumeState};
+use crate::state::{EventCursor, SharedIds, StateDb, StateTransaction, VolumeState};
 
 /// Nodes read by ID per request (the batch the official clients send).
 pub const READ_BATCH: usize = 100;
@@ -229,8 +229,9 @@ pub(super) fn refresh<R: RemoteDrive>(
         RemoteMode::Steady => line.due_at(),
         RemoteMode::Bootstrap | RemoteMode::Resync => line.due_at().max(renewal_floor),
     };
+    // A folder's identifier held once for all its children.
     let mut mirror: HashMap<LinkId, MirrorNode> = db
-        .load_mirror()
+        .load_mirror_sharing(&mut SharedIds::default())
         .map_err(state)?
         .into_iter()
         .map(|node| (node.link.clone(), node))

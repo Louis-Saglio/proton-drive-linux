@@ -18,11 +18,13 @@
 //! The file is created 0600 (it holds file names in clear, as the disk does; never content nor
 //! keys), in a 0700 folder.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth, mark};
@@ -670,11 +672,45 @@ fn stored_synced_id(id: SyncedId) -> Result<i64, UnstorableSyncedId> {
 // database never yields an identifier that could become a path in a request.
 
 fn loaded_link(value: String) -> Result<LinkId, ids::InvalidId> {
-    ids::LinkId::new(value).map(|link| LinkId(link.as_str().to_owned()))
+    ids::LinkId::new(value).map(|link| LinkId(link.as_str().into()))
 }
 
-fn loaded_revision(value: String) -> Result<RevisionId, ids::InvalidId> {
-    ids::RevisionId::new(value).map(|revision| RevisionId(revision.as_str().to_owned()))
+/// A stored link that Proton would not accept: the database was damaged.
+#[derive(Debug)]
+struct StoredLinkInvalid(ids::InvalidId);
+
+/// A stored revision that Proton would not accept: the database was damaged.
+#[derive(Debug)]
+struct StoredRevisionInvalid(ids::InvalidId);
+
+/// The identifiers of one cycle's loads, each held once: a link is in the synced state and in
+/// the mirror, a folder is the parent of each of its children, a revision is in both; Proton's
+/// identifiers are 88 characters, and a tree of 100 000 nodes would hold each up to four times
+/// (ticket 022). Dropped after the loads; what they returned keeps sharing.
+#[derive(Debug, Default)]
+pub struct SharedIds(HashSet<Arc<str>>);
+
+impl SharedIds {
+    fn share(&mut self, value: &str) -> Arc<str> {
+        if let Some(shared) = self.0.get(value) {
+            return Arc::clone(shared);
+        }
+        let shared: Arc<str> = value.into();
+        self.0.insert(Arc::clone(&shared));
+        shared
+    }
+
+    fn link(&mut self, value: String) -> Result<LinkId, StoredLinkInvalid> {
+        ids::LinkId::new(value)
+            .map(|link| LinkId(self.share(link.as_str())))
+            .map_err(StoredLinkInvalid)
+    }
+
+    fn revision(&mut self, value: String) -> Result<RevisionId, StoredRevisionInvalid> {
+        ids::RevisionId::new(value)
+            .map(|revision| RevisionId(self.share(revision.as_str())))
+            .map_err(StoredRevisionInvalid)
+    }
 }
 
 fn loaded_volume(value: String) -> Result<VolumeId, ids::InvalidId> {
@@ -852,7 +888,7 @@ fn synced_columns(kind: &SyncedKind) -> SyncedColumns {
                 mtime_seconds: bound.map(|state| state.signature.modified.seconds()),
                 mtime_nanoseconds: bound.map(|state| state.signature.modified.nanoseconds()),
                 sha1: Some(file.sha1.0),
-                revision: Some(file.revision.0.clone()),
+                revision: Some(file.revision.0.to_string()),
             }
         }
     }
@@ -1047,7 +1083,10 @@ struct StoredSynced {
     revision: Option<String>,
 }
 
-fn loaded_synced(stored: StoredSynced) -> Result<SyncedNode, InvalidSyncedRow> {
+fn loaded_synced(
+    stored: StoredSynced,
+    shared: &mut SharedIds,
+) -> Result<SyncedNode, InvalidSyncedRow> {
     let kind = match (
         stored.kind.as_str(),
         stored.device,
@@ -1094,7 +1133,9 @@ fn loaded_synced(stored: StoredSynced) -> Result<SyncedNode, InvalidSyncedRow> {
             SyncedKind::File(SyncedFile {
                 local,
                 sha1: loaded_sha1(sha1)?,
-                revision: loaded_revision(revision).map_err(InvalidSyncedRow::Link)?,
+                revision: shared
+                    .revision(revision)
+                    .map_err(|invalid| InvalidSyncedRow::Link(invalid.0))?,
             })
         }
         _ => return Err(InvalidSyncedRow::Shape),
@@ -1106,7 +1147,9 @@ fn loaded_synced(stored: StoredSynced) -> Result<SyncedNode, InvalidSyncedRow> {
             Some(parent) => SyncedParent::Node(loaded_synced_id(parent)?),
         },
         name: NodeName::new(stored.name).map_err(InvalidSyncedRow::Name)?,
-        remote: loaded_link(stored.link).map_err(InvalidSyncedRow::Link)?,
+        remote: shared
+            .link(stored.link)
+            .map_err(|invalid| InvalidSyncedRow::Link(invalid.0))?,
         kind,
     })
 }
@@ -1115,6 +1158,14 @@ impl StateDb {
     /// The whole synced state, validated by the engine (parents, unique places, links and
     /// identities): an inconsistent state is an error, never repaired.
     pub fn load_synced(&self) -> Result<SyncedTree, LoadSyncedError> {
+        self.load_synced_sharing(&mut SharedIds::default())
+    }
+
+    /// [`StateDb::load_synced`], its identifiers shared with the other loads of `shared`.
+    pub fn load_synced_sharing(
+        &self,
+        shared: &mut SharedIds,
+    ) -> Result<SyncedTree, LoadSyncedError> {
         let mut statement = self
             .connection
             .prepare(
@@ -1146,7 +1197,8 @@ impl StateDb {
             let stored = row.map_err(LoadSyncedError::Read)?;
             let id = stored.id;
             nodes.push(
-                loaded_synced(stored).map_err(|problem| LoadSyncedError::Row { id, problem })?,
+                loaded_synced(stored, shared)
+                    .map_err(|problem| LoadSyncedError::Row { id, problem })?,
             );
         }
         SyncedTree::new(nodes).map_err(LoadSyncedError::Tree)
@@ -1213,9 +1265,9 @@ impl StateTransaction<'_> {
                     name,
                     listing,
                     reason,
-                    file.map(|file| file.revision.0.as_str()),
+                    file.map(|file| &*file.revision.0),
                     file.and_then(|file| file.previous_revision.as_ref())
-                        .map(|revision| revision.0.as_str()),
+                        .map(|revision| &*revision.0),
                     file.and_then(|file| file.size)
                         .map(|size| stored_u64(size.0)),
                     file.and_then(|file| file.sha1).map(|sha1| sha1.0),
@@ -1303,7 +1355,10 @@ struct StoredMirror {
     generation: i64,
 }
 
-fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
+fn loaded_mirror(
+    stored: StoredMirror,
+    shared: &mut SharedIds,
+) -> Result<MirrorNode, InvalidMirrorRow> {
     let kind = match (
         stored.kind.as_str(),
         stored.listing.as_deref(),
@@ -1325,12 +1380,14 @@ fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
             MirrorKind::Folder(Completeness::Unknown(UnknownReason(reason)))
         }
         (FILE, None, None, Some(revision)) => MirrorKind::File(MirrorFile {
-            revision: loaded_revision(revision).map_err(InvalidMirrorRow::Id)?,
+            revision: shared
+                .revision(revision)
+                .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
             previous_revision: stored
                 .previous_revision
-                .map(loaded_revision)
+                .map(|revision| shared.revision(revision))
                 .transpose()
-                .map_err(InvalidMirrorRow::Id)?,
+                .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
             size: stored.size.map(|size| FileSize(loaded_u64(size))),
             sha1: stored.sha1.map(loaded_sha1).transpose()?,
         }),
@@ -1345,8 +1402,12 @@ fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
         _ => return Err(InvalidMirrorRow::Presence(stored.presence)),
     };
     Ok(MirrorNode {
-        link: loaded_link(stored.link).map_err(InvalidMirrorRow::Id)?,
-        parent: loaded_link(stored.parent).map_err(InvalidMirrorRow::Id)?,
+        link: shared
+            .link(stored.link)
+            .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
+        parent: shared
+            .link(stored.parent)
+            .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
         name: stored
             .name
             .map_or(MirrorName::Undecryptable, MirrorName::Decrypted),
@@ -1362,6 +1423,14 @@ fn loaded_mirror(stored: StoredMirror) -> Result<MirrorNode, InvalidMirrorRow> {
 impl StateDb {
     /// Every node of the mirror, gone ones included, ordered by link.
     pub fn load_mirror(&self) -> Result<Vec<MirrorNode>, LoadMirrorError> {
+        self.load_mirror_sharing(&mut SharedIds::default())
+    }
+
+    /// [`StateDb::load_mirror`], its identifiers shared with the other loads of `shared`.
+    pub fn load_mirror_sharing(
+        &self,
+        shared: &mut SharedIds,
+    ) -> Result<Vec<MirrorNode>, LoadMirrorError> {
         let mut statement = self
             .connection
             .prepare(
@@ -1394,7 +1463,8 @@ impl StateDb {
             let stored = row.map_err(LoadMirrorError::Read)?;
             let link = stored.link.clone();
             nodes.push(
-                loaded_mirror(stored).map_err(|problem| LoadMirrorError::Row { link, problem })?,
+                loaded_mirror(stored, shared)
+                    .map_err(|problem| LoadMirrorError::Row { link, problem })?,
             );
         }
         Ok(nodes)
@@ -2988,7 +3058,7 @@ mod tests {
         for subject in [
             RetrySubject::Synced(SyncedId(42)),
             RetrySubject::Local(path),
-            RetrySubject::Remote(LinkId("abc==".to_owned())),
+            RetrySubject::Remote(LinkId("abc==".into())),
         ] {
             assert_eq!(
                 loaded_retry_subject(&stored_retry_subject(&subject)),

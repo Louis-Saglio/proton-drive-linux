@@ -423,7 +423,7 @@ fn included_again_it_merges_with_a_local_folder_of_the_same_name() {
 #[test]
 fn an_exclusion_stopped_halfway_is_carried_out_or_given_up() {
     let world = base();
-    let link = LinkId(world.remote_link("docs").unwrap());
+    let link = LinkId(world.remote_link("docs").unwrap().into());
     let decide = |world: &World| {
         let (observation, _) = world.observation();
         removal(

@@ -411,12 +411,12 @@ fn an_altered_or_truncated_block_is_fetched_twice_then_refused() {
     let (altered, truncated) = (ids[0].clone(), ids[1].clone());
     opened.fake.change_drive(|drive| {
         // The listed hash stays the one computed at upload, as on the real server.
-        let block = &mut revision_of(drive, &altered).blocks[1];
-        let middle = block.data.len() / 2;
-        block.data[middle] ^= 0x01;
-        let block = &mut revision_of(drive, &truncated).blocks[2];
-        let half = block.data.len() / 2;
-        block.data.truncate(half);
+        let block = std::sync::Arc::make_mut(&mut revision_of(drive, &altered).blocks[1].data);
+        let middle = block.len() / 2;
+        block[middle] ^= 0x01;
+        let block = std::sync::Arc::make_mut(&mut revision_of(drive, &truncated).blocks[2].data);
+        let half = block.len() / 2;
+        block.truncate(half);
     });
 
     for (link_id, index) in [(&altered, 2), (&truncated, 3)] {

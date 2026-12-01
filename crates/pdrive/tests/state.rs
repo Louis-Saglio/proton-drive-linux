@@ -32,11 +32,11 @@ fn name(text: &str) -> NodeName {
 }
 
 fn link(text: &str) -> LinkId {
-    LinkId(format!("{text}=="))
+    LinkId(format!("{text}==").into())
 }
 
 fn revision(text: &str) -> RevisionId {
-    RevisionId(format!("{text}=="))
+    RevisionId(format!("{text}==").into())
 }
 
 fn path(components: &[&str]) -> LocalPath {
@@ -1041,18 +1041,18 @@ fn verdicts_no_synced_row_names_are_pruned_and_the_others_kept() {
         .unwrap();
     let pruned = transaction.prune_gone_mirror_nodes().unwrap();
     transaction.commit().unwrap();
-    let left: Vec<(String, MirrorPresence)> = db
+    let left: Vec<(LinkId, MirrorPresence)> = db
         .load_mirror()
         .unwrap()
         .into_iter()
-        .map(|node| (node.link.0, node.presence))
+        .map(|node| (node.link, node.presence))
         .collect();
     let gone = mirror()
         .iter()
         .filter(|node| matches!(node.presence, MirrorPresence::Gone(_)))
         .count();
     assert_eq!(pruned, gone - 1);
-    let kept = link("h-left").0;
+    let kept = link("h-left");
     assert!(
         left.iter().all(|(link, presence)| *link == kept
             || matches!(presence, MirrorPresence::Active | MirrorPresence::Pending)),

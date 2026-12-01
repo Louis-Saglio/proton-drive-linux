@@ -1600,7 +1600,7 @@ fn init(
         local_root_record: LocalRootRecord { identity, marker },
         remote_root: RemoteRootRecord {
             volume: pdrive_engine::VolumeId(remote.my_files.volume().as_str().to_owned()),
-            link: pdrive_engine::LinkId(folder.node().link_id.as_str().to_owned()),
+            link: pdrive_engine::LinkId(folder.node().link_id.as_str().into()),
         },
         share: remote.my_files.share().clone(),
         remote_display_path: remote_path.clone(),
@@ -1736,7 +1736,7 @@ fn sync(
         }
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    if root.node().link_id.as_str() != settings.remote_root.link.0 {
+    if root.node().link_id.as_str() != &*settings.remote_root.link.0 {
         return fail(
             stderr,
             &root_problem_message(RootProblem::RemoteRootChanged, &settings),
@@ -1831,16 +1831,37 @@ fn sync(
         Err(message) => fail(stderr, &message)?,
     };
     if stats == Stats::Print {
+        // Read last: the high-water mark of the whole run, scan and transfers included.
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| peak_resident(&status));
         let line = stats_line(
             remote.client.api().traffic(),
             drive.events_read(),
             remote.client.refreshes(),
             clock.waited,
             started.elapsed(),
+            peak,
         );
         writeln!(stderr, "{line}").map_err(RunError::Output)?;
     }
     Ok(exit)
+}
+
+/// The most memory the process has held at once, as the kernel counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeakResident {
+    kib: u64,
+}
+
+/// `VmHWM` of a `/proc/<pid>/status` (`VmHWM:   12345 kB`); `None` if absent or unreadable.
+fn peak_resident(status: &str) -> Option<PeakResident> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse().ok())
+        .map(|kib| PeakResident { kib })
 }
 
 /// The last line of `pdrive sync --once --stats`. Only counts and durations: nothing of the
@@ -1851,10 +1872,19 @@ fn stats_line(
     session_refreshes: u32,
     waited_for_reads: std::time::Duration,
     elapsed: std::time::Duration,
+    peak: Option<PeakResident>,
 ) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a size shown in MiB with one decimal"
+    )]
+    let peak = peak.map_or_else(
+        || "peak memory unknown".to_owned(),
+        |peak| format!("peak memory {:.1} MiB", peak.kib as f64 / 1024.0),
+    );
     format!(
         "Stats: {} to Proton ({} retried), {}, {} in {} ({} resynced), {}, {:.1} s waiting \
-         for reads to catch up, {:.1} s paced, {:.1} s in all",
+         for reads to catch up, {:.1} s paced, {:.1} s in all, {peak}",
         plural(usize_of(traffic.api_requests), "request"),
         traffic.retries,
         plural(usize_of(traffic.block_transfers), "block transfer"),
@@ -2186,14 +2216,25 @@ mod tests {
             1,
             std::time::Duration::from_secs(3),
             std::time::Duration::from_millis(8_420),
+            Some(PeakResident { kib: 25_088 }),
         );
 
         assert_eq!(
             line,
             "Stats: 42 requests to Proton (2 retried), 1 block transfer, 1 event in 3 pages \
              (0 resynced), 1 session refresh, 3.0 s waiting for reads to catch up, 1.2 s paced, \
-             8.4 s in all"
+             8.4 s in all, peak memory 24.5 MiB"
         );
+    }
+
+    #[test]
+    fn the_peak_memory_is_the_high_water_mark_of_the_status() {
+        let status =
+            "Name:\tpdrive\nVmPeak:\t  300000 kB\nVmHWM:\t   25088 kB\nVmRSS:\t 20000 kB\n";
+
+        assert_eq!(peak_resident(status), Some(PeakResident { kib: 25_088 }));
+        assert_eq!(peak_resident("Name:\tpdrive\n"), None);
+        assert_eq!(peak_resident("VmHWM:\t lots kB\n"), None);
     }
 
     #[test]

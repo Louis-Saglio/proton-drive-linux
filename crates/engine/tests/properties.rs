@@ -757,9 +757,9 @@ impl Run {
                     .values()
                     .filter(|row| {
                         self.row_links_up(row.id).contains(&link)
-                            && self.world.hidden.contains(&row.remote.0)
+                            && self.world.hidden.contains(&row.remote.0.to_string())
                     })
-                    .map(|row| row.remote.0.clone())
+                    .map(|row| row.remote.0.to_string())
                     .collect();
                 self.world
                     .hidden
@@ -1026,7 +1026,7 @@ impl Run {
             return;
         }
         let inside = self.visible_excluded();
-        let touches = |link: &LinkId| inside.contains(&link.0);
+        let touches = |link: &LinkId| inside.contains(&*link.0);
         let into = |folder: &RemoteFolderRef| matches!(folder, RemoteFolderRef::Link(link) if touches(link));
         for planned in &plan.actions {
             let wrong = match &planned.action {
@@ -1144,7 +1144,7 @@ impl Run {
         for planned in &done {
             if let Action::TrashRemote { link, .. } = &planned.action {
                 self.trashed_remote
-                    .push((link.0.clone(), proven_gone.clone()));
+                    .push((link.0.to_string(), proven_gone.clone()));
             }
         }
         // A folder above an excluded one may go to the trash only once the excluded one has
@@ -1251,7 +1251,7 @@ impl Run {
             self.world
                 .synced
                 .values()
-                .find(|row| row.remote.0 == link)
+                .find(|row| *row.remote.0 == *link)
                 .map(|row| row.id)
         };
         // With the link whose absence from the mirror is the cause, if it is.
@@ -1329,12 +1329,12 @@ impl Run {
                 let Some(node) = self.world.synced.get(&row.0) else {
                     continue;
                 };
-                if self.world.gone.contains_key(&node.remote.0) {
+                if self.world.gone.contains_key(&*node.remote.0) {
                     continue;
                 }
-                if self.world.remote.contains_key(&node.remote.0) {
+                if self.world.remote.contains_key(&*node.remote.0) {
                     protected.remote.push(RemoteProtection {
-                        link: node.remote.0.clone(),
+                        link: node.remote.0.to_string(),
                         what: self.world.synced_path(row),
                         while_hidden: while_hidden.clone(),
                         unseen: self.unseen(&node.remote.0),
@@ -1359,7 +1359,7 @@ impl Run {
                         identity,
                         what: format!("{} (frozen row)", self.world.synced_path(row)),
                         while_hidden: while_hidden.clone(),
-                        counterpart: Some(node.remote.0.clone()),
+                        counterpart: Some(node.remote.0.to_string()),
                     });
                 }
             }
@@ -1394,7 +1394,7 @@ impl Run {
             };
             // Links are unique per row: one seen twice is a cycle among the rows.
             assert!(
-                links.insert(node.remote.0.clone()),
+                links.insert(node.remote.0.to_string()),
                 "cycle among the synced rows at {}",
                 id.0
             );
@@ -1538,7 +1538,7 @@ impl Run {
             pairing
                 .remote_index(id)
                 .and_then(|index| remote_observation.nodes().get(index))
-                .map(|node| node.link.0.clone())
+                .map(|node| node.link.0.to_string())
         };
         let mut local: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut remote: BTreeSet<String> = self.world.excluded.clone();
@@ -1549,7 +1549,7 @@ impl Run {
                     local.insert(paths[entry.0].clone());
                 }
                 Subject::Remote(link) => {
-                    remote.insert(link.0.clone());
+                    remote.insert(link.0.to_string());
                 }
                 Subject::Synced(id) => {
                     rows.insert(id.0);
@@ -1595,7 +1595,7 @@ impl Run {
             for id in frozen {
                 rows.extend(self.synced_subtree(SyncedId(id)).iter().map(|row| row.0));
                 if let Some(row) = self.world.synced.get(&id) {
-                    remote.insert(row.remote.0.clone());
+                    remote.insert(row.remote.0.to_string());
                 }
                 remote.extend(paired_link(SyncedId(id)));
                 if let Some(entry) = pairing.local_entry(SyncedId(id)) {

@@ -27,7 +27,7 @@ fn local_record() -> LocalRootRecord {
 fn remote_record() -> RemoteRootRecord {
     RemoteRootRecord {
         volume: VolumeId("V".to_owned()),
-        link: LinkId("ROOT".to_owned()),
+        link: LinkId("ROOT".into()),
     }
 }
 
@@ -41,7 +41,7 @@ fn healthy_local() -> LocalRootState {
 fn healthy_remote() -> RemoteRootObservation {
     RemoteRootObservation {
         volume: VolumeId("V".to_owned()),
-        link: LinkId("ROOT".to_owned()),
+        link: LinkId("ROOT".into()),
         status: RemoteRootStatus::Active,
     }
 }
@@ -187,7 +187,7 @@ fn a_changed_remote_root_stops_everything() {
     let cases = [
         (
             RemoteRootObservation {
-                link: LinkId("OTHER".to_owned()),
+                link: LinkId("OTHER".into()),
                 ..healthy_remote()
             },
             RootProblem::RemoteRootChanged,

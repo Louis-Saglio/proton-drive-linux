@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 # Serveur HTTP synchrone minimal : un thread, pas de runtime, suffisant pour un faux serveur.
 tiny_http = "0.12"
+# `TCP_NODELAY` on the listening socket, which `tiny_http` cannot set (see `listen`): without
+# it, every response of more than 1 KiB waits 40 ms. Same version and feature as pdrive's.
+rustix = { version = "1", features = ["net"] }
 # Corps JSON des requêtes et des réponses.
 serde_json = "1"
 # La fabrique de comptes de test génère clés, jetons et signatures directement avec la crypto de

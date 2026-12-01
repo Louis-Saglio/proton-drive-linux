@@ -20,7 +20,7 @@
 //! with no event, every event twice, the events of a page in reverse order, a cursor refused
 //! with 2061, a stream no longer accessible (2501), and raw events (unknown type, no link).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -72,6 +72,8 @@ pub(crate) enum Service {
 
 /// What the stream of the volume holds, and how it misbehaves.
 pub(crate) struct Journal {
+    /// Each link as the stream last described it.
+    seen: HashMap<String, Seen>,
     entries: Vec<Entry>,
     /// Entries before this index are forgotten: a cursor among them gets `Refresh`.
     first_kept: usize,
@@ -92,8 +94,6 @@ struct Seen {
     draft: bool,
 }
 
-pub(crate) struct Snapshot(Vec<(String, Seen)>);
-
 fn seen(link: &FakeLink) -> Seen {
     let revision = link
         .file
@@ -109,19 +109,33 @@ fn seen(link: &FakeLink) -> Seen {
     }
 }
 
-pub(crate) fn snapshot(drive: Option<&FakeDrive>) -> Snapshot {
-    Snapshot(drive.map_or_else(Vec::new, |drive| {
-        drive
-            .links
-            .iter()
-            .map(|link| (link.link_id.clone(), seen(link)))
-            .collect()
-    }))
+/// Whether `link` is still what `old` saw, compared without copying anything: the Drive is
+/// compared after every write, and a tree of 50 000 links must not be copied each time
+/// (ticket 022).
+fn unchanged(old: &Seen, link: &FakeLink) -> bool {
+    let revision = link
+        .file
+        .as_ref()
+        .and_then(|file| file.active_revision.as_ref())
+        .map(|revision| revision.revision_id.as_str());
+    old.state == link.state
+        && old.parent.as_deref() == link.parent_link_id.as_deref()
+        && old.name_hash.as_deref() == link.name_hash.as_deref()
+        && old.revision.as_deref() == revision
+        && old.draft == (link.state == 0 || (link.file.is_some() && revision.is_none()))
 }
 
 impl Journal {
-    pub(crate) fn new() -> Self {
+    /// The stream of `drive` as it is now: its links are the starting point, not events.
+    pub(crate) fn new(drive: Option<&FakeDrive>) -> Self {
         let mut journal = Self {
+            seen: drive.map_or_else(HashMap::new, |drive| {
+                drive
+                    .links
+                    .iter()
+                    .map(|link| (link.link_id.clone(), seen(link)))
+                    .collect()
+            }),
             entries: Vec::new(),
             first_kept: 0,
             next_serial: 0,
@@ -155,19 +169,18 @@ impl Journal {
         self.first_kept = self.entries.len().saturating_sub(1);
     }
 
-    /// The events that turn `before` into what `drive` is now.
-    pub(crate) fn record(&mut self, before: &Snapshot, drive: Option<&FakeDrive>) {
-        let before: HashMap<&str, &Seen> = before
-            .0
-            .iter()
-            .map(|(id, seen)| (id.as_str(), seen))
-            .collect();
+    /// The events that turn the Drive as last recorded into what `drive` is now. Called after
+    /// anything that may have changed it.
+    pub(crate) fn record(&mut self, drive: Option<&FakeDrive>) {
+        let links = drive.map_or(&[][..], |drive| drive.links.as_slice());
         let mut events = Vec::new();
-        let mut present: Vec<&str> = Vec::new();
-        for link in drive.map_or(&[][..], |drive| drive.links.as_slice()) {
-            present.push(&link.link_id);
+        for link in links {
+            let old = self.seen.get(&link.link_id);
+            if old.is_some_and(|old| unchanged(old, link)) {
+                continue;
+            }
             let now = seen(link);
-            let kind = match before.get(link.link_id.as_str()) {
+            let kind = match old {
                 _ if now.draft => None,
                 None => (now.state == 1).then_some(1),
                 Some(old) if old.draft => (now.state == 1).then_some(1),
@@ -185,15 +198,26 @@ impl Journal {
                     trashed: link.state == 2,
                 });
             }
+            self.seen.insert(link.link_id.clone(), now);
         }
-        for (id, old) in &before {
-            if !old.draft && !present.contains(id) {
-                events.push(FakeEvent {
-                    kind: 0,
-                    link_id: Some((*id).to_owned()),
-                    parent_link_id: None,
-                    trashed: false,
-                });
+        // Links deleted for good: rare, so only then is the whole Drive looked up.
+        if self.seen.len() > links.len() {
+            let present: HashSet<&str> = links.iter().map(|link| link.link_id.as_str()).collect();
+            let gone: Vec<String> = self
+                .seen
+                .keys()
+                .filter(|id| !present.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for id in gone {
+                if self.seen.remove(&id).is_some_and(|old| !old.draft) {
+                    events.push(FakeEvent {
+                        kind: 0,
+                        link_id: Some(id),
+                        parent_link_id: None,
+                        trashed: false,
+                    });
+                }
             }
         }
         for event in events {

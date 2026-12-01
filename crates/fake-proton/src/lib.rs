@@ -199,6 +199,9 @@ struct State {
     /// Keep only the hash of uploaded blocks, not their bytes: for the memory measure of an
     /// upload, which must not count the fake's own copy of the file.
     discard_uploaded_content: bool,
+    /// Keep only the method and path of each request in the log: a sync of tens of thousands
+    /// of files sends hundreds of thousands of requests, whose bodies would weigh gigabytes.
+    log_paths_only: bool,
     /// The volume's event stream, derived from every change of the Drive.
     journal: events::Journal,
     /// `volumes/{id}/links` answers from this older Drive for so many more batches: a read that
@@ -261,10 +264,22 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+/// A server on `127.0.0.1:port` (0: any free port) whose connections send each write at once.
+/// `tiny_http` writes a response of more than 1 KiB in two writes; with Nagle's algorithm the
+/// second waits for the client's delayed acknowledgement of the first, 40 ms on Linux, which
+/// made a sync of a thousand files spend minutes waiting (ticket 022). Linux gives an accepted
+/// connection the `TCP_NODELAY` of its listening socket.
+fn listen(port: u16) -> Result<tiny_http::Server, StartError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .map_err(|error| StartError(error.to_string()))?;
+    rustix::net::sockopt::set_tcp_nodelay(&listener, true)
+        .map_err(|error| StartError(error.to_string()))?;
+    tiny_http::Server::from_listener(listener, None).map_err(|error| StartError(error.to_string()))
+}
+
 impl FakeProton {
     pub fn start(user: FakeUser) -> Result<Self, StartError> {
-        let server = tiny_http::Server::http("127.0.0.1:0")
-            .map_err(|error| StartError(error.to_string()))?;
+        let server = listen(0)?;
         let port = server
             .server_addr()
             .to_ip()
@@ -272,6 +287,7 @@ impl FakeProton {
             .ok_or_else(|| StartError("not listening on an IP address".to_owned()))?;
         let server = Arc::new(server);
         let base_url = format!("http://127.0.0.1:{port}/");
+        let journal = events::Journal::new(user.drive.as_ref());
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 user,
@@ -292,7 +308,8 @@ impl FakeProton {
                 change_before: Vec::new(),
                 upload_tokens: HashMap::new(),
                 discard_uploaded_content: false,
-                journal: events::Journal::new(),
+                log_paths_only: false,
+                journal,
                 stale_links: None,
             }),
             hook: Mutex::new(None),
@@ -337,10 +354,7 @@ impl FakeProton {
         if self.server.is_some() {
             return Ok(());
         }
-        let server = Arc::new(
-            tiny_http::Server::http(("127.0.0.1", self.port))
-                .map_err(|error| StartError(error.to_string()))?,
-        );
+        let server = Arc::new(listen(self.port)?);
         self.worker = Some(serve(&server, &self.shared));
         self.server = Some(server);
         Ok(())
@@ -518,6 +532,12 @@ impl FakeProton {
         self.shared.state().discard_uploaded_content = true;
     }
 
+    /// From now on, logs only the method and path of each request ([`FakeProton::requests`]
+    /// gives them with no header and no body): for the syncs of tens of thousands of files.
+    pub fn log_paths_only(&self) {
+        self.shared.state().log_paths_only = true;
+    }
+
     /// Expires every token handed out so far just before the `fetch`-th block fetch from now
     /// (1: the next one) is answered: a download that runs past the tokens' 30 minutes.
     pub fn expire_block_urls_at_fetch(&self, fetch: u64) {
@@ -554,12 +574,11 @@ impl FakeProton {
     /// a signature, a revision, as the server (or someone else) might.
     pub fn change_drive(&self, change: impl FnOnce(&mut FakeDrive)) {
         let mut state = self.shared.state();
-        let before = events::snapshot(state.user.drive.as_ref());
         if let Some(drive) = state.user.drive.as_mut() {
             change(drive);
         }
         let State { journal, user, .. } = &mut *state;
-        journal.record(&before, user.drive.as_ref());
+        journal.record(user.drive.as_ref());
     }
 
     /// Events per page of `events/{id}` from now on.
@@ -714,7 +733,14 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
     };
     let fault = {
         let mut state = shared.state();
-        if state.discard_uploaded_content && recorded.path == upload::UPLOAD_PATH {
+        if state.log_paths_only {
+            state.log.push(RecordedRequest {
+                method: recorded.method.clone(),
+                path: recorded.path.clone(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        } else if state.discard_uploaded_content && recorded.path == upload::UPLOAD_PATH {
             state.log.push(RecordedRequest {
                 body: Vec::new(),
                 ..recorded.clone()
@@ -728,12 +754,11 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
             .position(|(matches, _)| matches(&recorded))
         {
             let (_, change) = state.change_before.remove(position);
-            let before = events::snapshot(state.user.drive.as_ref());
             if let Some(drive) = state.user.drive.as_mut() {
                 change(drive);
             }
             let State { journal, user, .. } = &mut *state;
-            journal.record(&before, user.drive.as_ref());
+            journal.record(user.drive.as_ref());
         }
         let persistent = state
             .persistent_faults
@@ -832,12 +857,34 @@ fn is_well_formed_app_version(value: &str) -> bool {
     name_ok && semver_ok && matches!(channel, "stable" | "beta" | "alpha")
 }
 
+/// Whether `request` is one the fake answers without touching any link: reads, and the routes
+/// that only fill a draft's blocks.
+fn leaves_links_alone(request: &RecordedRequest) -> bool {
+    let path = request.path.split('?').next().unwrap_or_default();
+    let segments: Vec<&str> = path.split('/').collect();
+    match request.method.as_str() {
+        "GET" => true,
+        "POST" => {
+            path == "drive/blocks"
+                || path == upload::UPLOAD_PATH
+                // The batch read of links by ID.
+                || matches!(segments.as_slice(), ["drive", "v2", "volumes", _, "links"])
+        }
+        _ => false,
+    }
+}
+
 /// [`route`], and the events of whatever it changed.
 fn route_recorded(state: &mut State, request: &RecordedRequest) -> Reply {
-    let before = events::snapshot(state.user.drive.as_ref());
+    // Comparing the whole Drive before and after every request made a tree of 50 000 links
+    // quadratic to serve (ticket 022); a request that cannot change a link skips it, unless a
+    // test changes the Drive at a block fetch.
+    if leaves_links_alone(request) && state.change_at_fetch.is_none() {
+        return route(state, request);
+    }
     let reply = route(state, request);
     let State { journal, user, .. } = state;
-    journal.record(&before, user.drive.as_ref());
+    journal.record(user.drive.as_ref());
     reply
 }
 

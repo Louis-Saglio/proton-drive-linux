@@ -964,7 +964,7 @@ impl Control {
             }
             Err(error) => return Ended::Unreachable(error.to_string()),
         };
-        if root.node().link_id.as_str() != self.settings.remote_root.link.0 {
+        if root.node().link_id.as_str() != &*self.settings.remote_root.link.0 {
             return Ended::Attention(
                 root_problem_message(
                     pdrive_engine::guards::RootProblem::RemoteRootChanged,

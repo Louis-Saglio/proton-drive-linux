@@ -231,7 +231,7 @@ impl World {
                 id: SyncedId(id),
                 parent,
                 name: name(&leaf),
-                remote: LinkId(link),
+                remote: LinkId(link.into()),
                 kind: SyncedKind::Folder { local: identity },
             },
         );
@@ -281,14 +281,14 @@ impl World {
                 id: SyncedId(id),
                 parent,
                 name: name(&leaf),
-                remote: LinkId(link),
+                remote: LinkId(link.into()),
                 kind: SyncedKind::File(SyncedFile {
                     local: LocalFileBinding::Bound(LocalFileState {
                         identity,
                         signature,
                     }),
                     sha1: digest(content),
-                    revision: RevisionId(revision),
+                    revision: RevisionId(revision.into()),
                 }),
             },
         );
@@ -649,7 +649,7 @@ impl World {
         let known: HashSet<String> = self
             .synced
             .values()
-            .map(|row| row.remote.0.clone())
+            .map(|row| row.remote.0.to_string())
             .collect();
         for gone in self.remote_subtree(&link) {
             let entry = self.remote.remove(&gone).unwrap();
@@ -766,7 +766,7 @@ impl World {
             }
             Excludable::RemoteOnly { link } => link,
         };
-        self.excluded.insert(link.0);
+        self.excluded.insert(link.0.to_string());
         Ok(())
     }
 
@@ -880,8 +880,8 @@ impl World {
             .iter()
             .filter(|(link, _)| !self.hidden.contains(link))
             .map(|(link, entry)| RemoteNode {
-                link: LinkId(link.clone()),
-                parent: LinkId(entry.parent.clone()),
+                link: LinkId(link.clone().into()),
+                parent: LinkId(entry.parent.clone().into()),
                 name: match &entry.name {
                     RemoteNameState::Valid(name) | RemoteNameState::Raw(name) => {
                         RemoteName::from_decrypted(name.clone())
@@ -895,7 +895,7 @@ impl World {
                         revision,
                         sha1_known,
                     } => RemoteKind::File(RemoteFile {
-                        revision: RevisionId(revision.clone()),
+                        revision: RevisionId(revision.clone().into()),
                         sha1: sha1_known.then(|| digest(content)),
                     }),
                 },
@@ -904,13 +904,13 @@ impl World {
         let gone = self
             .gone
             .iter()
-            .map(|(link, gone)| (LinkId(link.clone()), *gone))
+            .map(|(link, gone)| (LinkId(link.clone().into()), *gone))
             .collect();
-        RemoteObservation::new(LinkId(ROOT.to_owned()), nodes, gone).unwrap()
+        RemoteObservation::new(LinkId(ROOT.into()), nodes, gone).unwrap()
     }
 
     pub fn exclusions(&self) -> Exclusions {
-        Exclusions::new(self.excluded.iter().map(|link| LinkId(link.clone())))
+        Exclusions::new(self.excluded.iter().map(|link| LinkId(link.clone().into())))
     }
 
     pub fn plan(&self) -> Plan {
@@ -1182,7 +1182,7 @@ impl World {
     ) -> Effect {
         {
             let resolve_folder = |reference: &RemoteFolderRef| match reference {
-                RemoteFolderRef::Link(link) => link.0.clone(),
+                RemoteFolderRef::Link(link) => link.0.to_string(),
                 RemoteFolderRef::CreatedBy(id) => links[id].clone(),
             };
             let resolve_parent = |reference: &SyncedParentRef| match reference {
@@ -1266,11 +1266,11 @@ impl World {
                             id: SyncedId(id),
                             parent,
                             name: place.name.clone(),
-                            remote: LinkId(link.clone()),
+                            remote: LinkId(link.clone().into()),
                             kind: SyncedKind::File(SyncedFile {
                                 local: LocalFileBinding::Bound(*expected),
                                 sha1: digest(&content),
-                                revision: RevisionId(revision),
+                                revision: RevisionId(revision.into()),
                             }),
                         },
                     );
@@ -1290,14 +1290,14 @@ impl World {
                         panic!("not a local file")
                     };
                     let revision = format!("R{}", self.next());
-                    let entry = self.remote.get_mut(&link.0).expect("remote file exists");
+                    let entry = self.remote.get_mut(&*link.0).expect("remote file exists");
                     let RemoteContent::File {
                         revision: current, ..
                     } = &entry.content
                     else {
                         panic!("not a remote file")
                     };
-                    assert_eq!(*current, expected_revision.0, "revision of {}", link.0);
+                    assert_eq!(*current, &*expected_revision.0, "revision of {}", link.0);
                     if let RemoteContent::File { content, .. } = &entry.content {
                         self.remote_history.push(content.clone());
                     }
@@ -1310,7 +1310,7 @@ impl World {
                     row.kind = SyncedKind::File(SyncedFile {
                         local: LocalFileBinding::Bound(*expected),
                         sha1: digest(&content),
-                        revision: RevisionId(revision),
+                        revision: RevisionId(revision.into()),
                     });
                 }
                 Action::Download {
@@ -1326,11 +1326,11 @@ impl World {
                         content,
                         revision: current,
                         ..
-                    } = self.remote[&link.0].content.clone()
+                    } = self.remote[&*link.0].content.clone()
                     else {
                         panic!("not a remote file")
                     };
-                    assert_eq!(current, revision.0);
+                    assert_eq!(current, &*revision.0);
                     let identity = self.identity();
                     let signature = self.signature(&content);
                     self.local.insert(
@@ -1383,11 +1383,11 @@ impl World {
                         content,
                         revision: current,
                         ..
-                    } = self.remote[&link.0].content.clone()
+                    } = self.remote[&*link.0].content.clone()
                     else {
                         panic!("not a remote file")
                     };
-                    assert_eq!(current, revision.0);
+                    assert_eq!(current, &*revision.0);
                     let identity = self.identity();
                     let signature = self.signature(&content);
                     self.local.insert(
@@ -1481,7 +1481,7 @@ impl World {
                             id: SyncedId(id),
                             parent,
                             name: place.name.clone(),
-                            remote: LinkId(link.clone()),
+                            remote: LinkId(link.clone().into()),
                             kind: SyncedKind::Folder { local: *identity },
                         },
                     );
@@ -1514,7 +1514,7 @@ impl World {
                     to,
                     completes,
                 } => {
-                    let entry = &self.remote[&link.0];
+                    let entry = &self.remote[&*link.0];
                     assert_eq!(
                         entry.parent,
                         resolve_folder(&from.parent),
@@ -1537,7 +1537,7 @@ impl World {
                         "{} moved under itself",
                         link.0
                     );
-                    let entry = self.remote.get_mut(&link.0).unwrap();
+                    let entry = self.remote.get_mut(&*link.0).unwrap();
                     entry.parent = parent;
                     entry.name = RemoteNameState::Valid(to.name.as_str().to_owned());
                     if let pdrive_engine::Completion::Records(place) = completes {
@@ -1580,12 +1580,12 @@ impl World {
                     forgets,
                     ..
                 } => {
-                    let entry = &self.remote[&link.0];
+                    let entry = &self.remote[&*link.0];
                     assert_eq!(entry.parent, resolve_folder(&expected.parent));
                     if let (Some(expected_revision), RemoteContent::File { revision, .. }) =
                         (expected_revision, &entry.content)
                     {
-                        assert_eq!(*revision, expected_revision.0);
+                        assert_eq!(*revision, &*expected_revision.0);
                     }
                     for gone in self.remote_subtree(&link.0) {
                         let entry = self.remote.remove(&gone).unwrap();

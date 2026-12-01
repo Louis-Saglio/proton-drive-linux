@@ -612,7 +612,7 @@ fn the_memory_drive_and_link_ids_are_valid_for_the_database() {
     // The memory drive's identifiers go through the same validation as Proton's.
     let mut drive = MemoryDrive::new();
     let link = drive.create_folder_at(&["a"]).unwrap();
-    assert!(pdrive_proton::ids::LinkId::new(link.0.clone()).is_ok());
-    assert!(pdrive_proton::ids::LinkId::new(drive.root().0.clone()).is_ok());
+    assert!(pdrive_proton::ids::LinkId::new(link.0.to_string()).is_ok());
+    assert!(pdrive_proton::ids::LinkId::new(drive.root().0.to_string()).is_ok());
     let _: LinkId = link;
 }
