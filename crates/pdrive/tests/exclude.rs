@@ -579,6 +579,94 @@ fn a_file_moved_into_an_excluded_folder_elsewhere_leaves_the_disk_and_stays_in_p
     assert_eq!(world.local_tree(), world.remote_tree());
 }
 
+/// A trash that moves the folder, then fails (an `fsync` after the rename): the folder is gone
+/// from the disk all the same. Giving up would keep its rows, and the next run would read their
+/// absence as a local deletion and trash the folder in Proton Drive.
+#[test]
+fn a_trash_that_fails_after_its_move_still_completes_the_exclusion() {
+    let mut world = base();
+    world.local.fail_after_next_trash();
+    let added = world.exclude("docs", &mut Uninterrupted).unwrap();
+    assert_eq!(
+        added,
+        Added::Excluded {
+            path: path("docs"),
+            trashed_as: None,
+        }
+    );
+    assert_eq!(world.listed(), ["docs"]);
+    assert_eq!(world.local_tree(), only(&[("b.txt", Some("b1"))]));
+    assert_eq!(world.db().load_synced().unwrap().len(), 1);
+    let (outcome, _) = world.run();
+    assert_eq!(outcome, Outcome::UpToDate);
+    world.assert_nothing_trashed_remotely();
+    assert!(world.remote_tree().contains_key("docs/sub/c.txt"));
+}
+
+#[test]
+fn a_trash_that_fails_after_its_move_at_startup_still_completes_the_exclusion() {
+    let mut world = base();
+    assert!(matches!(
+        world.exclude("docs", &mut StopAt(Boundary::BeforeEffect)),
+        Err(AddError::Interrupted)
+    ));
+    world.local.fail_after_next_trash();
+    let (outcome, reports) = world.run();
+    assert_eq!(outcome, Outcome::UpToDate, "{reports:?}");
+    assert!(
+        reports.iter().any(|report| matches!(
+            report,
+            Report::Done(Effect::Excluded {
+                trashed_as: None,
+                ..
+            })
+        )),
+        "{reports:?}"
+    );
+    assert_eq!(world.listed(), ["docs"]);
+    assert_eq!(world.db().load_synced().unwrap().len(), 1);
+    world.settle();
+    world.assert_nothing_trashed_remotely();
+    assert!(world.remote_tree().contains_key("docs/sub/c.txt"));
+}
+
+/// `pdrive exclude add` in the daemon, whose trash failed and whose folder could not be looked at
+/// again, leaves the exclusion halfway after the daemon's startup recovery: the next run settles
+/// it before it plans anything, and never reads the folder gone from the disk as a deletion to
+/// carry to Proton Drive (even with deletions confirmed).
+#[test]
+fn a_run_settles_an_exclusion_left_halfway_before_it_plans_anything() {
+    let mut world = base();
+    // In the trash, the rows kept, the exclusion `removing_local`: what a trash that moved the
+    // folder, then failed, leaves when the folder cannot be scanned again.
+    assert!(matches!(
+        world.exclude("docs", &mut StopAt(Boundary::AfterEffect)),
+        Err(AddError::Interrupted)
+    ));
+    let mut db = world.db();
+    let mut reports = Vec::new();
+    let outcome = sync_once(
+        &mut db,
+        &world.settings,
+        &mut world.local,
+        &mut world.remote,
+        SyncOptions::once(DeletionAllowance::Confirmed),
+        // The startup's recovery was done before the exclusion: nothing left for this run.
+        &pdrive::sync::Recovery::default(),
+        &mut FixedClock,
+        &mut Uninterrupted,
+        &mut |report| reports.push(report),
+    )
+    .unwrap();
+    drop(db);
+
+    assert_eq!(outcome, Outcome::UpToDate, "{reports:?}");
+    world.assert_nothing_trashed_remotely();
+    assert!(world.remote_tree().contains_key("docs/sub/c.txt"));
+    assert_eq!(world.listed(), ["docs"]);
+    assert_eq!(world.db().load_synced().unwrap().len(), 1);
+}
+
 #[test]
 fn reset_keeps_the_exclusions() {
     let mut world = base();

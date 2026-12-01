@@ -31,8 +31,8 @@ pub struct UnixSeconds(pub i64);
 
 impl UnixSeconds {
     #[must_use]
-    pub fn plus(self, seconds: i64) -> Self {
-        Self(self.0.saturating_add(seconds))
+    pub fn plus(self, delay: DelaySeconds) -> Self {
+        Self(self.0.saturating_add(delay.0))
     }
 }
 
@@ -96,12 +96,12 @@ pub struct MirrorNode {
 pub const LISTING_PENDING: &str = "its content is still being read from Proton Drive";
 
 /// Seconds at least between the two reads that confirm an absence (note 10 § 10.8, point 2).
-pub const ABSENCE_INTERVAL_SECONDS: i64 = 30;
+pub const ABSENCE_INTERVAL_SECONDS: DelaySeconds = DelaySeconds(30);
 
 /// How long a node is read again when what the server says contradicts the event that marked
 /// it (announced but absent, still a draft, an older revision, parent not readable): a read that
 /// lags behind the write (note 10 § 8.2, I6). Then the mark is given up.
-pub const PATIENCE_SECONDS: i64 = 15 * 60;
+pub const PATIENCE_SECONDS: DelaySeconds = DelaySeconds(15 * 60);
 
 /// Deepest chain of parents followed to place a node; beyond, it is not placed (read again).
 pub const MAX_DEPTH: usize = 64;
@@ -182,7 +182,8 @@ pub fn mark(
     now: UnixSeconds,
     read_after: UnixSeconds,
 ) -> DirtyLine {
-    match existing {
+    // Another link's line says nothing of this one: merging would mark the wrong link.
+    match existing.filter(|previous| previous.link == *link) {
         None => DirtyLine {
             link: link.clone(),
             reason,
@@ -466,15 +467,15 @@ pub enum Decision {
 }
 
 /// Delay before reading again a node whose read contradicts its mark: 30 s, then doubled.
-fn patience_delay(attempts: u32) -> i64 {
-    30_i64.saturating_mul(1_i64 << attempts.min(5))
+fn patience_delay(attempts: u32) -> DelaySeconds {
+    DelaySeconds(30_i64.saturating_mul(1_i64 << attempts.min(5)))
 }
 
 /// Delay before reading again a node waiting for its ancestors: at once the first times (they
 /// are read in the same round), then as [`patience_delay`].
-fn ancestors_delay(attempts: u32) -> i64 {
+fn ancestors_delay(attempts: u32) -> DelaySeconds {
     if attempts < 3 {
-        0
+        DelaySeconds(0)
     } else {
         patience_delay(attempts - 3)
     }
@@ -498,7 +499,7 @@ pub fn decide(
             MirrorPresence::Active | MirrorPresence::Pending
         )
     });
-    let patient = now.0.saturating_sub(line.first_seen.0) < PATIENCE_SECONDS;
+    let patient = now.0.saturating_sub(line.first_seen.0) < PATIENCE_SECONDS.0;
     let retry = || {
         if patient {
             Decision::Retry {
@@ -514,7 +515,7 @@ pub fn decide(
                 None => Decision::AbsentOnce {
                     at: now.plus(ABSENCE_INTERVAL_SECONDS),
                 },
-                Some(since) if now.0.saturating_sub(since.0) >= ABSENCE_INTERVAL_SECONDS => {
+                Some(since) if now.0.saturating_sub(since.0) >= ABSENCE_INTERVAL_SECONDS.0 => {
                     Decision::Gone(RemoteGone::ConfirmedAbsent)
                 }
                 Some(since) => Decision::Retry {

@@ -205,9 +205,9 @@ fn unauthorized_right_after_a_refresh_expires_the_session() {
         status: 401,
         retry_after: None,
     };
-    fake.push_fault(unauthorized());
-    fake.push_fault(Fault::Delay(Duration::ZERO));
-    fake.push_fault(unauthorized());
+    fake.push_fault(unauthorized()).unwrap();
+    fake.push_fault(Fault::Delay(Duration::ZERO)).unwrap();
+    fake.push_fault(unauthorized()).unwrap();
 
     let error = fetch_user_info(&client).unwrap_err();
 

@@ -52,13 +52,18 @@ impl FakeLogin {
             key_salt: *b"fake-key-salt-16",
         }
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("cannot derive the key passphrase")]
+pub struct KeyPassphraseError(#[from] proton_srp::MailboxHashError);
+
+impl FakeLogin {
     /// The key passphrase this login derives, which must lock the account's user keys: the last
     /// 31 characters of bcrypt of the key password ([V] note 04 § 5.3).
-    pub fn key_passphrase(&self) -> Result<Vec<u8>, String> {
+    pub fn key_passphrase(&self) -> Result<Vec<u8>, KeyPassphraseError> {
         let password = self.second_password.as_ref().unwrap_or(&self.password);
-        let hash = proton_srp::mailbox_password_hash(password, &self.key_salt)
-            .map_err(|error| error.to_string())?;
+        let hash = proton_srp::mailbox_password_hash(password, &self.key_salt)?;
         Ok(hash.hashed_password().to_vec())
     }
 }
@@ -102,20 +107,28 @@ pub(crate) struct LoginState {
     faults: Faults,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum NewLoginStateError {
+    #[error("cannot make the password's SRP verifier")]
+    Verifier(#[source] proton_srp::SRPError),
+    #[error("the server side of SRP refuses the password's verifier")]
+    ServerVerifier(#[source] proton_srp::SRPError),
+}
+
 impl LoginState {
-    pub(crate) fn new(login: FakeLogin) -> Result<Self, String> {
+    pub(crate) fn new(login: FakeLogin) -> Result<Self, NewLoginStateError> {
         let verifier: proton_srp::SRPVerifierB64 = proton_srp::SRPAuth::generate_verifier(
             &proton_srp::RPGPVerifier::default(),
             &login.password,
             None,
             SIGNED_MODULUS,
         )
-        .map_err(|error| error.to_string())?
+        .map_err(NewLoginStateError::Verifier)?
         .into();
         Ok(Self {
             srp_salt: verifier.salt.clone(),
             verifier: proton_srp::ServerClientVerifier::try_from(&verifier)
-                .map_err(|error| error.to_string())?,
+                .map_err(NewLoginStateError::ServerVerifier)?,
             login,
             exchanges: HashMap::new(),
             faults: Faults::default(),

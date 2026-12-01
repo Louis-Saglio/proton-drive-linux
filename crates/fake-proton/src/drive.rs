@@ -6,6 +6,7 @@
 //! never a plaintext. The builder alone holds the unlocked keys, while it makes the tree.
 
 use std::collections::HashMap;
+use std::string::FromUtf8Error;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -18,7 +19,12 @@ use proton_rpgp::{
 };
 use sha2::Digest as _;
 
-use crate::keys::{KeyFactoryError, KeyMaterial, generate_drive_key, lock, random_token};
+use crate::keys::{GenerateKeyError, KeyMaterial, LockError, generate_key, lock, random_token};
+
+/// The user ID of node and share keys as both SDKs make them: `Drive key <no-reply@proton.me>`
+/// (`CS/Cryptography/CryptoGenerator.cs:23-26`).
+const DRIVE_KEY_NAME: &str = "Drive key";
+const DRIVE_KEY_EMAIL: &str = "no-reply@proton.me";
 
 /// The `ShareDto` of `drive/v2/shares/my-files`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +58,10 @@ pub struct FakeBlock {
     /// Base64 of the SHA-256 of `data` as uploaded: [V] computed by the server at upload
     /// (`driveTypes.ts:5250-5253`), so it does not follow a later alteration of `data`.
     pub hash: String,
+    /// Length of `data` as uploaded, kept when the fake discards the content
+    /// ([`crate::FakeProton::discard_uploaded_content`]): a revision's encrypted size is the sum
+    /// of its blocks'.
+    pub size: u64,
     /// `EncSignature` as the uploader announced it (deprecated, note 03 § 4.3); `None` for the
     /// files the builder makes.
     pub enc_signature: Option<String>,
@@ -77,8 +87,6 @@ pub struct FakeDraft {
     pub requested: Vec<RequestedBlock>,
     /// Uploaded so far, by index.
     pub blocks: Vec<FakeBlock>,
-    /// Encrypted bytes received, kept even when the content itself is discarded.
-    pub encrypted_size: u64,
 }
 
 impl FakeDraft {
@@ -92,7 +100,6 @@ impl FakeDraft {
             verification_code: crate::upload::random_code(),
             requested: Vec::new(),
             blocks: Vec::new(),
-            encrypted_size: 0,
         }
     }
 }
@@ -324,12 +331,14 @@ pub struct DriveBuilder {
     serial: u64,
 }
 
-fn text(bytes: Vec<u8>) -> Result<String, KeyFactoryError> {
-    String::from_utf8(bytes).map_err(|error| KeyFactoryError(error.to_string()))
-}
-
-fn failed(error: impl std::fmt::Display) -> KeyFactoryError {
-    KeyFactoryError(error.to_string())
+#[derive(Debug, thiserror::Error)]
+pub enum EncryptWithDetachedSignatureError {
+    #[error("cannot encrypt")]
+    Encryption(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot sign")]
+    Signature(#[source] Box<proton_rpgp::Error>),
+    #[error("an armored message or signature is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
 }
 
 /// P5 of note 02: encrypted to `to`, with a detached signature by `signer` over the plaintext.
@@ -337,55 +346,69 @@ fn encrypt_with_detached_signature(
     data: &[u8],
     to: &PrivateKey,
     signer: &PrivateKey,
-) -> Result<(String, String), KeyFactoryError> {
+) -> Result<(String, String), EncryptWithDetachedSignatureError> {
     let message = Encryptor::new(DEFAULT_PROFILE.clone())
         .with_encryption_key(to.as_public_key())
         .encrypt_raw(data, DataEncoding::Armored)
-        .map_err(failed)?;
+        .map_err(|error| EncryptWithDetachedSignatureError::Encryption(Box::new(error)))?;
     let signature = Signer::new(DEFAULT_PROFILE.clone())
         .with_signing_key(signer)
         .sign_detached(data, DataEncoding::Armored)
-        .map_err(failed)?;
-    Ok((text(message)?, text(signature)?))
+        .map_err(|error| EncryptWithDetachedSignatureError::Signature(Box::new(error)))?;
+    Ok((
+        String::from_utf8(message).map_err(EncryptWithDetachedSignatureError::NotUtf8)?,
+        String::from_utf8(signature).map_err(EncryptWithDetachedSignatureError::NotUtf8)?,
+    ))
 }
 
-/// P4 of note 02: encrypted to `to`, signed inside by `signer`, optionally compressed.
+/// Whether a message is compressed before it is encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    Compressed,
+    Plain,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EncryptSignedError {
+    #[error("cannot encrypt and sign")]
+    Encryption(#[source] Box<proton_rpgp::Error>),
+    #[error("the armored message is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+}
+
+/// P4 of note 02: encrypted to `to`, signed inside by `signer`.
 fn encrypt_signed(
     data: &[u8],
     to: &PrivateKey,
     signer: &PrivateKey,
-    compress: bool,
-) -> Result<String, KeyFactoryError> {
+    compression: Compression,
+) -> Result<String, EncryptSignedError> {
     let encryptor = Encryptor::new(DEFAULT_PROFILE.clone())
         .with_encryption_key(to.as_public_key())
         .with_signing_key(signer);
-    let encryptor = if compress {
-        encryptor.compress()
-    } else {
-        encryptor
+    let encryptor = match compression {
+        Compression::Compressed => encryptor.compress(),
+        Compression::Plain => encryptor,
     };
-    text(
-        encryptor
-            .encrypt_raw(data, DataEncoding::Armored)
-            .map_err(failed)?,
-    )
+    let armored = encryptor
+        .encrypt_raw(data, DataEncoding::Armored)
+        .map_err(|error| EncryptSignedError::Encryption(Box::new(error)))?;
+    String::from_utf8(armored).map_err(EncryptSignedError::NotUtf8)
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("HMAC refuses the hash key: {0}")]
+pub struct NameHashError(hmac::digest::InvalidLength);
 
 /// `NameHash`: HMAC-SHA256 of the name under the parent's hash key, lowercase hexadecimal
 /// (note 02 § 7.2), computed here independently of pdrive.
-fn name_hash(hash_key: &[u8], name: &str) -> Result<String, KeyFactoryError> {
+fn name_hash(hash_key: &[u8], name: &str) -> Result<String, NameHashError> {
     let digest = hmac::Hmac::<sha2::Sha256>::new_from_slice(hash_key)
-        .map_err(failed)?
+        .map_err(NameHashError)?
         .chain_update(name.as_bytes())
         .finalize()
         .into_bytes();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        // Writing to a String cannot fail.
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(hex(&digest))
 }
 
 /// Whether a signature verifies with the key an official client would check it with.
@@ -427,15 +450,88 @@ pub struct InspectedNode {
     pub passphrase_session_key: Vec<u8>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SessionKeyError {
+    #[error("not an armored message")]
+    Message(#[source] Box<proton_rpgp::Error>),
+    #[error("the message has no key packets")]
+    KeyPackets(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot decrypt the message's session key")]
+    Decryption(#[source] Box<proton_rpgp::Error>),
+}
+
 /// The session key of an armored message, as bytes.
-fn session_key(armored: &str, key: &PrivateKey) -> Result<Vec<u8>, KeyFactoryError> {
-    let message = EncryptedMessage::from_armor(armored.as_bytes()).map_err(failed)?;
-    let key_packets = message.as_key_packets().map_err(failed)?;
+fn session_key(armored: &str, key: &PrivateKey) -> Result<Vec<u8>, SessionKeyError> {
+    let message = EncryptedMessage::from_armor(armored.as_bytes())
+        .map_err(|error| SessionKeyError::Message(Box::new(error)))?;
+    let key_packets = message
+        .as_key_packets()
+        .map_err(|error| SessionKeyError::KeyPackets(Box::new(error)))?;
     let session_key = Decryptor::new(DEFAULT_PROFILE.clone())
         .with_decryption_key(key)
         .decrypt_session_key(key_packets)
-        .map_err(failed)?;
+        .map_err(|error| SessionKeyError::Decryption(Box::new(error)))?;
     Ok(session_key.export_bytes().as_ref().to_vec())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InspectNodeError {
+    #[error("cannot decrypt the share passphrase with the address key")]
+    SharePassphrase(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot unlock the share key")]
+    ShareKey(#[source] Box<proton_rpgp::Error>),
+    #[error("no link {0}")]
+    NoLink(String),
+    #[error("the parents of {0} loop")]
+    ParentsLoop(String),
+    #[error("cannot decrypt the passphrase of {link_id}")]
+    Passphrase {
+        link_id: String,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("cannot unlock the node key of {link_id}")]
+    NodeKey {
+        link_id: String,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("cannot decrypt the name of {link_id}")]
+    Name {
+        link_id: String,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("the name of {link_id} is not UTF-8")]
+    NameNotUtf8 {
+        link_id: String,
+        #[source]
+        source: FromUtf8Error,
+    },
+    #[error("cannot compute the name hash of {link_id}")]
+    NameHash {
+        link_id: String,
+        #[source]
+        source: NameHashError,
+    },
+    #[error("cannot decrypt the hash key of {link_id}")]
+    HashKey {
+        link_id: String,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("cannot read the session key of the name of {link_id}")]
+    NameSessionKey {
+        link_id: String,
+        #[source]
+        source: SessionKeyError,
+    },
+    #[error("cannot read the session key of the passphrase of {link_id}")]
+    PassphraseSessionKey {
+        link_id: String,
+        #[source]
+        source: SessionKeyError,
+    },
 }
 
 /// Decrypts `link_id` and everything above it, from the share down, with nothing but the
@@ -445,7 +541,7 @@ pub fn inspect_node(
     drive: &FakeDrive,
     address_key: &KeyMaterial,
     link_id: &str,
-) -> Result<InspectedNode, KeyFactoryError> {
+) -> Result<InspectedNode, InspectNodeError> {
     let address = &address_key.0;
     let decrypt = |armored: &str, key: &PrivateKey, verifier: &PrivateKey| {
         Decryptor::new(DEFAULT_PROFILE.clone())
@@ -456,15 +552,17 @@ pub fn inspect_node(
                 let check = SignatureCheck::of(&decrypted.verification_result);
                 (decrypted.into_unverified_data(), check)
             })
-            .map_err(failed)
+            .map_err(Box::new)
     };
     let unlock = |armored: &str, passphrase: &[u8]| {
         LockedPrivateKey::import(armored.as_bytes(), DataEncoding::Armored)
             .and_then(|locked| locked.unlock(passphrase, KeyLock::Expected))
-            .map_err(failed)
+            .map_err(Box::new)
     };
-    let (share_passphrase, _) = decrypt(&drive.share.passphrase, address, address)?;
-    let share_key = unlock(&drive.share.key, &share_passphrase)?;
+    let (share_passphrase, _) = decrypt(&drive.share.passphrase, address, address)
+        .map_err(InspectNodeError::SharePassphrase)?;
+    let share_key =
+        unlock(&drive.share.key, &share_passphrase).map_err(InspectNodeError::ShareKey)?;
     let mut chain: Vec<&FakeLink> = Vec::new();
     let mut current = Some(link_id.to_owned());
     while let Some(id) = current.take() {
@@ -472,9 +570,9 @@ pub fn inspect_node(
             .links
             .iter()
             .find(|link| link.link_id == id)
-            .ok_or_else(|| KeyFactoryError(format!("no link {id}")))?;
+            .ok_or_else(|| InspectNodeError::NoLink(id.clone()))?;
         if chain.len() > drive.links.len() {
-            return Err(KeyFactoryError("the parents loop".to_owned()));
+            return Err(InspectNodeError::ParentsLoop(link_id.to_owned()));
         }
         chain.push(link);
         current.clone_from(&link.parent_link_id);
@@ -484,11 +582,15 @@ pub fn inspect_node(
     let mut parent_hash_key: Option<Vec<u8>> = None;
     let mut inspected = None;
     for link in chain {
+        let link_id = || link.link_id.clone();
         let passphrase = Decryptor::new(DEFAULT_PROFILE.clone())
             .with_decryption_key(&parent_key)
             .decrypt(link.node_passphrase.as_bytes(), DataEncoding::Armored)
             .map(proton_rpgp::DataVerificationResult::into_unverified_data)
-            .map_err(failed)?;
+            .map_err(|source| InspectNodeError::Passphrase {
+                link_id: link_id(),
+                source: Box::new(source),
+            })?;
         let passphrase_signature = SignatureCheck::of(
             &Verifier::new(DEFAULT_PROFILE.clone())
                 .with_verification_key(address.as_public_key())
@@ -498,24 +600,54 @@ pub fn inspect_node(
                     DataEncoding::Armored,
                 ),
         );
-        let node_key = unlock(&link.node_key, &passphrase)?;
-        let (name, name_signature) = decrypt(&link.name, &parent_key, address)?;
-        let name = String::from_utf8(name).map_err(failed)?;
+        let node_key =
+            unlock(&link.node_key, &passphrase).map_err(|source| InspectNodeError::NodeKey {
+                link_id: link_id(),
+                source,
+            })?;
+        let (name, name_signature) =
+            decrypt(&link.name, &parent_key, address).map_err(|source| InspectNodeError::Name {
+                link_id: link_id(),
+                source,
+            })?;
+        let name = String::from_utf8(name).map_err(|source| InspectNodeError::NameNotUtf8 {
+            link_id: link_id(),
+            source,
+        })?;
         let name_hash_matches = match (&parent_hash_key, &link.name_hash) {
-            (Some(hash_key), Some(stored)) => name_hash(hash_key, &name)? == *stored,
+            (Some(hash_key), Some(stored)) => {
+                name_hash(hash_key, &name).map_err(|source| InspectNodeError::NameHash {
+                    link_id: link_id(),
+                    source,
+                })? == *stored
+            }
             (None, None) => true,
             _ => false,
         };
         let (hash_key, hash_key_signature) = match &link.folder {
             Some(folder) => {
-                let (hash_key, check) = decrypt(&folder.node_hash_key, &node_key, &node_key)?;
+                let (hash_key, check) = decrypt(&folder.node_hash_key, &node_key, &node_key)
+                    .map_err(|source| InspectNodeError::HashKey {
+                        link_id: link_id(),
+                        source,
+                    })?;
                 (Some(hash_key), Some(check))
             }
             None => (None, None),
         };
         inspected = Some(InspectedNode {
-            name_session_key: session_key(&link.name, &parent_key)?,
-            passphrase_session_key: session_key(&link.node_passphrase, &parent_key)?,
+            name_session_key: session_key(&link.name, &parent_key).map_err(|source| {
+                InspectNodeError::NameSessionKey {
+                    link_id: link_id(),
+                    source,
+                }
+            })?,
+            passphrase_session_key: session_key(&link.node_passphrase, &parent_key).map_err(
+                |source| InspectNodeError::PassphraseSessionKey {
+                    link_id: link_id(),
+                    source,
+                },
+            )?,
             name,
             passphrase: passphrase.clone(),
             passphrase_signature,
@@ -527,7 +659,8 @@ pub fn inspect_node(
         parent_key = node_key;
         parent_hash_key = hash_key;
     }
-    inspected.ok_or_else(|| KeyFactoryError("empty chain".to_owned()))
+    // The chain ends with `link_id`'s own link, or the loop above already failed on it.
+    inspected.ok_or_else(|| InspectNodeError::NoLink(link_id.to_owned()))
 }
 
 /// What [`inspect_file`] found in a file's active revision, reading it the way the official
@@ -577,6 +710,48 @@ impl std::fmt::Debug for InspectedFile {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum InspectFileError {
+    #[error("cannot inspect the file's node")]
+    Node(#[from] InspectNodeError),
+    #[error("no link {0}")]
+    NoLink(String),
+    #[error("not a file")]
+    NotAFile,
+    #[error("the file has no active revision")]
+    NoActiveRevision,
+    #[error("cannot unlock the file's key")]
+    FileKey(#[source] Box<proton_rpgp::Error>),
+    #[error("the content key packet is not base64")]
+    ContentKeyPacketNotBase64(#[source] base64::DecodeError),
+    #[error("cannot decrypt the content's session key")]
+    ContentSessionKey(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot decrypt block {index}")]
+    Block {
+        index: u64,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("cannot decrypt the signature of block {index}")]
+    BlockSignature {
+        index: u64,
+        #[source]
+        source: Box<proton_rpgp::Error>,
+    },
+    #[error("the hash of block {index} is not base64")]
+    BlockHashNotBase64 {
+        index: u64,
+        #[source]
+        source: base64::DecodeError,
+    },
+    #[error("the revision has no extended attributes")]
+    NoExtendedAttributes,
+    #[error("cannot decrypt the extended attributes")]
+    ExtendedAttributes(#[source] Box<proton_rpgp::Error>),
+    #[error("the extended attributes are not JSON")]
+    ExtendedAttributesNotJson(#[source] serde_json::Error),
+}
+
 /// Decrypts the active revision of the file `link_id`, from the share down, with nothing but
 /// the address key and `proton_rpgp`: the independent check that a file a client uploaded is
 /// readable by the official clients (key, name, content key, blocks, signatures, attributes).
@@ -584,25 +759,22 @@ pub fn inspect_file(
     drive: &FakeDrive,
     address_key: &KeyMaterial,
     link_id: &str,
-) -> Result<InspectedFile, KeyFactoryError> {
+) -> Result<InspectedFile, InspectFileError> {
     let address = &address_key.0;
     let node = inspect_node(drive, address_key, link_id)?;
     let link = drive
         .links
         .iter()
         .find(|link| link.link_id == link_id)
-        .ok_or_else(|| KeyFactoryError(format!("no link {link_id}")))?;
-    let file = link
-        .file
-        .as_ref()
-        .ok_or_else(|| KeyFactoryError("not a file".to_owned()))?;
+        .ok_or_else(|| InspectFileError::NoLink(link_id.to_owned()))?;
+    let file = link.file.as_ref().ok_or(InspectFileError::NotAFile)?;
     let revision = file
         .active_revision
         .as_ref()
-        .ok_or_else(|| KeyFactoryError("no active revision".to_owned()))?;
+        .ok_or(InspectFileError::NoActiveRevision)?;
     let file_key = LockedPrivateKey::import(link.node_key.as_bytes(), DataEncoding::Armored)
         .and_then(|locked| locked.unlock(&node.passphrase, KeyLock::Expected))
-        .map_err(failed)?;
+        .map_err(|error| InspectFileError::FileKey(Box::new(error)))?;
     let file_key_announces_seipdv2 = file_key
         .as_public_key()
         .as_signed_public_key()
@@ -615,11 +787,13 @@ pub fn inspect_file(
                 .features()
                 .is_some_and(proton_rpgp::pgp::packet::Features::seipd_v2)
         });
-    let key_packets = BASE64.decode(&file.content_key_packet).map_err(failed)?;
+    let key_packets = BASE64
+        .decode(&file.content_key_packet)
+        .map_err(InspectFileError::ContentKeyPacketNotBase64)?;
     let session_key = Decryptor::new(DEFAULT_PROFILE.clone())
         .with_decryption_key(&file_key)
         .decrypt_session_key(&key_packets)
-        .map_err(failed)?;
+        .map_err(|error| InspectFileError::ContentSessionKey(Box::new(error)))?;
     let content_key_signature = SignatureCheck::of(
         &Verifier::new(DEFAULT_PROFILE.clone())
             .with_verification_key(file_key.as_public_key())
@@ -640,7 +814,10 @@ pub fn inspect_file(
             .with_session_key(&session_key)
             .decrypt(block.data.as_slice(), DataEncoding::Unarmored)
             .map(proton_rpgp::DataVerificationResult::into_unverified_data)
-            .map_err(failed)?;
+            .map_err(|source| InspectFileError::Block {
+                index: block.index,
+                source: Box::new(source),
+            })?;
         block_signatures.push(
             block
                 .enc_signature
@@ -650,8 +827,11 @@ pub fn inspect_file(
                         .with_decryption_key(&file_key)
                         .decrypt(armored.as_bytes(), DataEncoding::Armored)
                         .map(proton_rpgp::DataVerificationResult::into_unverified_data)
-                        .map_err(failed)?;
-                    Ok::<_, KeyFactoryError>(SignatureCheck::of(
+                        .map_err(|source| InspectFileError::BlockSignature {
+                            index: block.index,
+                            source: Box::new(source),
+                        })?;
+                    Ok::<_, InspectFileError>(SignatureCheck::of(
                         &Verifier::new(DEFAULT_PROFILE.clone())
                             .with_verification_key(address.as_public_key())
                             .verify_detached(&plaintext, &signature, DataEncoding::Unarmored),
@@ -660,7 +840,12 @@ pub fn inspect_file(
                 .transpose()?,
         );
         block_versions.push(crate::upload::packet_version(&block.data));
-        manifest.extend(BASE64.decode(&block.hash).map_err(failed)?);
+        manifest.extend(BASE64.decode(&block.hash).map_err(|source| {
+            InspectFileError::BlockHashNotBase64 {
+                index: block.index,
+                source,
+            }
+        })?);
         content.extend(plaintext);
     }
     let manifest_signature = SignatureCheck::of(
@@ -679,14 +864,15 @@ pub fn inspect_file(
     let armored_xattr = revision
         .xattr
         .as_deref()
-        .ok_or_else(|| KeyFactoryError("no extended attributes".to_owned()))?;
+        .ok_or(InspectFileError::NoExtendedAttributes)?;
     let decrypted = Decryptor::new(DEFAULT_PROFILE.clone())
         .with_decryption_key(&file_key)
         .with_verification_key(address.as_public_key())
         .decrypt(armored_xattr.as_bytes(), DataEncoding::Armored)
-        .map_err(failed)?;
+        .map_err(|error| InspectFileError::ExtendedAttributes(Box::new(error)))?;
     let xattr_signature = SignatureCheck::of(&decrypted.verification_result);
-    let xattr = serde_json::from_slice(&decrypted.into_unverified_data()).map_err(failed)?;
+    let xattr = serde_json::from_slice(&decrypted.into_unverified_data())
+        .map_err(InspectFileError::ExtendedAttributesNotJson)?;
     Ok(InspectedFile {
         node,
         file_key_announces_seipdv2,
@@ -701,6 +887,20 @@ pub fn inspect_file(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum NewDriveBuilderError {
+    #[error("cannot make the key that signs and encrypts the damaged parts")]
+    StrangerKey(#[source] GenerateKeyError),
+    #[error("cannot make the share key")]
+    ShareKey(#[source] GenerateKeyError),
+    #[error("cannot encrypt or sign the share passphrase")]
+    SharePassphrase(#[source] EncryptWithDetachedSignatureError),
+    #[error("cannot lock the share key")]
+    ShareKeyLock(#[source] LockError),
+    #[error("cannot make the root folder")]
+    Root(#[source] NodeError),
+}
+
 impl DriveBuilder {
     /// A volume whose "My files" share belongs to the address `address_id` (`email`), whose
     /// unlocked key is `address_key`: share key, root folder named `root` like the SDKs.
@@ -708,21 +908,25 @@ impl DriveBuilder {
         address_key: &KeyMaterial,
         address_id: &str,
         email: &str,
-    ) -> Result<Self, KeyFactoryError> {
+    ) -> Result<Self, NewDriveBuilderError> {
         let address_key = address_key.0.clone();
-        let stranger = generate_drive_key()?;
-        let share_key = generate_drive_key()?;
+        let stranger = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL)
+            .map_err(NewDriveBuilderError::StrangerKey)?;
+        let share_key = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL)
+            .map_err(NewDriveBuilderError::ShareKey)?;
         let share_passphrase = random_token();
         let (passphrase, passphrase_signature) = encrypt_with_detached_signature(
             share_passphrase.as_bytes(),
             &address_key,
             &address_key,
-        )?;
+        )
+        .map_err(NewDriveBuilderError::SharePassphrase)?;
         let share = FakeShare {
             share_id: realistic_id("fake-share-1"),
             address_id: address_id.to_owned(),
             creator_email: email.to_owned(),
-            key: lock(&share_key, share_passphrase.as_bytes())?,
+            key: lock(&share_key, share_passphrase.as_bytes())
+                .map_err(NewDriveBuilderError::ShareKeyLock)?,
             passphrase,
             passphrase_signature,
         };
@@ -740,7 +944,9 @@ impl DriveBuilder {
             },
             serial: 0,
         };
-        let root = builder.node(None, "root", None, Damage::None)?;
+        let root = builder
+            .node(None, "root", None, Damage::None)
+            .map_err(NewDriveBuilderError::Root)?;
         builder.drive.root_link_id = root;
         Ok(builder)
     }
@@ -750,26 +956,44 @@ impl DriveBuilder {
         self.drive.root_link_id.clone()
     }
 
-    pub fn folder(&mut self, parent: &str, name: &str) -> Result<String, KeyFactoryError> {
-        self.node(Some(parent), name, None, Damage::None)
+    #[must_use]
+    pub fn build(self) -> FakeDrive {
+        self.drive
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct FolderError(#[from] NodeError);
+
+impl DriveBuilder {
+    pub fn folder(&mut self, parent: &str, name: &str) -> Result<String, FolderError> {
+        Ok(self.node(Some(parent), name, None, Damage::None)?)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct FileError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A file that declares `spec` but has no content blocks: for listings, not for downloads
     /// (see [`DriveBuilder::file_with_content`]).
-    pub fn file(
-        &mut self,
-        parent: &str,
-        name: &str,
-        spec: &FileSpec,
-    ) -> Result<String, KeyFactoryError> {
-        self.node(
+    pub fn file(&mut self, parent: &str, name: &str, spec: &FileSpec) -> Result<String, FileError> {
+        Ok(self.node(
             Some(parent),
             name,
             Some(FileBody::Declared(spec)),
             Damage::None,
-        )
+        )?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct FileWithContentError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A file whose active revision holds `content`, encrypted, in blocks, with its manifest,
     /// as `options` say.
     pub fn file_with_content(
@@ -778,15 +1002,21 @@ impl DriveBuilder {
         name: &str,
         content: &[u8],
         options: &ContentOptions,
-    ) -> Result<String, KeyFactoryError> {
-        self.node(
+    ) -> Result<String, FileWithContentError> {
+        Ok(self.node(
             Some(parent),
             name,
             Some(FileBody::Content(content, options)),
             Damage::None,
-        )
+        )?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct FileOfZerosError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A file of `size` zero bytes in blocks of 4 MiB, as [`DriveBuilder::file_with_content`]
     /// makes it with [`ContentOptions::current`], but holding two encrypted blocks whatever its
     /// size (every full block is the same packet): to download gigabytes from the fake.
@@ -795,15 +1025,21 @@ impl DriveBuilder {
         parent: &str,
         name: &str,
         size: u64,
-    ) -> Result<String, KeyFactoryError> {
-        self.node(
+    ) -> Result<String, FileOfZerosError> {
+        Ok(self.node(
             Some(parent),
             name,
             Some(FileBody::Zeros(size)),
             Damage::None,
-        )
+        )?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct DamagedError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A folder (`spec` = `None`) or a file, with `damage`.
     pub fn damaged(
         &mut self,
@@ -811,13 +1047,19 @@ impl DriveBuilder {
         name: &str,
         spec: Option<&FileSpec>,
         damage: Damage,
-    ) -> Result<String, KeyFactoryError> {
-        self.node(Some(parent), name, spec.map(FileBody::Declared), damage)
+    ) -> Result<String, DamagedError> {
+        Ok(self.node(Some(parent), name, spec.map(FileBody::Declared), damage)?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct DraftError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A file whose upload never committed: no active revision, and its draft revision open,
     /// by a client that gave no `ClientUID` (so never pdrive's).
-    pub fn draft(&mut self, parent: &str, name: &str) -> Result<String, KeyFactoryError> {
+    pub fn draft(&mut self, parent: &str, name: &str) -> Result<String, DraftError> {
         let spec = FileSpec {
             size: 0,
             sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
@@ -840,7 +1082,13 @@ impl DriveBuilder {
         }
         Ok(id)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct FileWithoutAttributesError(#[from] NodeError);
+
+impl DriveBuilder {
     /// A file whose revision has no extended attributes: size, SHA-1 and date unknown. [O] one
     /// of the files at the root of the real account is like this (ticket 004; probably written
     /// by an old client).
@@ -848,7 +1096,7 @@ impl DriveBuilder {
         &mut self,
         parent: &str,
         name: &str,
-    ) -> Result<String, KeyFactoryError> {
+    ) -> Result<String, FileWithoutAttributesError> {
         let spec = FileSpec {
             size: 0,
             sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
@@ -872,19 +1120,34 @@ impl DriveBuilder {
         }
         Ok(id)
     }
+}
 
-    #[must_use]
-    pub fn build(self) -> FakeDrive {
-        self.drive
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum FileNodeError {
+    #[error("cannot encrypt the content's session key to the file's key")]
+    KeyPackets(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot sign the content's session key")]
+    KeyPacketSignature(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot encrypt a block")]
+    Block(#[source] Box<proton_rpgp::Error>),
+    #[error("a hash of the manifest is not base64")]
+    ManifestHash(#[source] base64::DecodeError),
+    #[error("cannot sign the manifest")]
+    ManifestSignature(#[source] Box<proton_rpgp::Error>),
+    #[error("an armored signature is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+    #[error("cannot encrypt the extended attributes")]
+    ExtendedAttributes(#[source] EncryptSignedError),
+}
 
+impl DriveBuilder {
     /// A file: its key packets, its revision's blocks, manifest and attributes, the way the
     /// official clients make them (note 03 §§ 2, 4, 6).
     fn file_node(
         &mut self,
         node_key: &PrivateKey,
         body: &FileBody<'_>,
-    ) -> Result<FakeFile, KeyFactoryError> {
+    ) -> Result<FakeFile, FileNodeError> {
         let (content, options) = match body {
             FileBody::Declared(_) | FileBody::Zeros(_) => (&[][..], ContentOptions::current()),
             FileBody::Content(content, options) => (*content, (*options).clone()),
@@ -900,24 +1163,26 @@ impl DriveBuilder {
         let key_packets = Encryptor::new(DEFAULT_PROFILE.clone())
             .with_encryption_key(node_key.as_public_key())
             .encrypt_session_key(&session_key)
-            .map_err(failed)?;
+            .map_err(|error| FileNodeError::KeyPackets(Box::new(error)))?;
         // [V] the raw session key, signed by the file's own key (`driveCrypto.ts:126-134`).
-        let key_packet_signature = text(
+        let key_packet_signature = String::from_utf8(
             Signer::new(DEFAULT_PROFILE.clone())
                 .with_signing_key(node_key)
                 .sign_detached(session_key.export_bytes().as_ref(), DataEncoding::Armored)
-                .map_err(failed)?,
-        )?;
+                .map_err(|error| FileNodeError::KeyPacketSignature(Box::new(error)))?,
+        )
+        .map_err(FileNodeError::NotUtf8)?;
         // [V] a lone data packet under the content's session key, no key packet, not
         // compressed (`driveCrypto.ts:768-794`).
-        let encrypt = |chunk: &[u8]| -> Result<FakeBlock, KeyFactoryError> {
+        let encrypt = |chunk: &[u8]| -> Result<FakeBlock, FileNodeError> {
             let data = Encryptor::new(DEFAULT_PROFILE.clone())
                 .with_session_key(&session_key)
                 .encrypt_raw(chunk, DataEncoding::Unarmored)
-                .map_err(failed)?;
+                .map_err(|error| FileNodeError::Block(Box::new(error)))?;
             Ok(FakeBlock {
                 index: 0,
                 hash: BASE64.encode(sha2::Sha256::digest(&data)),
+                size: u64::try_from(data.len()).unwrap_or(u64::MAX),
                 data: Arc::new(data),
                 enc_signature: None,
             })
@@ -963,7 +1228,7 @@ impl DriveBuilder {
                         ..encrypt(chunk)?
                     })
                 })
-                .collect::<Result<_, KeyFactoryError>>()?,
+                .collect::<Result<_, FileNodeError>>()?,
         };
         let thumbnails: Vec<FakeThumbnail> = options
             .thumbnails
@@ -987,7 +1252,7 @@ impl DriveBuilder {
             .map(|thumbnail| &thumbnail.hash)
             .chain(blocks.iter().map(|block| &block.hash))
         {
-            manifest.extend(BASE64.decode(hash).map_err(failed)?);
+            manifest.extend(BASE64.decode(hash).map_err(FileNodeError::ManifestHash)?);
         }
         let (signer, signature_email) = match &options.signer {
             RevisionSigner::Owner => (Some(self.address_key.clone()), self.email.clone()),
@@ -998,12 +1263,13 @@ impl DriveBuilder {
         let manifest_signature = signer
             .as_ref()
             .map(|signer| {
-                text(
+                String::from_utf8(
                     Signer::new(DEFAULT_PROFILE.clone())
                         .with_signing_key(signer)
                         .sign_detached(&manifest, DataEncoding::Armored)
-                        .map_err(failed)?,
+                        .map_err(|error| FileNodeError::ManifestSignature(Box::new(error)))?,
                 )
+                .map_err(FileNodeError::NotUtf8)
             })
             .transpose()?;
         let attributes = match body {
@@ -1055,17 +1321,17 @@ impl DriveBuilder {
                     attributes.to_string().as_bytes(),
                     node_key,
                     signer.as_ref().unwrap_or(&self.address_key),
-                    true,
+                    Compression::Compressed,
                 )
+                .map_err(FileNodeError::ExtendedAttributes)
             })
             .transpose()?;
         let total_encrypted_size = match body {
             // Roughly what OpenPGP adds; deliberately not the plaintext size.
             FileBody::Declared(spec) => spec.size + 600,
-            FileBody::Content(..) | FileBody::Zeros(_) => blocks
-                .iter()
-                .map(|block| u64::try_from(block.data.len()).unwrap_or(u64::MAX))
-                .sum(),
+            FileBody::Content(..) | FileBody::Zeros(_) => {
+                blocks.iter().map(|block| block.size).sum()
+            }
         };
         self.serial += 1;
         Ok(FakeFile {
@@ -1085,30 +1351,58 @@ impl DriveBuilder {
             obsolete_revisions: Vec::new(),
         })
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum NodeError {
+    #[error("the builder made no node {0}")]
+    UnknownParent(String),
+    #[error("the parent {0} is not a folder")]
+    ParentNotAFolder(String),
+    #[error("cannot make the node key")]
+    NodeKey(#[source] GenerateKeyError),
+    #[error("cannot encrypt or sign the node passphrase")]
+    Passphrase(#[source] EncryptWithDetachedSignatureError),
+    #[error("cannot encrypt the name")]
+    Name(#[source] EncryptSignedError),
+    #[error("cannot compute the name hash")]
+    NameHash(#[source] NameHashError),
+    #[error("cannot encrypt the folder's extended attributes")]
+    FolderAttributes(#[source] EncryptSignedError),
+    #[error("cannot encrypt the folder's hash key")]
+    HashKey(#[source] EncryptSignedError),
+    #[error("cannot make the file")]
+    File(#[source] FileNodeError),
+    #[error("cannot lock the node key")]
+    NodeKeyLock(#[source] LockError),
+}
+
+impl DriveBuilder {
     fn node(
         &mut self,
         parent: Option<&str>,
         name: &str,
         file: Option<FileBody<'_>>,
         damage: Damage,
-    ) -> Result<String, KeyFactoryError> {
+    ) -> Result<String, NodeError> {
         let (parent_key, parent_hash_key) = match parent {
             None => (self.share_key.clone(), None),
             Some(parent) => {
                 let secrets = self
                     .secrets
                     .get(parent)
-                    .ok_or_else(|| KeyFactoryError(format!("unknown parent {parent}")))?;
+                    .ok_or_else(|| NodeError::UnknownParent(parent.to_owned()))?;
                 (secrets.key.clone(), secrets.hash_key.clone())
             }
         };
-        if parent.is_some() && parent_hash_key.is_none() {
-            return Err(KeyFactoryError("the parent is not a folder".to_owned()));
+        if let Some(parent) = parent
+            && parent_hash_key.is_none()
+        {
+            return Err(NodeError::ParentNotAFolder(parent.to_owned()));
         }
         self.serial += 1;
         let link_id = realistic_id(&format!("fake-link-{}", self.serial));
-        let node_key = generate_drive_key()?;
+        let node_key = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL).map_err(NodeError::NodeKey)?;
         let node_passphrase = random_token();
         let passphrase_recipient = if damage == Damage::UndecryptableNodeKey {
             &self.stranger
@@ -1119,7 +1413,8 @@ impl DriveBuilder {
             node_passphrase.as_bytes(),
             passphrase_recipient,
             &self.address_key,
-        )?;
+        )
+        .map_err(NodeError::Passphrase)?;
         let name_recipient = if damage == Damage::UndecryptableName {
             &self.stranger
         } else {
@@ -1130,11 +1425,18 @@ impl DriveBuilder {
         } else {
             &self.address_key
         };
-        let encrypted_name = encrypt_signed(name.as_bytes(), name_recipient, name_signer, false)?;
+        let encrypted_name = encrypt_signed(
+            name.as_bytes(),
+            name_recipient,
+            name_signer,
+            Compression::Plain,
+        )
+        .map_err(NodeError::Name)?;
         let name_hash = parent_hash_key
             .as_deref()
             .map(|hash_key| name_hash(hash_key, name))
-            .transpose()?;
+            .transpose()
+            .map_err(NodeError::NameHash)?;
         let (folder, file, hash_key) = match file {
             None => {
                 // The JS SDK's format: 32 random bytes as base64; any opaque bytes do.
@@ -1143,20 +1445,33 @@ impl DriveBuilder {
                 let xattr = if parent.is_none() {
                     None
                 } else {
-                    Some(encrypt_signed(
-                        br#"{"Common":{"ModificationTime":"2026-11-01T10:00:00.000Z"}}"#,
-                        &node_key,
-                        &self.address_key,
-                        true,
-                    )?)
+                    Some(
+                        encrypt_signed(
+                            br#"{"Common":{"ModificationTime":"2026-11-01T10:00:00.000Z"}}"#,
+                            &node_key,
+                            &self.address_key,
+                            Compression::Compressed,
+                        )
+                        .map_err(NodeError::FolderAttributes)?,
+                    )
                 };
                 let folder = FakeFolder {
-                    node_hash_key: encrypt_signed(&hash_key, &node_key, &node_key, false)?,
+                    node_hash_key: encrypt_signed(
+                        &hash_key,
+                        &node_key,
+                        &node_key,
+                        Compression::Plain,
+                    )
+                    .map_err(NodeError::HashKey)?,
                     xattr,
                 };
                 (Some(folder), None, Some(hash_key))
             }
-            Some(body) => (None, Some(self.file_node(&node_key, &body)?), None),
+            Some(body) => (
+                None,
+                Some(self.file_node(&node_key, &body).map_err(NodeError::File)?),
+                None,
+            ),
         };
         self.drive.links.push(FakeLink {
             link_id: link_id.clone(),
@@ -1166,7 +1481,8 @@ impl DriveBuilder {
             modify_time: CREATE_TIME,
             name: encrypted_name,
             name_hash,
-            node_key: lock(&node_key, node_passphrase.as_bytes())?,
+            node_key: lock(&node_key, node_passphrase.as_bytes())
+                .map_err(NodeError::NodeKeyLock)?,
             node_passphrase: passphrase,
             node_passphrase_signature: passphrase_signature,
             signature_email: Some(self.email.clone()),

@@ -23,7 +23,7 @@ pub mod trash;
 pub mod watch;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -201,9 +201,9 @@ pub enum PreviousVersion {
     },
     /// It was edited meanwhile and no conflict copy could be made: in the XDG trash.
     Trashed(Trashed),
-    /// Neither could be done (or the removal failed): left in `.pdrive/tmp/`, where the next
-    /// startup cleanup sends it to the XDG trash.
-    LeftInTemporaries,
+    /// Neither could be done (or the removal failed), for this reason: left in `.pdrive/tmp/`,
+    /// where the next startup cleanup sends it to the XDG trash.
+    LeftInTemporaries { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,15 +238,29 @@ pub struct Cleanup {
     pub stuck: Vec<StuckLeftover>,
 }
 
-/// Why a path cannot be reached from the root (internal to the implementations).
-#[derive(Debug)]
-pub(crate) enum Unreachable {
-    /// The path is in `.pdrive/`, pdrive's own folder: never the object of an action.
-    Reserved,
-    /// A folder on the way is missing, a link, not a folder, or on another file system.
-    ParentChanged,
-    Io(std::io::Error),
+/// [`RESERVED_ROOT_NAME`] as the kernel takes it.
+pub(crate) const RESERVED_ROOT_C_NAME: &CStr = c".pdrive";
+
+/// Whether two byte strings are equal, when compiling.
+const fn same_bytes(mut left: &[u8], mut right: &[u8]) -> bool {
+    loop {
+        match (left, right) {
+            ([], []) => return true,
+            ([first, left_rest @ ..], [second, right_rest @ ..]) if *first == *second => {
+                left = left_rest;
+                right = right_rest;
+            }
+            _ => return false,
+        }
+    }
 }
+
+// One name: a `&CStr` cannot be built from a `&str` constant, so it is written again and checked
+// equal when compiling.
+const _: () = assert!(same_bytes(
+    RESERVED_ROOT_C_NAME.to_bytes(),
+    RESERVED_ROOT_NAME.as_bytes()
+));
 
 /// Whether `path` is in `.pdrive/` at the root.
 pub(crate) fn is_reserved(path: &LocalPath) -> bool {

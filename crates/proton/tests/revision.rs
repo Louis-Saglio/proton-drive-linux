@@ -22,11 +22,11 @@ use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
     DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, RevisionState,
-    Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadRevisionError,
-    UploadedRevision, list_folder, open_my_files,
+    Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadBlockError, UploadError,
+    UploadRevisionError, UploadRevisionSeenError, UploadedRevision, list_folder, open_my_files,
 };
 use pdrive_proton::ids::{LinkId, RevisionId};
-use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
+use pdrive_proton::sandbox::{PrecheckNodeRefusal, Sandbox};
 use pdrive_proton::session::AuthenticatedClient;
 use sha1::Digest as _;
 
@@ -311,12 +311,13 @@ fn a_revision_committed_elsewhere_since_the_listing_stops_the_upload() {
     let elsewhere = realistic_id("revision-from-another-device");
     opened
         .fake
-        .change_drive(|drive| commit_elsewhere(drive, &file, &elsewhere));
+        .change_drive(|drive| commit_elsewhere(drive, &file, &elsewhere))
+        .unwrap();
 
     let error = opened.upload_revision(&seen, b"mine").unwrap_err();
 
     match &error {
-        UploadRevisionError::RevisionChanged { current } => {
+        UploadRevisionError::Seen(UploadRevisionSeenError::RevisionChanged { current }) => {
             assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
         }
         other => panic!("{other:?}"),
@@ -347,14 +348,15 @@ fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_serve
         .fake
         .change_drive_before(is_new_revision, move |drive| {
             commit_elsewhere(drive, &target, &id);
-        });
+        })
+        .unwrap();
 
     let error = opened
         .upload_revision(&seen, &content(UPLOAD_BLOCK_SIZE + 5, 3))
         .unwrap_err();
 
     match &error {
-        UploadRevisionError::RevisionChanged { current } => {
+        UploadRevisionError::Seen(UploadRevisionSeenError::RevisionChanged { current }) => {
             assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
         }
         other => panic!("{other:?}"),
@@ -410,7 +412,8 @@ fn our_orphan_revision_draft_is_deleted_then_the_upload_succeeds() {
     let orphan = realistic_id("orphan-draft-revision");
     opened
         .fake
-        .change_drive(|drive| open_draft(drive, &file, &orphan, Some(CLIENT_UID)));
+        .change_drive(|drive| open_draft(drive, &file, &orphan, Some(CLIENT_UID)))
+        .unwrap();
 
     let uploaded = opened
         .upload_revision(&opened.node(&file), b"second")
@@ -445,16 +448,22 @@ fn a_draft_left_by_a_lost_answer_is_cleared_by_the_next_upload() {
     let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, short_timeouts());
     let lost = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&lost);
-    opened.fake.fault_matching(
-        move |request| is_new_revision(request) && counted.fetch_add(1, Ordering::SeqCst) == 0,
-        Fault::AnswerLate(Duration::from_secs(3)),
-    );
+    opened
+        .fake
+        .fault_matching(
+            move |request| is_new_revision(request) && counted.fetch_add(1, Ordering::SeqCst) == 0,
+            Fault::AnswerLate(Duration::from_secs(3)),
+        )
+        .unwrap();
 
     let error = opened
         .upload_revision(&opened.node(&file), b"lost")
         .unwrap_err();
     assert!(
-        matches!(error, UploadRevisionError::DraftUnknown(_)),
+        matches!(
+            error,
+            UploadRevisionError::Seen(UploadRevisionSeenError::DraftUnknown(_))
+        ),
         "{error:?}"
     );
     assert!(
@@ -478,14 +487,15 @@ fn another_clients_revision_draft_is_a_typed_error_and_is_left_alone() {
         let theirs = realistic_id("their-draft-revision");
         opened
             .fake
-            .change_drive(|drive| open_draft(drive, &file, &theirs, client));
+            .change_drive(|drive| open_draft(drive, &file, &theirs, client))
+            .unwrap();
 
         let error = opened
             .upload_revision(&opened.node(&file), b"mine")
             .unwrap_err();
 
         match &error {
-            UploadRevisionError::DraftByOtherClient { draft } => {
+            UploadRevisionError::Seen(UploadRevisionSeenError::DraftByOtherClient { draft }) => {
                 assert_eq!(draft.as_ref().unwrap().as_str(), theirs, "{client:?}");
             }
             other => panic!("{client:?}: {other:?}"),
@@ -515,12 +525,15 @@ fn a_failure_halfway_deletes_our_revision_draft_and_keeps_the_file_as_it_was() {
         .unwrap_err();
 
     match &error {
-        UploadRevisionError::Aborted { cause, draft, .. } => {
+        UploadRevisionError::Seen(UploadRevisionSeenError::Aborted { cause, draft, .. }) => {
             assert!(
-                matches!(**cause, AbortCause::Storage { index: 2, .. }),
+                matches!(
+                    **cause,
+                    AbortCause::Block(UploadBlockError::Storage { index: 2, .. })
+                ),
                 "{cause}"
             );
-            assert_eq!(*draft, DraftCleanup::Deleted);
+            assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -546,7 +559,8 @@ fn a_lost_commit_answer_is_read_back_and_never_replayed() {
     let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, short_timeouts());
     opened
         .fake
-        .fault_matching(is_commit, Fault::AnswerLate(Duration::from_secs(3)));
+        .fault_matching(is_commit, Fault::AnswerLate(Duration::from_secs(3)))
+        .unwrap();
 
     let uploaded = opened
         .upload_revision(&opened.node(&file), b"late")
@@ -564,15 +578,21 @@ fn a_commit_lost_before_it_happened_is_reported_and_its_draft_kept() {
     let before = opened.node(&file).revision;
     opened
         .fake
-        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)));
+        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)))
+        .unwrap();
 
     let error = opened
         .upload_revision(&opened.node(&file), b"late")
         .unwrap_err();
 
     match &error {
-        UploadRevisionError::CommitUnconfirmed { read_back, .. } => {
-            assert_eq!(*read_back, CommitReadBack::NotCommitted);
+        UploadRevisionError::Seen(UploadRevisionSeenError::CommitUnconfirmed {
+            read_back, ..
+        }) => {
+            assert!(
+                matches!(read_back, CommitReadBack::NotCommitted),
+                "{read_back:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -644,7 +664,9 @@ fn revisions_stay_inside_the_test_folder_and_need_the_file_as_listed() {
     let before = opened.fake.requests().len();
     assert!(matches!(
         revise(&secret, opened.root()),
-        Err(UploadRevisionError::Sandbox(SandboxRefusal::Outside(_)))
+        Err(UploadRevisionError::Sandbox(PrecheckNodeRefusal::Outside(
+            _
+        )))
     ));
     assert_eq!(
         opened.fake.requests().len(),
@@ -655,7 +677,9 @@ fn revisions_stay_inside_the_test_folder_and_need_the_file_as_listed() {
     let notes = in_folder(folder(&documents), &nested);
     assert!(matches!(
         revise(&notes, folder(&documents)),
-        Err(UploadRevisionError::Ancestry(CheckSandboxError::Refused(_)))
+        Err(UploadRevisionError::Seen(
+            UploadRevisionSeenError::Ancestry(CheckSandboxError::Refused(_))
+        ))
     ));
     assert_eq!(
         opened.count(is_new_revision),
@@ -688,7 +712,9 @@ fn revisions_stay_inside_the_test_folder_and_need_the_file_as_listed() {
             ByteCount::new(1),
             None,
         ),
-        Err(UploadRevisionError::WrongParent)
+        Err(UploadRevisionError::Seen(
+            UploadRevisionSeenError::WrongParent
+        ))
     ));
 }
 
@@ -700,14 +726,17 @@ fn our_orphan_draft_of_a_new_file_is_deleted_then_the_upload_succeeds() {
     let lost = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&lost);
     // The first draft is created, but its answer never arrives in time.
-    opened.fake.fault_matching(
-        move |request| {
-            request.method == "POST"
-                && request.path.ends_with("/files")
-                && counted.fetch_add(1, Ordering::SeqCst) == 0
-        },
-        Fault::AnswerLate(Duration::from_secs(3)),
-    );
+    opened
+        .fake
+        .fault_matching(
+            move |request| {
+                request.method == "POST"
+                    && request.path.ends_with("/files")
+                    && counted.fetch_add(1, Ordering::SeqCst) == 0
+            },
+            Fault::AnswerLate(Duration::from_secs(3)),
+        )
+        .unwrap();
     let name = NewName::new("report.pdf".to_owned()).unwrap();
     let upload = |bytes: &[u8]| {
         opened.drive().upload_new(
@@ -766,15 +795,18 @@ fn our_draft_that_cannot_be_deleted_is_reported_and_nothing_else_happens() {
         fast_policy(),
     );
     let target = draft.clone();
-    opened.fake.change_drive(|drive| {
-        let file = drive
-            .links
-            .iter_mut()
-            .find(|link| link.link_id == target)
-            .and_then(|link| link.file.as_mut())
-            .unwrap();
-        file.draft.as_mut().unwrap().client_uid = Some(CLIENT_UID.to_owned());
-    });
+    opened
+        .fake
+        .change_drive(|drive| {
+            let file = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == target)
+                .and_then(|link| link.file.as_mut())
+                .unwrap();
+            file.draft.as_mut().unwrap().client_uid = Some(CLIENT_UID.to_owned());
+        })
+        .unwrap();
     opened
         .fake
         .fail_matching(|request| request.path.ends_with("/delete_multiple"), 503);
@@ -847,7 +879,9 @@ fn the_version_history_lists_every_revision_with_its_state_and_uploader() {
     let stale = opened.upload_revision_with(&drive, &opened.node(&file), &first, b"stale");
     assert!(matches!(
         stale,
-        Err(UploadRevisionError::RevisionChanged { .. })
+        Err(UploadRevisionError::Seen(
+            UploadRevisionSeenError::RevisionChanged { .. }
+        ))
     ));
     // Like the real server (ticket 009): no `ClientUID` once committed, even for ours.
     assert_eq!(
@@ -863,7 +897,8 @@ fn the_version_history_lists_every_revision_with_its_state_and_uploader() {
     let draft = realistic_id("left-open");
     opened
         .fake
-        .change_drive(|drive| open_draft(drive, &file, &draft, Some(CLIENT_UID)));
+        .change_drive(|drive| open_draft(drive, &file, &draft, Some(CLIENT_UID)))
+        .unwrap();
     let history = drive.list_revisions(&link_id).unwrap();
     assert_eq!(history.len(), 4);
     let last = history.last().unwrap();

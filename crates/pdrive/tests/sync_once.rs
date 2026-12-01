@@ -809,13 +809,16 @@ fn a_file_restored_from_protons_trash_comes_back() {
     assert_eq!(world.local_tree(), Tree::new());
 
     // Restored, as the web client would: one event for the link.
-    world.fake.change_drive(|drive| {
-        for link in &mut drive.links {
-            if link.state == 2 {
-                link.state = 1;
+    world
+        .fake
+        .change_drive(|drive| {
+            for link in &mut drive.links {
+                if link.state == 2 {
+                    link.state = 1;
+                }
             }
-        }
-    });
+        })
+        .unwrap();
     let printed = world.synced();
     assert!(printed.contains("Downloaded b.txt\n"), "{printed}");
     assert_eq!(world.local_tree(), tree(&[("b.txt", Some(b"b"))]));

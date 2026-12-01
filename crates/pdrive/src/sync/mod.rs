@@ -285,7 +285,10 @@ pub enum Problem {
         path: String,
         reason: String,
     },
-    LeftInTemporaries(LocalPath),
+    LeftInTemporaries {
+        path: LocalPath,
+        reason: String,
+    },
     StuckLeftover {
         temporary: String,
         reason: String,
@@ -351,7 +354,7 @@ impl Problem {
             Self::Unreadable { path, reason } => {
                 Some((path.clone(), format!("cannot be read: {reason}")))
             }
-            Self::LeftInTemporaries(path) => Some((
+            Self::LeftInTemporaries { path, .. } => Some((
                 path.to_string(),
                 "the version edited during its download is in .pdrive/tmp".to_owned(),
             )),
@@ -380,10 +383,10 @@ impl fmt::Display for Problem {
             Self::Unreadable { path, reason } => {
                 write!(formatter, "{path}: cannot be read ({reason})")
             }
-            Self::LeftInTemporaries(path) => write!(
+            Self::LeftInTemporaries { path, reason } => write!(
                 formatter,
-                "{path}: the version edited during its download could not be kept beside it; it \
-                 stays in .pdrive/tmp and goes to the trash at the next start"
+                "{path}: the version edited during its download could not be kept beside it \
+                 ({reason}); it stays in .pdrive/tmp and goes to the trash at the next start"
             ),
             Self::StuckLeftover { temporary, reason } => write!(
                 formatter,
@@ -495,6 +498,13 @@ enum Settled {
     Reported,
 }
 
+/// What [`Runner::attempt`] makes of an effect that did not happen.
+enum Missed {
+    Settled(Settled),
+    /// Proton did not answer: the run stops.
+    Unreachable(String),
+}
+
 /// Why an effect did not happen.
 enum Effecting {
     Replan(String),
@@ -506,6 +516,8 @@ enum Effecting {
     },
     Failed(String),
     SignedOut,
+    /// Proton did not answer: the run stops (offline). The write may have reached it.
+    Unreachable(String),
 }
 
 /// The paths of an observation's entries, parents first.
@@ -767,7 +779,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
 
     /// Step 1 of § 9, then the effect: the intent is journaled (a transaction of its own),
     /// `effect` runs; if it did not happen, the intent is closed and a failure counted, and the
-    /// result is what became of the action.
+    /// result is what became of the action. Proton not answering stops the run the same way,
+    /// without a failure counted: the action is tried again as soon as Proton answers.
     fn attempt<T>(
         &mut self,
         intent: &Intent,
@@ -788,15 +801,19 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         let outcome = match effect(self) {
             Ok(done) => return Ok(Ok((id, done))),
             Err(Effecting::SignedOut) => return Err(Halt::SignedOut),
-            Err(Effecting::Replan(reason)) => Settled::Replan(reason),
+            Err(Effecting::Replan(reason)) => Missed::Settled(Settled::Replan(reason)),
             Err(Effecting::Taken { reason, conflict }) => {
                 reread.extend(conflict);
-                Settled::Replan(reason)
+                Missed::Settled(Settled::Replan(reason))
             }
-            Err(Effecting::Failed(error)) => Settled::Failed(error),
+            Err(Effecting::Failed(error)) => Missed::Settled(Settled::Failed(error)),
+            Err(Effecting::Unreachable(reason)) => Missed::Unreachable(reason),
         };
         self.boundary(Boundary::AfterEffect)?;
         let transaction = self.db.begin().map_err(state)?;
+        // Closed even when Proton did not answer, rather than left to the next startup's
+        // recovery: a daemon runs again in the same process once Proton answers, and what the
+        // write may have done must be read again by then.
         transaction.close_intent(id).map_err(state)?;
         // What the effect found otherwise than the mirror said (or may have done, its answer
         // lost) is read again by ID at the next refresh.
@@ -805,14 +822,17 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 .mark_dirty(link, DirtyReason::Verify, now.unix)
                 .map_err(state)?;
         }
-        if let Settled::Failed(error) = &outcome {
+        if let Missed::Settled(Settled::Failed(error)) = &outcome {
             transaction
                 .record_failure(subject, path, error, now.unix)
                 .map_err(state)?;
         }
         transaction.commit().map_err(state)?;
         self.boundary(Boundary::AfterTransaction)?;
-        Ok(Err(outcome))
+        match outcome {
+            Missed::Settled(settled) => Ok(Err(settled)),
+            Missed::Unreachable(reason) => Err(Halt::Unreachable(reason)),
+        }
     }
 
     /// Step 3 of § 9 after an effect that happened (or none, for an adoption): one transaction
@@ -848,6 +868,19 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             .collect();
         forgotten_links.sort();
         forgotten_links.dedup();
+        // The place a row is written at is synced: a failure of a new entry there is over.
+        let settled = writes.row.as_ref().and_then(|row| {
+            let (parent, name) = match row {
+                RowWrite::New { parent, name, .. } => (*parent, name),
+                RowWrite::Replace(node) => (node.parent, &node.name),
+            };
+            let mut components = match parent {
+                SyncedParent::Root => Vec::new(),
+                SyncedParent::Node(id) => row_path(&self.rows, id)?.components().to_vec(),
+            };
+            components.push(name.clone());
+            LocalPath::new(components)
+        });
         let transaction = self.db.begin().map_err(state)?;
         let written = match &writes.row {
             None => None,
@@ -868,6 +901,10 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         };
         for id in &writes.forgets {
             transaction.delete_synced(*id).map_err(state)?;
+            // Its failures go with it: a later row may take its ID.
+            transaction
+                .clear_failure(&RetrySubject::Synced(*id))
+                .map_err(state)?;
         }
         for link in &forgotten_links {
             transaction.delete_mirror_node(link).map_err(state)?;
@@ -883,6 +920,11 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }
         if let Some(subject) = subject {
             transaction.clear_failure(subject).map_err(state)?;
+        }
+        if let Some(path) = settled {
+            transaction
+                .clear_failure(&RetrySubject::Local(path))
+                .map_err(state)?;
         }
         transaction.commit().map_err(state)?;
         match (writes.row, written) {
@@ -1044,6 +1086,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                         Effecting::Replan(error.to_string())
                                     }
                                     remote::UploadError::SignedOut => Effecting::SignedOut,
+                                    remote::UploadError::Unreachable(reason) => {
+                                        Effecting::Unreachable(reason)
+                                    }
                                     remote::UploadError::Busy
                                     | remote::UploadError::Unconfirmed(_)
                                     | remote::UploadError::Failed(_) => {
@@ -1126,6 +1171,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                         Effecting::Replan(error.to_string())
                                     }
                                     remote::UploadRevisionError::SignedOut => Effecting::SignedOut,
+                                    remote::UploadRevisionError::Unreachable(reason) => {
+                                        Effecting::Unreachable(reason)
+                                    }
                                     remote::UploadRevisionError::Busy
                                     | remote::UploadRevisionError::Unconfirmed(_)
                                     | remote::UploadRevisionError::Failed(_) => {
@@ -1266,7 +1314,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     PreviousVersion::Trashed(trashed) => Some(AuditEvent::TrashedLocally {
                         trashed_as: trashed.trashed_as.clone(),
                     }),
-                    PreviousVersion::Removed | PreviousVersion::LeftInTemporaries => None,
+                    PreviousVersion::Removed | PreviousVersion::LeftInTemporaries { .. } => None,
                 }
                 .map(|event| AuditEntry {
                     at: now.unix,
@@ -1303,8 +1351,11 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         path: destination.clone(),
                         trashed_as: trashed.trashed_as,
                     }),
-                    PreviousVersion::LeftInTemporaries => {
-                        self.problem(Problem::LeftInTemporaries(destination.clone()));
+                    PreviousVersion::LeftInTemporaries { reason } => {
+                        self.problem(Problem::LeftInTemporaries {
+                            path: destination.clone(),
+                            reason,
+                        });
                     }
                     PreviousVersion::Removed => {}
                 }
@@ -1393,6 +1444,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                     Effecting::Replan(error.to_string())
                                 }
                                 remote::CreateFolderError::SignedOut => Effecting::SignedOut,
+                                remote::CreateFolderError::Unreachable(reason) => {
+                                    Effecting::Unreachable(reason)
+                                }
                                 remote::CreateFolderError::Failed(_) => {
                                     Effecting::Failed(error.to_string())
                                 }
@@ -1509,6 +1563,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                             },
                             remote::MoveError::Changed => Effecting::Replan(error.to_string()),
                             remote::MoveError::SignedOut => Effecting::SignedOut,
+                            remote::MoveError::Unreachable(reason) => {
+                                Effecting::Unreachable(reason)
+                            }
                             remote::MoveError::Failed(_) => Effecting::Failed(error.to_string()),
                         })
                 })?;
@@ -1643,6 +1700,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         .map_err(|error| match error {
                             remote::TrashError::Changed => Effecting::Replan(error.to_string()),
                             remote::TrashError::SignedOut => Effecting::SignedOut,
+                            remote::TrashError::Unreachable(reason) => {
+                                Effecting::Unreachable(reason)
+                            }
                             remote::TrashError::Unconfirmed(_) | remote::TrashError::Failed(_) => {
                                 Effecting::Failed(error.to_string())
                             }
@@ -1817,12 +1877,27 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 self.local.discard_temp(temp);
                 Err(match error {
                     remote::DownloadError::SignedOut => Effecting::SignedOut,
+                    remote::DownloadError::Unreachable(reason) => Effecting::Unreachable(reason),
                     remote::DownloadError::Changed => Effecting::Replan(error.to_string()),
                     remote::DownloadError::Failed(_) => Effecting::Failed(error.to_string()),
                 })
             }
         }
     }
+}
+
+/// Whether a cycle's actions moved anything forward (a replan counts: the next cycle sees more).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Made,
+    None,
+}
+
+/// What a cycle's actions came to.
+struct Executed {
+    progress: Progress,
+    /// Actions reported, failed, or depending on one that is.
+    blocked: usize,
 }
 
 /// A local observation, or the reason there is none this cycle.
@@ -1932,16 +2007,14 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }
     }
 
-    /// Runs the plan in order; an action whose dependency did not happen is skipped. Returns
-    /// whether anything moved forward, and how many actions are blocked (reported, failed, or
-    /// depending on one that is).
+    /// Runs the plan in order; an action whose dependency did not happen is skipped.
     fn execute(
         &mut self,
         actions: &[PlannedAction],
         cycle: &mut Cycle<'_>,
-    ) -> Result<(bool, usize), Halt> {
+    ) -> Result<Executed, Halt> {
         let mut skipped: HashSet<ActionId> = HashSet::new();
-        let mut progress = false;
+        let mut progress = Progress::None;
         let mut blocked = 0;
         for planned in actions {
             let subject = retry_subject(&planned.action);
@@ -1965,7 +2038,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 continue;
             }
             match self.run_action(planned, cycle)? {
-                Settled::Done => progress = true,
+                Settled::Done => progress = Progress::Made,
                 Settled::Reported => blocked += 1,
                 Settled::Replan(reason) => {
                     skipped.insert(planned.id);
@@ -1981,7 +2054,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         self.problem(Problem::KeptChanging { path, reason });
                         blocked += 1;
                     } else {
-                        progress = true;
+                        progress = Progress::Made;
                     }
                 }
                 Settled::Failed(error) => {
@@ -1995,7 +2068,39 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 }
             }
         }
-        Ok((progress, blocked))
+        Ok(Executed { progress, blocked })
+    }
+
+    /// The failures whose subject is gone are about nothing any more: a row forgotten (a later
+    /// row may take its ID, and would wait for a delay that is not its own), a new local entry no
+    /// longer there (deleted before it could be uploaded). The remote subjects stay: the mirror
+    /// is not always complete.
+    fn forget_stale_failures(
+        &mut self,
+        synced: &SyncedTree,
+        observation: &LocalObservation,
+    ) -> Result<(), Halt> {
+        let present: HashSet<LocalPath> = entry_paths(observation).into_iter().flatten().collect();
+        let stale: Vec<RetrySubject> = self
+            .db
+            .load_failures()
+            .map_err(state)?
+            .into_iter()
+            .map(|failure| failure.subject)
+            .filter(|subject| match subject {
+                RetrySubject::Synced(id) => synced.get(*id).is_none(),
+                RetrySubject::Local(path) => !present.contains(path),
+                RetrySubject::Remote(_) => false,
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.db.begin().map_err(state)?;
+        for subject in &stale {
+            transaction.clear_failure(subject).map_err(state)?;
+        }
+        transaction.commit().map_err(state)
     }
 
     fn run(
@@ -2031,6 +2136,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             if let Err(problem) = check(&observed) {
                 return Ok(Outcome::Stopped(problem));
             }
+            if cycle == 0 {
+                self.forget_stale_failures(&synced, &observed.observation)?;
+            }
             let root = self.root_link().clone();
             let refreshed =
                 remote_mirror::refresh(self.db, self.remote, &root, self.interrupt, clock)?;
@@ -2047,7 +2155,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 device: self.settings.device.clone(),
                 time: now.local,
             };
-            let exclusions = exclusion::active(self.db).map_err(Halt::State)?;
+            let exclusions = exclusion::active(self.db).map_err(state)?;
             let mut plan = reconcile(
                 &synced,
                 &observed.observation,
@@ -2105,8 +2213,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 created: HashMap::new(),
                 exclusions,
             };
-            let (progress, blocked) = self.execute(&guarded.plan.actions, &mut cycle)?;
-            if !progress && requests.is_empty() {
+            let Executed { progress, blocked } = self.execute(&guarded.plan.actions, &mut cycle)?;
+            if progress == Progress::None && requests.is_empty() {
                 if refreshed.pending > 0 {
                     self.problem(Problem::RemoteStillChecking(refreshed.pending));
                     return Ok(match guarded.mass_deletion {
@@ -2148,6 +2256,18 @@ pub fn sync_once<L: LocalFs, R: RemoteDrive>(
         retries,
         settling,
     } = options;
+    // An exclusion left between its two steps (`pdrive exclude add` whose trash failed and whose
+    // folder could not be looked at again) is settled before anything is planned: its rows are
+    // still there, its local copy may not be, and a plan would read that as a local deletion and
+    // trash in Proton Drive the folder the user wanted kept there. Nothing to do, one query.
+    exclusion::resume(db, local, clock.now(), report).map_err(|error| match RecoverError::from(
+        error,
+    ) {
+        RecoverError::State(message) => SyncError::State(message),
+        RecoverError::Local(message) | RecoverError::KeptChanging(message) => {
+            SyncError::Local(message)
+        }
+    })?;
     let mut runner = Runner {
         db,
         settings,
@@ -2247,8 +2367,15 @@ pub enum RecoverError {
 impl From<exclusion::ResumeError> for RecoverError {
     fn from(error: exclusion::ResumeError) -> Self {
         match error {
-            exclusion::ResumeError::State(message) => Self::State(message),
-            exclusion::ResumeError::Local(message) => Self::Local(message),
+            exclusion::ResumeError::Exclusions(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::Settings(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::Synced(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::Mirror(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::Active(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::Complete(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::GiveUp(error) => Self::State(error.to_string()),
+            exclusion::ResumeError::NotSetUp => Self::State("pdrive is not set up".to_owned()),
+            exclusion::ResumeError::Local(error) => Self::Local(error.to_string()),
             error @ exclusion::ResumeError::KeptChanging => Self::KeptChanging(error.to_string()),
         }
     }

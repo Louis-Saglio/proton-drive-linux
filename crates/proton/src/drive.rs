@@ -17,32 +17,36 @@ use std::fmt;
 use std::sync::Mutex;
 
 mod download;
-pub use download::{DeclaredCheck, DownloadError, DownloadReport, FetchPublicKeysError};
+pub use download::{
+    DeclaredCheck, DownloadError, DownloadReport, DownloadSeenError, FetchPublicKeysError,
+    ListedBlocksError, RevisionPageError,
+};
 mod upload;
 pub use upload::{
-    AbortCause, CommitConfirmation, CommitReadBack, DraftCleanup, UPLOAD_BLOCK_SIZE, UploadError,
-    UploadRevisionError, UploadedFile, UploadedRevision,
+    AbortCause, BlockCheck, CommitConfirmation, CommitReadBack, DraftCleanup, KeptReason,
+    UPLOAD_BLOCK_SIZE, UnknownCommit, UploadBlockError, UploadError, UploadLinkError,
+    UploadRevisionError, UploadRevisionSeenError, UploadedFile, UploadedRevision,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::account::{AccountKeys, ByteCount};
+use crate::account::{AccountKeys, AddressId, ByteCount};
 use crate::api::{
     ApiCode, ApiFailure, Method, QueryName, QueryRefused, Route, RouteRefused, SendError,
     ServerTime,
 };
 use crate::crypto::{
-    ArmoredMessage, Compression, DecryptMessageError, DetachedSignature, EncryptSignedError,
-    EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose, LockedPrivateKey,
-    NameHash, NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
+    ArmoredMessage, Compression, DecryptAndVerifyError, DecryptMessageError, DetachedSignature,
+    EncryptSignedError, EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose,
+    LockedPrivateKey, NameHash, NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
     UnlockWithEncryptedPassphraseError, UnlockedPrivateKey, VerificationResult, decrypt_and_verify,
     decrypt_message, encrypt_signed, encrypt_with_detached_signature, generate_node_key, name_hash,
     random_passphrase, session_key_of, unlock_with_encrypted_passphrase,
 };
 use crate::ids::{LinkId, RevisionId, ShareId, VolumeId};
 use crate::sandbox::{
-    Ancestor, Reach, Sandbox, SandboxRefusal, TEST_FOLDER_NAME, check_ancestry,
-    precheck_destination, precheck_node,
+    Ancestor, AncestryRefusal, PrecheckDestinationRefusal, PrecheckNodeRefusal, Reach, Sandbox,
+    TEST_FOLDER_NAME, check_ancestry, precheck_destination, precheck_node,
 };
 use crate::session::{AuthenticatedClient, RequestError};
 
@@ -61,10 +65,14 @@ const UNSIGNED_HASH_KEYS_BEFORE: i64 = 1_627_776_000;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeName(String);
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a name cannot be empty")]
+pub struct EmptyName;
+
 impl NodeName {
-    pub fn new(name: String) -> Result<Self, NameError> {
+    pub fn new(name: String) -> Result<Self, EmptyName> {
         if name.is_empty() {
-            Err(NameError::Empty)
+            Err(EmptyName)
         } else {
             Ok(Self(name))
         }
@@ -74,11 +82,21 @@ impl NodeName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
 
-    fn from_plaintext(bytes: &[u8]) -> Result<Self, NameError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| NameError::NotUtf8)?;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum PlaintextNameError {
+    #[error("the decrypted name is not UTF-8")]
+    NotUtf8,
+    #[error("the decrypted name is empty")]
+    Empty,
+}
+
+impl NodeName {
+    fn from_plaintext(bytes: &[u8]) -> Result<Self, PlaintextNameError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| PlaintextNameError::NotUtf8)?;
         if text.is_empty() {
-            Err(NameError::Empty)
+            Err(PlaintextNameError::Empty)
         } else {
             Ok(Self(text.to_owned()))
         }
@@ -91,10 +109,12 @@ impl fmt::Display for NodeName {
     }
 }
 
+/// Why the name of a node read from the server is unreadable: kept in the node
+/// ([`RemoteNode::name`]), never an error of the read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
     #[error("the name cannot be decrypted: {0}")]
-    Undecryptable(DecryptMessageError),
+    Undecryptable(DecryptAndVerifyError),
     #[error("the decrypted name is not UTF-8")]
     NotUtf8,
     #[error("the decrypted name is empty")]
@@ -214,13 +234,22 @@ impl ModificationTime {
     }
 
     /// `(year, month, day, hour, minute, second)` in UTC.
+    ///
+    /// # Panics
+    ///
+    /// Never: see the `expect` below.
     #[must_use]
     pub fn utc(self) -> (i64, u32, u32, u32, u32, u32) {
         let days = self.unix_seconds.div_euclid(86_400);
         let second_of_day = self.unix_seconds.rem_euclid(86_400);
         let (year, month, day) = crate::time::civil_from_days(days);
-        // Below 86 400 by construction.
-        let second_of_day = u32::try_from(second_of_day).unwrap_or(0);
+        #[expect(
+            clippy::expect_used,
+            reason = "`second_of_day` is a `rem_euclid(86_400)`, so in 0..=86_399: never negative \
+                      nor above `u32::MAX`"
+        )]
+        let second_of_day =
+            u32::try_from(second_of_day).expect("a second of the day is in 0..86_400");
         (
             year,
             month,
@@ -345,7 +374,7 @@ pub enum AttributesError {
     #[error("the node key is not available to decrypt them")]
     NodeKeyUnavailable,
     #[error("they cannot be decrypted: {0}")]
-    Undecryptable(DecryptMessageError),
+    Undecryptable(DecryptAndVerifyError),
     #[error("they are not a JSON object")]
     NotJson,
 }
@@ -387,7 +416,7 @@ pub enum HashKeyError {
     #[error("the node key is not available to decrypt it")]
     NodeKeyUnavailable,
     #[error("the hash key cannot be decrypted: {0}")]
-    Undecryptable(DecryptMessageError),
+    Undecryptable(DecryptAndVerifyError),
 }
 
 /// Which signed part of a node a verification result is about.
@@ -516,7 +545,7 @@ pub struct MyFiles {
     share: ShareId,
     /// The address the share belongs to: its primary key signs everything written in "My
     /// files" (note 02 § 4.2, « quelle adresse signe ? »).
-    share_address_id: String,
+    share_address_id: AddressId,
     share_signature: VerificationResult,
     root_node: RemoteNode,
     root: UnlockedFolder,
@@ -625,15 +654,6 @@ fn present(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.is_empty())
 }
 
-/// A link whose shape contradicts the API's own rules: the response is not trusted.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum UnexpectedLink {
-    #[error("node {link_id} has type {kind}, which pdrive does not know (or no details for it)")]
-    Kind { link_id: LinkId, kind: i64 },
-    #[error("node {link_id} is in state {state}, which pdrive does not know")]
-    State { link_id: LinkId, state: i64 },
-}
-
 /// Public keys of one of the account's own addresses. Another person's address (a collaborator
 /// writing in a shared folder) gives none: the signature is then reported as `NoKey`.
 fn own_public_keys<'a>(account: &'a AccountKeys, email: Option<&str>) -> Vec<&'a PublicKey> {
@@ -656,6 +676,10 @@ fn tolerate_legacy(result: VerificationResult, created: i64, cutoff: i64) -> Ver
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(transparent)]
+pub struct DecodeNodeError(#[from] UnexpectedLink);
+
 /// Decrypts one node with its parent's key (sequence S-NODE, note 02 § 6.3). Cryptographic
 /// failures are recorded in the node; only a structurally impossible link is an error.
 fn decode_node(
@@ -663,8 +687,18 @@ fn decode_node(
     parent_key: &UnlockedPrivateKey,
     account: &AccountKeys,
     now: ServerTime,
-) -> Result<ListedNode, UnexpectedLink> {
-    decode_node_keeping_file_key(raw, parent_key, account, now).map(|(listed, _)| listed)
+) -> Result<ListedNode, DecodeNodeError> {
+    let (listed, _) = decode_node_keeping_file_key(raw, parent_key, account, now)?;
+    Ok(listed)
+}
+
+/// A link whose shape contradicts the API's own rules: the response is not trusted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnexpectedLink {
+    #[error("node {link_id} has type {kind}, which pdrive does not know (or no details for it)")]
+    Kind { link_id: LinkId, kind: i64 },
+    #[error("node {link_id} is in state {state}, which pdrive does not know")]
+    State { link_id: LinkId, state: i64 },
 }
 
 /// [`decode_node`], and for a file whose key unlocked, that key: what opens its content. Kept
@@ -758,7 +792,10 @@ fn decode_node_keeping_file_key(
                 link.create_time,
                 UNSIGNED_NAMES_BEFORE,
             ));
-            NodeName::from_plaintext(plaintext.expose())
+            NodeName::from_plaintext(plaintext.expose()).map_err(|error| match error {
+                PlaintextNameError::NotUtf8 => NameError::NotUtf8,
+                PlaintextNameError::Empty => NameError::Empty,
+            })
         }
         Err(error) => Err(NameError::Undecryptable(error)),
     };
@@ -888,7 +925,7 @@ struct RawShare {
     #[serde(default)]
     passphrase_signature: Option<String>,
     #[serde(rename = "AddressID")]
-    address_id: String,
+    address_id: AddressId,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -913,7 +950,7 @@ pub enum OpenMyFilesError {
     #[error("the root of \"My files\" is not a folder at the root of its share")]
     RootNotAFolder,
     #[error(transparent)]
-    RootLink(UnexpectedLink),
+    RootLink(DecodeNodeError),
     #[error("the root folder of \"My files\" cannot be unlocked: {0}")]
     RootKey(NodeKeyError),
 }
@@ -946,7 +983,7 @@ pub fn open_my_files(
     let address = account
         .addresses()
         .iter()
-        .find(|address| address.id().as_str() == share.address_id)
+        .find(|address| *address.id() == share.address_id)
         .ok_or(OpenMyFilesError::UnknownShareAddress)?;
     let decryption_keys: Vec<&UnlockedPrivateKey> = address
         .keys()
@@ -1011,40 +1048,6 @@ struct LinksRequest<'a> {
 #[serde(rename_all = "PascalCase")]
 struct LinksResponse {
     links: Vec<RawLinkDetails>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ListFolderError {
-    #[error(transparent)]
-    Request(RequestError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Query(QueryRefused),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from {route} (line {line}, column {column})")]
-    Unexpected {
-        route: &'static str,
-        line: usize,
-        column: usize,
-    },
-    #[error("the listing of folder {folder} came back to a page already seen; incomplete")]
-    PaginationLoop { folder: LinkId },
-    #[error("the listing of folder {folder} announced more pages without saying where; incomplete")]
-    PaginationWithoutAnchor { folder: LinkId },
-    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
-    NoServerTime,
-    #[error(
-        "node {link_id} was listed in folder {folder} but its metadata did not come back (deleted \
-         meanwhile?); listing incomplete, try again"
-    )]
-    Missing { folder: LinkId, link_id: LinkId },
-    #[error("node {link_id} is no longer in folder {folder} (moved meanwhile?); try again")]
-    Moved { folder: LinkId, link_id: LinkId },
-    #[error("Proton returned node {link_id}, which was not asked for")]
-    Unrequested { link_id: LinkId },
-    #[error(transparent)]
-    Link(UnexpectedLink),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1121,8 +1124,46 @@ pub fn list_children(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ListFolderError {
+    #[error(transparent)]
+    Request(RequestError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Query(QueryRefused),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from {route} (line {line}, column {column})")]
+    Unexpected {
+        route: &'static str,
+        line: usize,
+        column: usize,
+    },
+    #[error("the listing of folder {folder} came back to a page already seen; incomplete")]
+    PaginationLoop { folder: LinkId },
+    #[error("the listing of folder {folder} announced more pages without saying where; incomplete")]
+    PaginationWithoutAnchor { folder: LinkId },
+    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
+    NoServerTime,
+    #[error(
+        "node {link_id} was listed in folder {folder} but its metadata did not come back (deleted \
+         meanwhile?); listing incomplete, try again"
+    )]
+    Missing { folder: LinkId, link_id: LinkId },
+    #[error("node {link_id} is no longer in folder {folder} (moved meanwhile?); try again")]
+    Moved { folder: LinkId, link_id: LinkId },
+    #[error("Proton returned node {link_id}, which was not asked for")]
+    Unrequested { link_id: LinkId },
+    #[error(transparent)]
+    Link(DecodeNodeError),
+}
+
 /// Every child of `folder`, decrypted, in the order of the listing (which the API does not
 /// define). All or nothing: if any page or batch fails, so does the listing.
+///
+/// # Panics
+///
+/// Never: see the `expect` below.
 pub fn list_folder(
     client: &AuthenticatedClient,
     account: &AccountKeys,
@@ -1152,13 +1193,15 @@ pub fn list_folder(
         .map_err(ListFolderError::Route)?;
     let mut nodes = Vec::with_capacity(ids.len());
     for batch in ids.chunks(MAX_LINKS_PER_BATCH) {
-        let request = serde_json::to_vec(&LinksRequest { link_ids: batch }).map_err(|error| {
-            ListFolderError::Unexpected {
-                route: "volumes/{id}/links (request)",
-                line: error.line(),
-                column: error.column(),
-            }
-        })?;
+        #[expect(
+            clippy::expect_used,
+            reason = "`LinksRequest` derives `Serialize` over a list of `LinkId`s, which serialize \
+                      as strings; serde_json only fails on a failing writer (a `Vec` never \
+                      fails), a map with non-string keys or a failing custom `Serialize`, none \
+                      of which it has"
+        )]
+        let request = serde_json::to_vec(&LinksRequest { link_ids: batch })
+            .expect("a list of strings always serializes");
         let body = client
             .request(&links, Some(&request))
             .map_err(ListFolderError::Request)?;
@@ -1434,12 +1477,15 @@ fn read_links(
         .map_err(ReadLinksError::Route)?;
     let mut found = HashMap::new();
     for batch in ids.chunks(MAX_LINKS_PER_BATCH) {
-        let request = serde_json::to_vec(&LinksRequest { link_ids: batch }).map_err(|error| {
-            ReadLinksError::Unexpected {
-                line: error.line(),
-                column: error.column(),
-            }
-        })?;
+        #[expect(
+            clippy::expect_used,
+            reason = "`LinksRequest` derives `Serialize` over a list of `LinkId`s, which serialize \
+                      as strings; serde_json only fails on a failing writer (a `Vec` never \
+                      fails), a map with non-string keys or a failing custom `Serialize`, none \
+                      of which it has"
+        )]
+        let request = serde_json::to_vec(&LinksRequest { link_ids: batch })
+            .expect("a list of strings always serializes");
         let body = client
             .request(&route, Some(&request))
             .map_err(ReadLinksError::Request)?;
@@ -1475,7 +1521,7 @@ pub enum ReadLinkStatesError {
     #[error(transparent)]
     Read(ReadLinksError),
     #[error(transparent)]
-    Link(UnexpectedLink),
+    Link(ClearStateError),
 }
 
 /// [`LinkState`] of each of `ids`, by batches of [`MAX_LINKS_PER_BATCH`]; a node the server
@@ -1501,14 +1547,23 @@ pub fn read_link_states(
         .collect()
 }
 
+/// A link whose kind or state, as sent in clear, contradicts the API's own rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClearStateError {
+    #[error("node {link_id} has type {kind}, which pdrive does not know (or no details for it)")]
+    Kind { link_id: LinkId, kind: i64 },
+    #[error("node {link_id} is in state {state}, which pdrive does not know")]
+    State { link_id: LinkId, state: i64 },
+}
+
 /// Kind and state of a link as the server sends them in clear, with the rule of the listing:
 /// a file without an active revision is a draft whatever its state says.
-fn clear_state(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), UnexpectedLink> {
+fn clear_state(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), ClearStateError> {
     let kind = match (raw.link.kind, &raw.folder, &raw.file) {
         (1, Some(_), _) => NodeKind::Folder,
         (2, _, Some(_)) => NodeKind::File,
         (kind, ..) => {
-            return Err(UnexpectedLink::Kind {
+            return Err(ClearStateError::Kind {
                 link_id: raw.link.link_id.clone(),
                 kind,
             });
@@ -1524,7 +1579,7 @@ fn clear_state(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), Unexpected
         1 => NodeState::Active,
         2 => NodeState::Trashed,
         state => {
-            return Err(UnexpectedLink::State {
+            return Err(ClearStateError::State {
                 link_id: raw.link.link_id.clone(),
                 state,
             });
@@ -1561,7 +1616,9 @@ pub enum ReadNodesError {
     #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
     NoServerTime,
     #[error(transparent)]
-    Link(UnexpectedLink),
+    State(ClearStateError),
+    #[error(transparent)]
+    Link(DecodeNodeError),
 }
 
 /// Each of `ids` as the server has it now (`POST …/links`, by batches), decrypted when
@@ -1582,7 +1639,7 @@ pub fn read_nodes<'k>(
         .ok_or(ReadNodesError::NoServerTime)?;
     raw.into_iter()
         .map(|(link_id, raw)| {
-            let (kind, state) = clear_state(&raw).map_err(ReadNodesError::Link)?;
+            let (kind, state) = clear_state(&raw).map_err(ReadNodesError::State)?;
             let read = match raw.link.parent_link_id.as_ref().and_then(parent_folder) {
                 Some(folder) => NodeRead::Decoded(Box::new(
                     decode_node(raw, &folder.key, account, now).map_err(ReadNodesError::Link)?,
@@ -1602,20 +1659,20 @@ pub fn read_nodes<'k>(
         .collect()
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum CheckSandboxError {
-    #[error(transparent)]
-    Refused(SandboxRefusal),
-    #[error("cannot read the ancestors of the node to check the sandbox: {0}")]
-    Read(ReadLinksError),
-}
-
 fn ancestor_of(raw: &RawLinkDetails) -> Ancestor {
     Ancestor {
         link_id: raw.link.link_id.clone(),
         parent: raw.link.parent_link_id.clone(),
         is_active_folder: raw.link.kind == 1 && raw.link.state == 1,
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CheckSandboxError {
+    #[error(transparent)]
+    Refused(AncestryRefusal),
+    #[error("cannot read the ancestors of the node to check the sandbox: {0}")]
+    Read(ReadLinksError),
 }
 
 /// The second step of the guard (`sandbox.rs`): follows each target's `ParentLinkID`s, as the
@@ -1753,7 +1810,7 @@ fn share_signer<'a>(account: &'a AccountKeys, my_files: &MyFiles) -> Option<Shar
     let address = account
         .addresses()
         .iter()
-        .find(|address| address.id().as_str() == my_files.share_address_id)?;
+        .find(|address| *address.id() == my_files.share_address_id)?;
     Some(ShareSigner {
         email: address.email().as_str(),
         key: address.primary_key()?.key(),
@@ -1785,11 +1842,56 @@ struct CreatedFolderId {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum CreateFolderError {
+pub enum ReadBackError {
     #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
+    Link(DecodeNodeError),
+    #[error("its name: {0}")]
+    Name(NameError),
+    #[error("its key: {0}")]
+    NodeKey(NodeKeyError),
+    #[error("its extended attributes: {0}")]
+    Attributes(AttributesError),
+    #[error("it does not decode as a folder")]
+    NotAFolder,
+}
+
+/// What must decode back from a node pdrive has just written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBack {
+    Name,
+    NameAndKey,
+    /// Everything, and as a folder.
+    Folder,
+}
+
+/// The node a write produced, decoded from what pdrive sent by the same code as any listed
+/// node: what a write returns has been decrypted and verified, not assumed.
+fn read_back(
+    decoded: Result<ListedNode, DecodeNodeError>,
+    needs: ReadBack,
+) -> Result<ListedNode, ReadBackError> {
+    let listed = decoded.map_err(ReadBackError::Link)?;
+    if let Err(error) = &listed.node.name {
+        return Err(ReadBackError::Name(error.clone()));
+    }
+    if needs != ReadBack::Name
+        && let Err(error) = &listed.node.node_key
+    {
+        return Err(ReadBackError::NodeKey(error.clone()));
+    }
+    if needs == ReadBack::Folder {
+        if let Err(error) = &listed.node.attributes {
+            return Err(ReadBackError::Attributes(error.clone()));
+        }
+        if listed.folder.is_none() {
+            return Err(ReadBackError::NotAFolder);
+        }
+    }
+    Ok(listed)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateFolderInError {
     #[error("nothing can be created in this folder: {0}")]
     ParentHashKey(HashKeyError),
     #[error("Proton's clock is unknown (no readable Date header): keys cannot be dated")]
@@ -1817,8 +1919,14 @@ pub enum CreateFolderError {
     // Deliberately without the parser's message: it may quote values of the response.
     #[error("unexpected response from volumes/{{id}}/folders (line {line}, column {column})")]
     Unexpected { line: usize, column: usize },
-    #[error("folder {0} was created, but what pdrive sent cannot be read back: please report")]
-    CreatedButUnreadable(LinkId),
+    #[error(
+        "folder {link_id} was created, but what pdrive sent cannot be read back: please report"
+    )]
+    CreatedButUnreadable {
+        link_id: LinkId,
+        #[source]
+        cause: ReadBackError,
+    },
 }
 
 /// `POST drive/v2/volumes/{v}/folders` (note 02 § 9.1, `nodes/cryptoService.ts:751-814`): a
@@ -1834,18 +1942,18 @@ fn create_folder_in(
     my_files: &MyFiles,
     parent: &UnlockedFolder,
     name: &NewName,
-) -> Result<ListedNode, CreateFolderError> {
+) -> Result<ListedNode, CreateFolderInError> {
     let parent_hash_key = parent
         .hash_key
         .as_ref()
-        .map_err(|error| CreateFolderError::ParentHashKey(error.clone()))?;
+        .map_err(|error| CreateFolderInError::ParentHashKey(error.clone()))?;
     let now = client
         .api()
         .server_time()
-        .ok_or(CreateFolderError::NoServerTime)?;
-    let signer = share_signer(account, my_files).ok_or(CreateFolderError::NoSigningKey)?;
+        .ok_or(CreateFolderInError::NoServerTime)?;
+    let signer = share_signer(account, my_files).ok_or(CreateFolderInError::NoSigningKey)?;
     let node_key =
-        generate_node_key(KeyPurpose::Folder, now).map_err(CreateFolderError::NodeKey)?;
+        generate_node_key(KeyPurpose::Folder, now).map_err(CreateFolderInError::NodeKey)?;
     let (passphrase, passphrase_signature) = encrypt_with_detached_signature(
         node_key.passphrase.expose(),
         parent.key.public_key(),
@@ -1853,7 +1961,7 @@ fn create_folder_in(
         signer.key,
         now,
     )
-    .map_err(CreateFolderError::Passphrase)?;
+    .map_err(CreateFolderInError::Passphrase)?;
     let encrypted_name = encrypt_signed(
         name.as_str().as_bytes(),
         parent.key.public_key(),
@@ -1862,9 +1970,9 @@ fn create_folder_in(
         Compression::None,
         now,
     )
-    .map_err(CreateFolderError::Name)?;
+    .map_err(CreateFolderInError::Name)?;
     let hash = name_hash(parent_hash_key, name.as_str());
-    let hash_key = random_passphrase().map_err(CreateFolderError::Randomness)?;
+    let hash_key = random_passphrase().map_err(CreateFolderInError::Randomness)?;
     let encrypted_hash_key = encrypt_signed(
         hash_key.expose(),
         node_key.unlocked.public_key(),
@@ -1873,7 +1981,7 @@ fn create_folder_in(
         Compression::None,
         now,
     )
-    .map_err(CreateFolderError::HashKey)?;
+    .map_err(CreateFolderInError::HashKey)?;
     let body = serde_json::json!({
         "ParentLinkID": parent.link_id.as_str(),
         "NodeKey": node_key.locked.armored(),
@@ -1889,31 +1997,29 @@ fn create_folder_in(
         Method::Post,
         &format!("drive/v2/volumes/{}/folders", my_files.volume),
     )
-    .map_err(CreateFolderError::Route)?;
+    .map_err(CreateFolderInError::Route)?;
     let response = match client.request(&route, Some(body.to_string().as_bytes())) {
         Ok(response) => response,
         Err(error) => {
             return Err(match api_failure(&error).and_then(|failure| failure.code) {
-                Some(ApiCode::AlreadyExists) => CreateFolderError::AlreadyExists {
+                Some(ApiCode::AlreadyExists) => CreateFolderInError::AlreadyExists {
                     conflict: api_failure(&error)
                         .and_then(|failure| failure.conflict.link_id.clone()),
                 },
                 // 2011 is also documented for a parent that does not exist (note 02 § 16.3).
                 Some(ApiCode::NotExists | ApiCode::NotEnoughPermissions) => {
-                    CreateFolderError::ParentNotFound
+                    CreateFolderInError::ParentNotFound
                 }
-                _ => CreateFolderError::Request(error),
+                _ => CreateFolderInError::Request(error),
             });
         }
     };
     let created: CreatedFolder =
-        serde_json::from_slice(&response).map_err(|error| CreateFolderError::Unexpected {
+        serde_json::from_slice(&response).map_err(|error| CreateFolderInError::Unexpected {
             line: error.line(),
             column: error.column(),
         })?;
     let link_id = created.folder.id;
-    // The node as the server now holds it, decoded by the same code as any listed node: what
-    // pdrive returns has been decrypted and verified, not assumed.
     let sent = RawLinkDetails {
         link: RawLink {
             link_id: link_id.clone(),
@@ -1935,11 +2041,16 @@ fn create_folder_in(
         }),
         file: None,
     };
-    match decode_node(sent, &parent.key, account, now) {
-        Ok(listed) if listed.node.is_readable() && listed.folder.is_some() => Ok(listed),
-        _ => Err(CreateFolderError::CreatedButUnreadable(link_id)),
-    }
+    read_back(
+        decode_node(sent, &parent.key, account, now),
+        ReadBack::Folder,
+    )
+    .map_err(|cause| CreateFolderInError::CreatedButUnreadable { link_id, cause })
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct CreateTestFolderError(#[from] pub CreateFolderInError);
 
 /// The one write outside the sandbox: creating the test folder itself,
 /// `proton-drive-linux-tests/`, at the root of "My files", so that a sandbox can then be built
@@ -1948,9 +2059,15 @@ pub fn create_test_folder(
     client: &AuthenticatedClient,
     account: &AccountKeys,
     my_files: &MyFiles,
-) -> Result<ListedNode, CreateFolderError> {
+) -> Result<ListedNode, CreateTestFolderError> {
     let name = NewName(TEST_FOLDER_NAME.to_owned());
-    create_folder_in(client, account, my_files, &my_files.root, &name)
+    Ok(create_folder_in(
+        client,
+        account,
+        my_files,
+        &my_files.root,
+        &name,
+    )?)
 }
 
 /// What happened to one node of a trash or restore batch.
@@ -1968,37 +2085,6 @@ pub enum BatchOutcome {
     /// (the JS SDK counts it as done, `nodes/apiService.ts:730-737`; pdrive does not guess).
     Unknown,
 }
-
-#[derive(Debug, thiserror::Error)]
-pub enum ChangeTrashStateError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error("at most {MAX_NODES_PER_BATCH} nodes per batch (got {0})")]
-    TooMany(usize),
-    #[error("node {0} is given twice")]
-    Duplicate(LinkId),
-    #[error("node {0} is not in the state this operation starts from")]
-    WrongState(LinkId),
-    #[error(transparent)]
-    Read(ReadLinksError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Request(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from the batch (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct TrashError(pub ChangeTrashStateError);
-
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct RestoreError(pub ChangeTrashStateError);
 
 /// Which way a batch goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2019,106 +2105,6 @@ struct BatchItem {
     link_id: String,
     #[serde(rename = "Response")]
     response: serde_json::Value,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum RenameError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error("the folder given is not the one the node was listed in")]
-    WrongParent,
-    #[error("the root of \"My files\" cannot be renamed")]
-    Root,
-    #[error("nothing can be renamed in this folder: {0}")]
-    ParentHashKey(HashKeyError),
-    #[error(transparent)]
-    Read(ReadLinksError),
-    #[error("the node no longer exists")]
-    Vanished,
-    #[error("the node changed since it was listed (moved, renamed or trashed); list it again")]
-    Changed,
-    #[error("Proton's clock is unknown (no readable Date header): nothing can be signed")]
-    NoServerTime,
-    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
-    NoSigningKey,
-    #[error("the session key of the current name cannot be recovered: {0}")]
-    NameSessionKey(SessionKeyError),
-    #[error("cannot encrypt the new name: {0}")]
-    Name(EncryptSignedError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error("a file or folder with this name already exists there")]
-    AlreadyExists { conflict: Option<LinkId> },
-    #[error("Proton says the node changed meanwhile (2000); list it again")]
-    OutOfSync,
-    #[error("the node no longer exists or is not active")]
-    NotFound,
-    #[error(transparent)]
-    Request(RequestError),
-    #[error("node {0} was renamed, but what pdrive sent cannot be read back: please report")]
-    RenamedButUnreadable(LinkId),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum MoveNodeError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error("the folder given is not the one the node was listed in")]
-    WrongParent,
-    #[error("the root of \"My files\" cannot be moved")]
-    Root,
-    #[error("a folder cannot be moved into itself")]
-    IntoItself,
-    #[error("nothing can be moved into this folder: {0}")]
-    DestinationHashKey(HashKeyError),
-    #[error(transparent)]
-    Read(ReadLinksError),
-    #[error("the node no longer exists")]
-    Vanished,
-    #[error("the node changed since it was listed (moved, renamed or trashed); list it again")]
-    Changed,
-    #[error("Proton's clock is unknown (no readable Date header): nothing can be signed")]
-    NoServerTime,
-    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
-    NoSigningKey,
-    #[error("the session key of the current name cannot be recovered: {0}")]
-    NameSessionKey(SessionKeyError),
-    #[error("the session key of the node's passphrase cannot be recovered: {0}")]
-    PassphraseSessionKey(SessionKeyError),
-    #[error("the node's passphrase cannot be decrypted: {0}")]
-    PassphraseUndecryptable(DecryptMessageError),
-    #[error("cannot encrypt the name for the new folder: {0}")]
-    Name(EncryptSignedError),
-    #[error("cannot encrypt the passphrase for the new folder: {0}")]
-    Passphrase(EncryptWithDetachedSignatureError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error("a file or folder with this name already exists there")]
-    AlreadyExists { conflict: Option<LinkId> },
-    #[error("Proton says the node changed meanwhile, or the move is impossible (2000)")]
-    OutOfSync,
-    #[error("the destination folder no longer exists or is not active")]
-    DestinationNotFound,
-    #[error(transparent)]
-    Request(RequestError),
-    #[error("node {0} was moved, but what pdrive sent cannot be read back: please report")]
-    MovedButUnreadable(LinkId),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CheckDownloadError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error(transparent)]
-    Read(ReadLinksError),
-    #[error("the file no longer exists")]
-    Vanished,
 }
 
 /// What the server says a revision of a file is (`RevisionState`, `driveTypes.ts:5115`).
@@ -2159,18 +2145,6 @@ struct RawRevisionSummary {
     size: u64,
     #[serde(rename = "ClientUID")]
     client_uid: Option<String>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ListRevisionsError {
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Request(RequestError),
-    #[error("unexpected list of revisions from the server (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
-    #[error("revision {revision_id} has state {state}, which pdrive does not know")]
-    State { revision_id: RevisionId, state: i64 },
 }
 
 /// Reads and writes "My files", within a [`Sandbox`].
@@ -2214,15 +2188,19 @@ impl<'a> DriveClient<'a> {
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
+}
 
-    fn check(
-        &self,
-        known: &HashMap<LinkId, RawLinkDetails>,
-        targets: &[(&LinkId, Reach)],
-    ) -> Result<(), CheckSandboxError> {
-        check_sandbox(self.client, self.my_files, &self.sandbox, known, targets)
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum CreateFolderError {
+    #[error(transparent)]
+    Sandbox(PrecheckDestinationRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error(transparent)]
+    Create(#[from] CreateFolderInError),
+}
 
+impl DriveClient<'_> {
     /// A new folder `name` in `parent`.
     pub fn create_folder(
         &self,
@@ -2231,11 +2209,69 @@ impl<'a> DriveClient<'a> {
     ) -> Result<ListedNode, CreateFolderError> {
         precheck_destination(&self.sandbox, &self.my_files.root.link_id, &parent.link_id)
             .map_err(CreateFolderError::Sandbox)?;
-        self.check(&HashMap::new(), &[(&parent.link_id, Reach::BelowOrSelf)])
-            .map_err(CreateFolderError::Ancestry)?;
-        create_folder_in(self.client, self.account, self.my_files, parent, name)
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &HashMap::new(),
+            &[(&parent.link_id, Reach::BelowOrSelf)],
+        )
+        .map_err(CreateFolderError::Ancestry)?;
+        Ok(create_folder_in(
+            self.client,
+            self.account,
+            self.my_files,
+            parent,
+            name,
+        )?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum RenameError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error("the folder given is not the one the node was listed in")]
+    WrongParent,
+    #[error("the root of \"My files\" cannot be renamed")]
+    Root,
+    #[error("nothing can be renamed in this folder: {0}")]
+    ParentHashKey(HashKeyError),
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error("the node no longer exists")]
+    Vanished,
+    #[error("the node changed since it was listed (moved, renamed or trashed); list it again")]
+    Changed,
+    #[error("Proton's clock is unknown (no readable Date header): nothing can be signed")]
+    NoServerTime,
+    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
+    NoSigningKey,
+    #[error("the session key of the current name cannot be recovered: {0}")]
+    NameSessionKey(SessionKeyError),
+    #[error("cannot encrypt the new name: {0}")]
+    Name(EncryptSignedError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error("a file or folder with this name already exists there")]
+    AlreadyExists { conflict: Option<LinkId> },
+    #[error("Proton says the node changed meanwhile (2000); list it again")]
+    OutOfSync,
+    #[error("the node no longer exists or is not active")]
+    NotFound,
+    #[error(transparent)]
+    Request(RequestError),
+    #[error("node {link_id} was renamed, but what pdrive sent cannot be read back: please report")]
+    RenamedButUnreadable {
+        link_id: LinkId,
+        #[source]
+        cause: ReadBackError,
+    },
+}
+
+impl DriveClient<'_> {
     /// `PUT drive/v2/volumes/{v}/links/{l}/rename` (note 02 § 9.2): the new name under the
     /// session key of the current one, its `Hash` under the parent's hash key, `OriginalHash`
     /// the server's current `NameHash`. `parent` is the folder `node` was listed in.
@@ -2273,8 +2309,14 @@ impl<'a> DriveClient<'a> {
             return Err(RenameError::Changed);
         }
         let original_hash = present(current.link.name_hash.clone()).ok_or(RenameError::Root)?;
-        self.check(&fresh, &[(&node.link_id, Reach::Below)])
-            .map_err(RenameError::Ancestry)?;
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &fresh,
+            &[(&node.link_id, Reach::Below)],
+        )
+        .map_err(RenameError::Ancestry)?;
         let now = self
             .client
             .api()
@@ -2328,12 +2370,72 @@ impl<'a> DriveClient<'a> {
         encrypted_name.armored().clone_into(&mut renamed.link.name);
         renamed.link.name_hash = Some(hash.as_str().to_owned());
         renamed.link.name_signature_email = Some(signer.email.to_owned());
-        match decode_node(renamed, &parent.key, self.account, now) {
-            Ok(listed) if listed.node.name.is_ok() => Ok(listed),
-            _ => Err(RenameError::RenamedButUnreadable(node.link_id.clone())),
-        }
+        read_back(
+            decode_node(renamed, &parent.key, self.account, now),
+            ReadBack::Name,
+        )
+        .map_err(|cause| RenameError::RenamedButUnreadable {
+            link_id: node.link_id.clone(),
+            cause,
+        })
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum MoveNodeError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error(transparent)]
+    DestinationSandbox(PrecheckDestinationRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error("the folder given is not the one the node was listed in")]
+    WrongParent,
+    #[error("the root of \"My files\" cannot be moved")]
+    Root,
+    #[error("a folder cannot be moved into itself")]
+    IntoItself,
+    #[error("nothing can be moved into this folder: {0}")]
+    DestinationHashKey(HashKeyError),
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error("the node no longer exists")]
+    Vanished,
+    #[error("the node changed since it was listed (moved, renamed or trashed); list it again")]
+    Changed,
+    #[error("Proton's clock is unknown (no readable Date header): nothing can be signed")]
+    NoServerTime,
+    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
+    NoSigningKey,
+    #[error("the session key of the current name cannot be recovered: {0}")]
+    NameSessionKey(SessionKeyError),
+    #[error("the session key of the node's passphrase cannot be recovered: {0}")]
+    PassphraseSessionKey(SessionKeyError),
+    #[error("the node's passphrase cannot be decrypted: {0}")]
+    PassphraseUndecryptable(DecryptMessageError),
+    #[error("cannot encrypt the name for the new folder: {0}")]
+    Name(EncryptSignedError),
+    #[error("cannot encrypt the passphrase for the new folder: {0}")]
+    Passphrase(EncryptWithDetachedSignatureError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error("a file or folder with this name already exists there")]
+    AlreadyExists { conflict: Option<LinkId> },
+    #[error("Proton says the node changed meanwhile, or the move is impossible (2000)")]
+    OutOfSync,
+    #[error("the destination folder no longer exists or is not active")]
+    DestinationNotFound,
+    #[error(transparent)]
+    Request(RequestError),
+    #[error("node {link_id} was moved, but what pdrive sent cannot be read back: please report")]
+    MovedButUnreadable {
+        link_id: LinkId,
+        #[source]
+        cause: ReadBackError,
+    },
+}
+
+impl DriveClient<'_> {
     /// `PUT drive/v2/volumes/{v}/links/{l}/move` (note 02 § 9.3), with the name the node takes
     /// in its new folder, so that a move and a rename are one request (note 12 § 4.3). The name
     /// keeps its session key and the passphrase too, both re-encrypted to the new parent's key;
@@ -2350,7 +2452,7 @@ impl<'a> DriveClient<'a> {
         precheck_node(&self.sandbox, root, &node.link_id, node.parent.as_ref())
             .map_err(MoveNodeError::Sandbox)?;
         precheck_destination(&self.sandbox, root, &new_parent.link_id)
-            .map_err(MoveNodeError::Sandbox)?;
+            .map_err(MoveNodeError::DestinationSandbox)?;
         if node.parent.is_none() || node.name_hash.is_none() {
             return Err(MoveNodeError::Root);
         }
@@ -2375,7 +2477,10 @@ impl<'a> DriveClient<'a> {
             return Err(MoveNodeError::Changed);
         }
         let original_hash = present(current.link.name_hash.clone()).ok_or(MoveNodeError::Root)?;
-        self.check(
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
             &fresh,
             &[
                 (&node.link_id, Reach::Below),
@@ -2472,12 +2577,22 @@ impl<'a> DriveClient<'a> {
             moved.link.node_passphrase_signature = Some(passphrase_signature.armored().to_owned());
             moved.link.signature_email = Some(signer.email.to_owned());
         }
-        match decode_node(moved, &new_parent.key, self.account, now) {
-            Ok(listed) if listed.node.name.is_ok() && listed.node.node_key.is_ok() => Ok(listed),
-            _ => Err(MoveNodeError::MovedButUnreadable(node.link_id.clone())),
-        }
+        read_back(
+            decode_node(moved, &new_parent.key, self.account, now),
+            ReadBack::NameAndKey,
+        )
+        .map_err(|cause| MoveNodeError::MovedButUnreadable {
+            link_id: node.link_id.clone(),
+            cause,
+        })
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct TrashError(pub ChangeTrashStateError);
+
+impl DriveClient<'_> {
     /// `POST drive/v2/volumes/{v}/trash_multiple` (note 02 § 9.6): into Proton's trash, from
     /// which the web client restores. A folder takes its whole subtree with it. One batch of at
     /// most [`MAX_NODES_PER_BATCH`] nodes, all active; the outcome is given node by node.
@@ -2485,7 +2600,13 @@ impl<'a> DriveClient<'a> {
         self.change_trash_state(nodes, TrashDirection::ToTrash)
             .map_err(TrashError)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct RestoreError(pub ChangeTrashStateError);
+
+impl DriveClient<'_> {
     /// `PUT drive/v2/volumes/{v}/trash/restore_multiple` (note 02 § 9.6): back to where they
     /// were. One batch of at most [`MAX_NODES_PER_BATCH`] trashed nodes.
     pub fn restore(
@@ -2495,7 +2616,32 @@ impl<'a> DriveClient<'a> {
         self.change_trash_state(nodes, TrashDirection::OutOfTrash)
             .map_err(RestoreError)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum ChangeTrashStateError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error("at most {MAX_NODES_PER_BATCH} nodes per batch (got {0})")]
+    TooMany(usize),
+    #[error("node {0} is given twice")]
+    Duplicate(LinkId),
+    #[error("node {0} is not in the state this operation starts from")]
+    WrongState(LinkId),
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Request(RequestError),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from the batch (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+}
+
+impl DriveClient<'_> {
     fn change_trash_state(
         &self,
         nodes: &[&RemoteNode],
@@ -2554,7 +2700,7 @@ impl<'a> DriveClient<'a> {
             .iter()
             .map(|link_id| (link_id, Reach::Below))
             .collect();
-        self.check(&fresh, &targets)
+        check_sandbox(self.client, self.my_files, &self.sandbox, &fresh, &targets)
             .map_err(ChangeTrashStateError::Ancestry)?;
         let (method, path) = match direction {
             TrashDirection::ToTrash => (
@@ -2605,7 +2751,21 @@ impl<'a> DriveClient<'a> {
             .map(|(link_id, outcome)| (link_id, outcome.unwrap_or(BatchOutcome::Unknown)))
             .collect())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum CheckDownloadError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error("the file no longer exists")]
+    Vanished,
+}
+
+impl DriveClient<'_> {
     /// Whether the content of `file` may be downloaded: in test mode, only below the test
     /// folder (the BRIEF forbids reading any file pdrive did not create there). Checked before
     /// any block is requested (ticket 006).
@@ -2629,10 +2789,30 @@ impl<'a> DriveClient<'a> {
         if !fresh.contains_key(&file.link_id) {
             return Err(CheckDownloadError::Vanished);
         }
-        self.check(&fresh, &[(&file.link_id, Reach::Below)])
-            .map_err(CheckDownloadError::Ancestry)
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &fresh,
+            &[(&file.link_id, Reach::Below)],
+        )
+        .map_err(CheckDownloadError::Ancestry)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum ListRevisionsError {
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Request(RequestError),
+    #[error("unexpected list of revisions from the server (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("revision {revision_id} has state {state}, which pdrive does not know")]
+    State { revision_id: RevisionId, state: i64 },
+}
+
+impl DriveClient<'_> {
     /// The revisions of the file `file`, as the server lists them (`GET …/files/{l}/revisions`,
     /// `nodes/apiService.ts:600-610`): metadata only, so allowed anywhere, like a listing. Drafts
     /// are returned too when the server lists them (the JS SDK filters them out for its users);

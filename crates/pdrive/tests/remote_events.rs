@@ -22,8 +22,8 @@ use pdrive::remote::{
 };
 use pdrive::state::{EventCursor, Settings, StateDb, UnixSeconds};
 use pdrive::sync::{
-    Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Report, Retries, SyncError,
-    SyncOptions, Uninterrupted, recover, sync_once,
+    Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Recovery, Report, Retries,
+    SyncError, SyncOptions, Uninterrupted, recover, sync_once,
 };
 use pdrive_engine::guards::{
     DeletionAllowance, LocalRootRecord, RemoteMode, RemoteRootRecord, RemoteRootStatus, RootMarker,
@@ -320,6 +320,28 @@ impl World {
 
     fn run(&mut self) -> Run {
         self.run_with(&mut Uninterrupted, DeletionAllowance::Confirmed)
+    }
+
+    /// A run of the daemon after its first: the same process, no startup recovery before it.
+    fn run_in_process(&mut self) -> Run {
+        let mut db = StateDb::open(self.state.path()).unwrap();
+        let mut reports = Vec::new();
+        let mut clock = self.clock.clone();
+        let outcome = sync_once(
+            &mut db,
+            &self.settings,
+            &mut self.local,
+            &mut self.remote,
+            SyncOptions {
+                deletions: DeletionAllowance::Confirmed,
+                ..daemon_options(&[])
+            },
+            &Recovery::default(),
+            &mut clock,
+            &mut Uninterrupted,
+            &mut |report| reports.push(report),
+        );
+        Run { outcome, reports }
     }
 
     fn settle(&mut self, context: &str) {
@@ -1057,6 +1079,138 @@ fn the_daemon_tries_a_failed_action_again_only_once_its_delay_is_over() {
         run.reports
     );
     assert_eq!(run.effects(), [&Effect::Uploaded(path("new.txt"))]);
+}
+
+/// A failure is about its subject: once the subject is gone (a row forgotten, a new file deleted
+/// before it could be uploaded), its retry entry goes too, or it would stay forever.
+#[test]
+fn the_failures_of_a_subject_that_is_gone_are_forgotten() {
+    let mut world = base();
+    // A row: its new version fails, then it is deleted on both sides and forgotten.
+    world.local_write("b.txt", "b2");
+    world.drive().fail_next_write();
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(
+        matches!(run.outcome, Ok(Outcome::Incomplete)),
+        "{:?}",
+        run.reports
+    );
+    assert_eq!(world.db().load_failures().unwrap().len(), 1);
+    let b = world.link("b.txt");
+    assert!(world.local.remove(&path("b.txt")));
+    assert!(world.drive().trash_link(&b));
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(run.up_to_date(), "{:?}", run.reports);
+    assert!(world.db().load_failures().unwrap().is_empty());
+
+    // A new file: its upload fails, then it is deleted here.
+    world.local_write("new.txt", "new");
+    world.drive().fail_next_write();
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(
+        matches!(run.outcome, Ok(Outcome::Incomplete)),
+        "{:?}",
+        run.reports
+    );
+    assert_eq!(world.db().load_failures().unwrap().len(), 1);
+    assert!(world.local.remove(&path("new.txt")));
+    let run = world.run_options(&mut Uninterrupted, daemon_options(&[]));
+    assert!(run.up_to_date(), "{:?}", run.reports);
+    assert!(world.db().load_failures().unwrap().is_empty());
+}
+
+type Scenario = (&'static str, fn(&mut World), fn(&mut Tree));
+
+/// Proton stops answering during a write: the run stops as the daemon's `Offline` (not an
+/// `Error`), with no failure recorded (no retry delay) and no intent left open; the next run of
+/// the same process — no startup recovery in between — finds what the write did, or does it, once.
+#[test]
+fn a_write_proton_does_not_answer_stops_the_run_offline_and_the_next_run_converges() {
+    let scenarios: [Scenario; 6] = [
+        (
+            "a new folder (done, its answer lost)",
+            |world| {
+                world.local.create_folder(&path("made-here")).unwrap();
+                world.local_write("made-here/f.txt", "f");
+            },
+            |tree| {
+                tree.insert("made-here".to_owned(), None);
+                tree.insert("made-here/f.txt".to_owned(), Some(b"f".to_vec()));
+            },
+        ),
+        (
+            "a new file (stopped before its commit)",
+            |world| world.local_write("new.txt", "new"),
+            |tree| {
+                tree.insert("new.txt".to_owned(), Some(b"new".to_vec()));
+            },
+        ),
+        (
+            "a new version (stopped before its commit)",
+            |world| world.local_write("b.txt", "b2"),
+            |tree| {
+                tree.insert("b.txt".to_owned(), Some(b"b2".to_vec()));
+            },
+        ),
+        (
+            "a download",
+            |world| {
+                world.remote_write("docs/remote.txt", "r");
+            },
+            |tree| {
+                tree.insert("docs/remote.txt".to_owned(), Some(b"r".to_vec()));
+            },
+        ),
+        (
+            "a move (done, its answer lost)",
+            |world| assert!(world.local.rename(&path("b.txt"), &path("x/b2.txt"))),
+            |tree| {
+                let moved = tree.remove("b.txt").unwrap();
+                tree.insert("x/b2.txt".to_owned(), moved);
+            },
+        ),
+        (
+            "a trash (done, its answer lost)",
+            |world| assert!(world.local.remove(&path("docs/a.txt"))),
+            |tree| {
+                tree.remove("docs/a.txt");
+            },
+        ),
+    ];
+    for (what, change, expected) in scenarios {
+        let mut world = base();
+        let mut tree = world.remote_tree();
+        expected(&mut tree);
+        change(&mut world);
+        world.drive().cut_off_next_write();
+        let run = world.run_in_process();
+        assert!(
+            matches!(run.outcome, Err(SyncError::Unreachable(_))),
+            "{what}: {:?}",
+            run.outcome
+        );
+        assert!(world.db().load_failures().unwrap().is_empty(), "{what}");
+        assert!(world.db().load_intents().unwrap().is_empty(), "{what}");
+        let run = world.run_in_process();
+        assert!(run.up_to_date(), "{what}: {:?}", run.reports);
+        assert_eq!(world.remote_tree(), tree, "{what}");
+        assert_eq!(world.local_tree(), tree, "{what}");
+        assert!(world.local.trashed().is_empty(), "{what}");
+        let trashed: Vec<&str> = world
+            .remote
+            .drive
+            .nodes()
+            .values()
+            .filter(|node| node.trashed)
+            .map(|node| node.name.as_str())
+            .collect();
+        let expected_trash: &[&str] = if what.starts_with("a trash") {
+            &["a.txt"]
+        } else {
+            &[]
+        };
+        assert_eq!(trashed, expected_trash, "{what}");
+    }
 }
 
 #[test]

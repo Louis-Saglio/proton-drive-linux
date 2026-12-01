@@ -19,8 +19,8 @@ use pdrive::state::{
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
 use pdrive_engine::{
-    Completeness, ContentSignature, DeviceName, FileSize, InvalidName, LinkId, LocalFileBinding,
-    LocalFileState, LocalIdentity, LocalPath, ModificationTime, NodeName, RemoteFile, RemoteGone,
+    Completeness, ContentSignature, DeviceName, FileSize, LinkId, LocalFileBinding, LocalFileState,
+    LocalIdentity, LocalPath, ModificationTime, NameDefect, NodeName, RemoteFile, RemoteGone,
     RemoteKind, RemoteName, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode,
     SyncedParent, UnknownReason, VolumeId,
 };
@@ -741,7 +741,7 @@ fn the_mirror_becomes_the_engines_remote_observation() {
         observation
             .get(&link("f-unsyncable"))
             .map(|node| &node.name),
-        Some(&RemoteName::Unsyncable(InvalidName::ContainsSlash))
+        Some(&RemoteName::Unsyncable(NameDefect::ContainsSlash))
     );
     let gone: HashMap<_, _> = ["g-trashed", "h-left", "i-absent"]
         .into_iter()

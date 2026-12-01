@@ -4,7 +4,8 @@
 //! implementations check each other.
 
 use std::hash::{BuildHasher, RandomState};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::string::FromUtf8Error;
+use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use proton_rpgp::{
     AsPublicKeyRef as _, DEFAULT_PROFILE, DataEncoding, Encryptor, KeyGenerationType, KeyGenerator,
@@ -56,14 +57,26 @@ pub struct FakeOtherUser {
     pub public_keys: Vec<(String, i64)>,
 }
 
+// `proton_rpgp::Error` is boxed in every error of this crate: at over a hundred bytes, it would
+// make each `Result` that may carry it as large.
+#[derive(Debug, thiserror::Error)]
+pub enum OtherUserError {
+    #[error("cannot make the other user's key")]
+    Key(#[from] GenerateKeyError),
+    #[error("cannot export the other user's public key")]
+    Export(#[source] Box<proton_rpgp::Error>),
+    #[error("the other user's armored public key is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+}
+
 /// Another user with one key, not compromised, and that key, to sign with.
-pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), KeyFactoryError> {
-    let key = generate(email)?;
+pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), OtherUserError> {
+    let key = generate_key(email, email)?;
     let armored = key
         .as_public_key()
         .export(DataEncoding::Armored)
-        .map_err(|error| KeyFactoryError(error.to_string()))?;
-    let armored = String::from_utf8(armored).map_err(|error| KeyFactoryError(error.to_string()))?;
+        .map_err(|error| OtherUserError::Export(Box::new(error)))?;
+    let armored = String::from_utf8(armored).map_err(OtherUserError::NotUtf8)?;
     Ok((
         FakeOtherUser {
             email: email.to_owned(),
@@ -73,33 +86,21 @@ pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), KeyFactor
     ))
 }
 
-#[derive(Debug)]
-pub struct KeyFactoryError(pub String);
-
-impl std::fmt::Display for KeyFactoryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "cannot make a test key: {}", self.0)
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum GenerateKeyError {
+    #[error("the system clock is before 1970")]
+    Clock(#[source] SystemTimeError),
+    #[error("cannot generate a test key")]
+    Generation(#[source] Box<proton_rpgp::Error>),
 }
 
-impl std::error::Error for KeyFactoryError {}
-
-/// A node or share key as both SDKs make it: ECC, user ID `Drive key <no-reply@proton.me>`
-/// (`CS/Cryptography/CryptoGenerator.cs:23-26`).
-pub(crate) fn generate_drive_key() -> Result<PrivateKey, KeyFactoryError> {
-    generate_with_user_id("Drive key", "no-reply@proton.me")
-}
-
-fn generate(email: &str) -> Result<PrivateKey, KeyFactoryError> {
-    generate_with_user_id(email, email)
-}
-
-fn generate_with_user_id(name: &str, email: &str) -> Result<PrivateKey, KeyFactoryError> {
+/// An ECC key with the user ID `name <email>`.
+pub(crate) fn generate_key(name: &str, email: &str) -> Result<PrivateKey, GenerateKeyError> {
     // Dated an hour ago, like a key made at sign-up: a key "from the future" would be refused
     // by any verifier whose clock is a little behind.
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| KeyFactoryError(error.to_string()))?
+        .map_err(GenerateKeyError::Clock)?
         .as_secs()
         .saturating_sub(3600);
     KeyGenerator::new(DEFAULT_PROFILE.clone())
@@ -107,14 +108,22 @@ fn generate_with_user_id(name: &str, email: &str) -> Result<PrivateKey, KeyFacto
         .with_key_type(KeyGenerationType::ECC)
         .at_date(UnixTime::new(created))
         .generate()
-        .map_err(|error| KeyFactoryError(error.to_string()))
+        .map_err(|error| GenerateKeyError::Generation(Box::new(error)))
 }
 
-pub(crate) fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, KeyFactoryError> {
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    #[error("cannot lock the key")]
+    Export(#[source] Box<proton_rpgp::Error>),
+    #[error("the armored locked key is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+}
+
+pub(crate) fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, LockError> {
     let armored = key
         .export(&DEFAULT_PROFILE, passphrase, DataEncoding::Armored)
-        .map_err(|error| KeyFactoryError(error.to_string()))?;
-    String::from_utf8(armored).map_err(|error| KeyFactoryError(error.to_string()))
+        .map_err(|error| LockError::Export(Box::new(error)))?;
+    String::from_utf8(armored).map_err(LockError::NotUtf8)
 }
 
 /// 32 random bytes, hex-encoded: the shape of the web client's address key tokens. Randomness
@@ -124,13 +133,21 @@ pub(crate) fn random_token() -> String {
     format!("{a:016x}{b:016x}{c:016x}{d:016x}")
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum UserKeyError {
+    #[error("cannot make the user key")]
+    Key(#[from] GenerateKeyError),
+    #[error("cannot lock the user key")]
+    Lock(#[from] LockError),
+}
+
 /// A primary, active user key locked by `key_passphrase`.
 pub fn user_key(
     id: &str,
     email: &str,
     key_passphrase: &[u8],
-) -> Result<(FakeUserKey, KeyMaterial), KeyFactoryError> {
-    let key = generate(email)?;
+) -> Result<(FakeUserKey, KeyMaterial), UserKeyError> {
+    let key = generate_key(email, email)?;
     let fake = FakeUserKey {
         id: id.to_owned(),
         private_key: lock(&key, key_passphrase)?,
@@ -140,6 +157,10 @@ pub fn user_key(
     Ok((fake, KeyMaterial(key)))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct AddressKeyError(#[from] AddressKeyWithMaterialError);
+
 /// A primary, active address key in the current format: locked by a random token, the token
 /// encrypted to `encrypt_to` and signed by `sign_with` (both the user key, normally).
 pub fn address_key(
@@ -147,8 +168,22 @@ pub fn address_key(
     email: &str,
     encrypt_to: &KeyMaterial,
     sign_with: &KeyMaterial,
-) -> Result<FakeAddressKey, KeyFactoryError> {
-    address_key_with_material(id, email, encrypt_to, sign_with).map(|(key, _)| key)
+) -> Result<FakeAddressKey, AddressKeyError> {
+    Ok(address_key_with_material(id, email, encrypt_to, sign_with).map(|(key, _)| key)?)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AddressKeyWithMaterialError {
+    #[error("cannot make the address key")]
+    Key(#[from] GenerateKeyError),
+    #[error("cannot encrypt the address key's token")]
+    TokenEncryption(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot sign the address key's token")]
+    TokenSignature(#[source] Box<proton_rpgp::Error>),
+    #[error("an armored token or signature is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+    #[error("cannot lock the address key")]
+    Lock(#[from] LockError),
 }
 
 /// [`address_key`], with the unlocked key kept to make the account's Drive tree.
@@ -157,25 +192,23 @@ pub(crate) fn address_key_with_material(
     email: &str,
     encrypt_to: &KeyMaterial,
     sign_with: &KeyMaterial,
-) -> Result<(FakeAddressKey, KeyMaterial), KeyFactoryError> {
-    let key = generate(email)?;
+) -> Result<(FakeAddressKey, KeyMaterial), AddressKeyWithMaterialError> {
+    let key = generate_key(email, email)?;
     let token = random_token();
     let encrypted = Encryptor::new(DEFAULT_PROFILE.clone())
         .with_encryption_key(encrypt_to.0.as_public_key())
         .encrypt_raw(token.as_bytes(), DataEncoding::Armored)
-        .map_err(|error| KeyFactoryError(error.to_string()))?;
+        .map_err(|error| AddressKeyWithMaterialError::TokenEncryption(Box::new(error)))?;
     let signature = Signer::new(DEFAULT_PROFILE.clone())
         .with_signing_key(&sign_with.0)
         .sign_detached(token.as_bytes(), DataEncoding::Armored)
-        .map_err(|error| KeyFactoryError(error.to_string()))?;
+        .map_err(|error| AddressKeyWithMaterialError::TokenSignature(Box::new(error)))?;
     let fake = FakeAddressKey {
         id: id.to_owned(),
         private_key: lock(&key, token.as_bytes())?,
-        token: Some(
-            String::from_utf8(encrypted).map_err(|error| KeyFactoryError(error.to_string()))?,
-        ),
+        token: Some(String::from_utf8(encrypted).map_err(AddressKeyWithMaterialError::NotUtf8)?),
         signature: Some(
-            String::from_utf8(signature).map_err(|error| KeyFactoryError(error.to_string()))?,
+            String::from_utf8(signature).map_err(AddressKeyWithMaterialError::NotUtf8)?,
         ),
         primary: true,
         active: true,
@@ -183,13 +216,21 @@ pub(crate) fn address_key_with_material(
     Ok((fake, KeyMaterial(key)))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum LegacyAddressKeyError {
+    #[error("cannot make the address key")]
+    Key(#[from] GenerateKeyError),
+    #[error("cannot lock the address key")]
+    Lock(#[from] LockError),
+}
+
 /// A primary, active address key in the legacy format: no token, locked by the key passphrase.
 pub fn legacy_address_key(
     id: &str,
     email: &str,
     key_passphrase: &[u8],
-) -> Result<FakeAddressKey, KeyFactoryError> {
-    let key = generate(email)?;
+) -> Result<FakeAddressKey, LegacyAddressKeyError> {
+    let key = generate_key(email, email)?;
     Ok(FakeAddressKey {
         id: id.to_owned(),
         private_key: lock(&key, key_passphrase)?,

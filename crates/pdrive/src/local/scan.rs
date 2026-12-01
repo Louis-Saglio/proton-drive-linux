@@ -33,10 +33,11 @@ use std::path::{Path, PathBuf};
 
 use pdrive_engine::guards::{LocalRootState, RootMarker};
 use pdrive_engine::{
-    Completeness, ContentSignature, FileSize, HardLinks, HashRequest, LocalEntry, LocalEntryId,
-    LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalIdentity, LocalName,
-    LocalObservation, LocalPath, ModificationTime, NodeName, RESERVED_ROOT_NAME, Sha1Digest,
-    SyncedFile, SyncedKind, SyncedTree, UnknownReason, UnsupportedKind,
+    Completeness, ContentSignature, FileSize, HardLinks, HashRequest, InvalidLocalObservation,
+    LocalEntry, LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState,
+    LocalIdentity, LocalName, LocalObservation, LocalPath, ModificationTime, NodeName,
+    RESERVED_ROOT_NAME, Sha1Digest, SyncedFile, SyncedKind, SyncedTree, UnknownReason,
+    UnsupportedKind,
 };
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, Statx, StatxAttributes, StatxFlags, makedev,
@@ -44,6 +45,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use sha1::Digest;
+
+use super::RESERVED_ROOT_C_NAME;
 
 /// How many times a folder that changes while it is read is read again.
 const LISTING_ATTEMPTS: usize = 3;
@@ -69,6 +72,14 @@ pub(crate) struct Instant {
     pub(crate) nanoseconds: u32,
 }
 
+/// Where an entry stands with respect to the mounts: a mount's root is another file system to
+/// the scan, even a bind mount of the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mount {
+    Root,
+    Inside,
+}
+
 /// What the scan learns about one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -78,7 +89,7 @@ pub(crate) struct Facts {
     pub(crate) size: u64,
     pub(crate) modified: Instant,
     pub(crate) changed: Instant,
-    pub(crate) mount_root: bool,
+    pub(crate) mount: Mount,
 }
 
 impl Facts {
@@ -102,10 +113,15 @@ pub(crate) fn facts(stat: &Statx) -> Option<Facts> {
     }
     // A file system that does not report the attribute has no bind mount to hide: the device
     // check still catches the other mounts.
-    let mount_root = stat
+    let mount = if stat
         .stx_attributes_mask
         .contains(StatxAttributes::MOUNT_ROOT)
-        && stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT);
+        && stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+    {
+        Mount::Root
+    } else {
+        Mount::Inside
+    };
     Some(Facts {
         identity: LocalIdentity {
             device: makedev(stat.stx_dev_major, stat.stx_dev_minor),
@@ -122,7 +138,7 @@ pub(crate) fn facts(stat: &Statx) -> Option<Facts> {
             seconds: stat.stx_ctime.tv_sec,
             nanoseconds: stat.stx_ctime.tv_nsec,
         },
-        mount_root,
+        mount,
     })
 }
 
@@ -145,7 +161,7 @@ enum Classified {
 /// Pure: the kind of an entry, given the root's device. `None` for a type the kernel did not
 /// tell.
 fn classify(facts: &Facts, root_device: u64) -> Option<Classified> {
-    if facts.identity.device != root_device || facts.mount_root {
+    if facts.identity.device != root_device || facts.mount == Mount::Root {
         return Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem));
     }
     match facts.file_type {
@@ -191,25 +207,24 @@ impl Stamp {
 }
 
 /// Why a folder has no listing.
-pub(crate) enum ListingFailure {
-    /// It cannot be read (permissions, I/O, an entry the engine cannot hold): a lasting state,
-    /// reported as `Unknown`.
+pub(crate) enum ListFolderError {
+    /// It cannot be read (permissions, I/O): a lasting state, reported as `Unknown`.
     Unreadable(UnknownReason),
     /// It changed while it was read: this walk is not a snapshot.
     Changed,
 }
 
 /// Reads a whole folder, consistently: see the module's documentation.
-pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListingFailure> {
+pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListFolderError> {
     let unreadable = |what: &str, error: Errno| {
-        ListingFailure::Unreadable(UnknownReason(format!(
+        ListFolderError::Unreadable(UnknownReason(format!(
             "{what}: {}",
             std::io::Error::from(error)
         )))
     };
     let stamp = |folder: &OwnedFd| match statx_of(folder) {
         Ok(stat) => facts(&stat).map(|facts| Stamp::of(&facts)).ok_or_else(|| {
-            ListingFailure::Unreadable(UnknownReason(
+            ListFolderError::Unreadable(UnknownReason(
                 "the kernel did not describe the folder".to_owned(),
             ))
         }),
@@ -229,7 +244,7 @@ pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), Listi
             match statx_at(folder, name) {
                 Ok(stat) => {
                     let Some(facts) = facts(&stat) else {
-                        return Err(ListingFailure::Unreadable(UnknownReason(format!(
+                        return Err(ListFolderError::Unreadable(UnknownReason(format!(
                             "the kernel did not describe {}",
                             OsStr::from_bytes(name.to_bytes()).display()
                         ))));
@@ -251,7 +266,7 @@ pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), Listi
             return Ok((children, after));
         }
     }
-    Err(ListingFailure::Changed)
+    Err(ListFolderError::Changed)
 }
 
 // =============================================================================================
@@ -425,7 +440,7 @@ pub enum ScanError {
     Marker {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: ReadMarkerError,
     },
     /// Entries kept moving during every walk: no snapshot could be taken (try again later).
     #[error(
@@ -495,14 +510,22 @@ struct Placement<'a> {
     first_id: usize,
 }
 
+/// Why a folder's listing gives no entries.
+enum EntriesOfError {
+    /// An entry the engine cannot hold: a lasting state, reported as `Unknown`.
+    Unreadable(UnknownReason),
+    /// An inode met twice: something moved during the walk, which is not a snapshot.
+    Changed,
+}
+
 /// Turns a folder's listing into entries. Pure apart from `seen`, the identities already met.
 fn entries_of(
     children: Vec<Child>,
     placement: &Placement<'_>,
     root_device: u64,
     seen: &mut HashSet<LocalIdentity>,
-) -> Result<Listed, ListingFailure> {
-    let unreadable = |reason: &str| ListingFailure::Unreadable(UnknownReason(reason.to_owned()));
+) -> Result<Listed, EntriesOfError> {
+    let unreadable = |reason: &str| EntriesOfError::Unreadable(UnknownReason(reason.to_owned()));
     let mut listed = Listed {
         entries: Vec::with_capacity(children.len()),
         folders: Vec::new(),
@@ -583,7 +606,7 @@ fn entries_of(
         .iter()
         .any(|identity| seen.contains(identity) || !fresh.insert(*identity))
     {
-        return Err(ListingFailure::Changed);
+        return Err(EntriesOfError::Changed);
     }
     seen.extend(fresh);
     Ok(listed)
@@ -598,13 +621,23 @@ pub(crate) fn open_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errn
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadMarkerError {
+    #[error(transparent)]
+    OpenFolder(std::io::Error),
+    #[error(transparent)]
+    OpenMarker(std::io::Error),
+    #[error(transparent)]
+    Read(std::io::Error),
+}
+
 /// `.pdrive/root-id` read through the root's descriptor; `None` if absent, or if `.pdrive` or the
 /// marker is not what pdrive writes (a link, a folder).
-fn read_marker(root: &OwnedFd) -> Result<Option<RootMarker>, std::io::Error> {
-    let pdrive = match open_folder(root, c".pdrive") {
+fn read_marker(root: &OwnedFd) -> Result<Option<RootMarker>, ReadMarkerError> {
+    let pdrive = match open_folder(root, RESERVED_ROOT_C_NAME) {
         Ok(folder) => folder,
         Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(ReadMarkerError::OpenFolder(error.into())),
     };
     let marker = match openat(
         &pdrive,
@@ -614,11 +647,14 @@ fn read_marker(root: &OwnedFd) -> Result<Option<RootMarker>, std::io::Error> {
     ) {
         Ok(marker) => marker,
         Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(ReadMarkerError::OpenMarker(error.into())),
     };
     let mut content = Vec::new();
     // A marker is 33 bytes; whatever is larger is not ours, and is not read whole.
-    File::from(marker).take(256).read_to_end(&mut content)?;
+    File::from(marker)
+        .take(256)
+        .read_to_end(&mut content)
+        .map_err(ReadMarkerError::Read)?;
     let text = String::from_utf8_lossy(&content);
     Ok(Some(RootMarker(
         text.strip_suffix('\n').unwrap_or(&text).to_owned(),
@@ -640,14 +676,22 @@ enum Walk {
     Moving(String),
 }
 
-/// One walk of the tree from the open root; `Err` when the root itself cannot be read.
+/// Why the root itself cannot be read.
+enum WalkError {
+    /// Its listing, or an entry in it the engine cannot hold.
+    Unreadable(UnknownReason),
+    /// Its descriptor cannot be duplicated for the walk.
+    Duplicate(Errno),
+}
+
+/// One walk of the tree from the open root.
 fn walk(
     root: &OwnedFd,
     root_facts: &Facts,
     policy: &HashPolicy,
     digests: &mut DigestCache,
     buffer: &mut [u8],
-) -> Result<Walk, UnknownReason> {
+) -> Result<Walk, WalkError> {
     let moving = |relative: &[u8]| Walk::Moving(String::from_utf8_lossy(relative).into_owned());
     let root_device = root_facts.identity.device;
     let mut seen = HashSet::from([root_facts.identity]);
@@ -691,8 +735,8 @@ fn walk(
 
     let (children, stamp) = match list_folder(root) {
         Ok(listing) => listing,
-        Err(ListingFailure::Unreadable(reason)) => return Err(reason),
-        Err(ListingFailure::Changed) => return Ok(moving(b"")),
+        Err(ListFolderError::Unreadable(reason)) => return Err(WalkError::Unreadable(reason)),
+        Err(ListFolderError::Changed) => return Ok(moving(b"")),
     };
     if stamp.identity != root_facts.identity {
         return Ok(moving(b""));
@@ -707,15 +751,13 @@ fn walk(
     };
     let listed = match entries_of(children, &placement, root_device, &mut seen) {
         Ok(listed) => listed,
-        Err(ListingFailure::Unreadable(reason)) => return Err(reason),
-        Err(ListingFailure::Changed) => return Ok(moving(b"")),
+        Err(EntriesOfError::Unreadable(reason)) => return Err(WalkError::Unreadable(reason)),
+        Err(EntriesOfError::Changed) => return Ok(moving(b"")),
     };
     entries.extend(listed.entries);
     hash_files(root, Some(&root_path), listed.files, &mut entries);
     // The root's descriptor is the caller's: the first frame holds a duplicate.
-    let root_copy = rustix::io::dup(root).map_err(|error| {
-        UnknownReason(format!("cannot read it: {}", std::io::Error::from(error)))
-    })?;
+    let root_copy = rustix::io::dup(root).map_err(WalkError::Duplicate)?;
     let mut stack = vec![Frame {
         descriptor: root_copy,
         pending: listed.folders.into_iter(),
@@ -741,39 +783,42 @@ fn walk(
                 continue;
             }
         };
-        let listing = list_folder(&descriptor).and_then(|(children, stamp)| {
-            if stamp.identity != folder.identity {
-                return Err(ListingFailure::Changed);
-            }
-            let placement = Placement {
-                parent: Some(folder.entry),
-                relative: &folder.relative,
-                path: folder.path.as_ref(),
-                first_id: entries.len(),
-            };
-            entries_of(children, &placement, root_device, &mut seen).map(|listed| (listed, stamp))
-        });
-        match listing {
-            Ok((listed, stamp)) => {
-                entries.extend(listed.entries);
-                hash_files(
-                    &descriptor,
-                    folder.path.as_ref(),
-                    listed.files,
-                    &mut entries,
-                );
-                stamps.push((folder.relative, stamp));
-                stack.push(Frame {
-                    descriptor,
-                    pending: listed.folders.into_iter(),
-                });
-            }
-            Err(ListingFailure::Changed) => return Ok(moving(&folder.relative)),
-            Err(ListingFailure::Unreadable(reason)) => {
-                if let Some(entry) = entries.get_mut(folder.entry.0) {
-                    entry.kind = LocalEntryKind::Folder(Completeness::Unknown(reason));
+        let unreadable = match list_folder(&descriptor) {
+            Ok((children, stamp)) => {
+                if stamp.identity != folder.identity {
+                    return Ok(moving(&folder.relative));
+                }
+                let placement = Placement {
+                    parent: Some(folder.entry),
+                    relative: &folder.relative,
+                    path: folder.path.as_ref(),
+                    first_id: entries.len(),
+                };
+                match entries_of(children, &placement, root_device, &mut seen) {
+                    Ok(listed) => {
+                        entries.extend(listed.entries);
+                        hash_files(
+                            &descriptor,
+                            folder.path.as_ref(),
+                            listed.files,
+                            &mut entries,
+                        );
+                        stamps.push((folder.relative, stamp));
+                        stack.push(Frame {
+                            descriptor,
+                            pending: listed.folders.into_iter(),
+                        });
+                        continue;
+                    }
+                    Err(EntriesOfError::Changed) => return Ok(moving(&folder.relative)),
+                    Err(EntriesOfError::Unreadable(reason)) => reason,
                 }
             }
+            Err(ListFolderError::Changed) => return Ok(moving(&folder.relative)),
+            Err(ListFolderError::Unreadable(reason)) => reason,
+        };
+        if let Some(entry) = entries.get_mut(folder.entry.0) {
+            entry.kind = LocalEntryKind::Folder(Completeness::Unknown(unreadable));
         }
     }
 
@@ -823,9 +868,13 @@ pub fn scan(root: &Path, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
             )));
         }
     };
-    let root_facts = statx_of(&root_descriptor)
-        .ok()
-        .and_then(|stat| facts(&stat))
+    let root_stat = statx_of(&root_descriptor).map_err(|error| {
+        unreadable(UnknownReason(format!(
+            "cannot examine it: {}",
+            std::io::Error::from(error)
+        )))
+    })?;
+    let root_facts = facts(&root_stat)
         .ok_or_else(|| unreadable(UnknownReason("cannot examine it".to_owned())))?;
     let marker = read_marker(&root_descriptor).map_err(|source| ScanError::Marker {
         path: root.to_path_buf(),
@@ -843,24 +892,40 @@ pub fn scan(root: &Path, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
             &mut digests,
             &mut buffer,
         )
-        .map_err(unreadable)?;
+        .map_err(|error| match error {
+            WalkError::Unreadable(reason) => unreadable(reason),
+            WalkError::Duplicate(error) => unreadable(UnknownReason(format!(
+                "cannot read it: {}",
+                std::io::Error::from(error)
+            ))),
+        })?;
         match walked {
             Walk::Snapshot {
                 entries,
                 hash_failures,
-            } => {
-                let observation =
-                    LocalObservation::new(entries).map_err(|source| ScanError::Inconsistent {
+            } => match LocalObservation::new(entries) {
+                Ok(observation) => {
+                    return Ok(LocalScan {
+                        root: root_facts.identity,
+                        marker,
+                        observation,
+                        hash_failures,
+                    });
+                }
+                // The walk lets an inode met again pass when the second entry is hard-linked;
+                // if the first was met with a single link, a hard link was made during the walk
+                // (the folders' final check does not see a file's link count change). Walked
+                // again, like any other change caught during the walk.
+                Err(InvalidLocalObservation::DuplicateIdentity(_)) => {
+                    "a hard link made during the scan".clone_into(&mut moving);
+                }
+                Err(source) => {
+                    return Err(ScanError::Inconsistent {
                         path: root.to_path_buf(),
                         source,
-                    })?;
-                return Ok(LocalScan {
-                    root: root_facts.identity,
-                    marker,
-                    observation,
-                    hash_failures,
-                });
-            }
+                    });
+                }
+            },
             Walk::Moving(relative) => moving = relative,
         }
     }
@@ -885,7 +950,7 @@ pub enum CreateRootMarkerError {
     #[error("{} is already set up for pdrive (it has a .pdrive/root-id marker)", .0.display())]
     AlreadyMarked(PathBuf),
     #[error("cannot draw a random identifier: {0}")]
-    Random(String),
+    Random(#[source] getrandom::Error),
     #[error("cannot write the marker of {}: {source}", .path.display())]
     Write {
         path: PathBuf,
@@ -912,15 +977,19 @@ pub fn create_root_marker(root: &Path) -> Result<RootMarker, CreateRootMarkerErr
         path: root.to_path_buf(),
         source: error.into(),
     })?;
-    match mkdirat(&root_descriptor, c".pdrive", Mode::from_raw_mode(0o700)) {
+    match mkdirat(
+        &root_descriptor,
+        RESERVED_ROOT_C_NAME,
+        Mode::from_raw_mode(0o700),
+    ) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(error) => return Err(write(error.into())),
     }
     // Refuses a `.pdrive` that is a link or not a folder.
-    let pdrive = open_folder(&root_descriptor, c".pdrive").map_err(|error| write(error.into()))?;
+    let pdrive =
+        open_folder(&root_descriptor, RESERVED_ROOT_C_NAME).map_err(|error| write(error.into()))?;
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random)
-        .map_err(|error| CreateRootMarkerError::Random(error.to_string()))?;
+    getrandom::fill(&mut random).map_err(CreateRootMarkerError::Random)?;
     let marker = random
         .iter()
         .fold(String::with_capacity(32), |mut marker, byte| {
@@ -1046,32 +1115,51 @@ pub fn look_along(root: &Path, path: &LocalPath) -> Result<FoundAlong, LookAlong
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RootIdentityError {
+    #[error(transparent)]
+    Open(std::io::Error),
+    #[error(transparent)]
+    Examine(std::io::Error),
+    #[error("cannot examine it")]
+    Untold,
+}
+
 /// The identity of the folder `root` (followed if it is a link, as the scan does), as the scan
 /// reports it: what `pdrive init` records for the root guard.
-pub fn root_identity(root: &Path) -> Result<LocalIdentity, std::io::Error> {
+pub fn root_identity(root: &Path) -> Result<LocalIdentity, RootIdentityError> {
     let descriptor = openat(
         CWD,
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
-    statx_of(&descriptor)
-        .ok()
-        .and_then(|stat| facts(&stat))
+    )
+    .map_err(|error| RootIdentityError::Open(error.into()))?;
+    let stat = statx_of(&descriptor).map_err(|error| RootIdentityError::Examine(error.into()))?;
+    facts(&stat)
         .map(|facts| facts.identity)
-        .ok_or_else(|| std::io::Error::other("cannot examine it"))
+        .ok_or(RootIdentityError::Untold)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RootMarkerError {
+    #[error(transparent)]
+    Open(std::io::Error),
+    #[error(transparent)]
+    Read(ReadMarkerError),
 }
 
 /// The marker `.pdrive/root-id` of the folder `root`, as the scan reads it; `None` if there is
 /// none. For `pdrive reset`, which records again the folder found at the synced path.
-pub fn root_marker(root: &Path) -> Result<Option<RootMarker>, std::io::Error> {
+pub fn root_marker(root: &Path) -> Result<Option<RootMarker>, RootMarkerError> {
     let descriptor = openat(
         CWD,
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
-    read_marker(&descriptor)
+    )
+    .map_err(|error| RootMarkerError::Open(error.into()))?;
+    read_marker(&descriptor).map_err(RootMarkerError::Read)
 }
 
 #[cfg(test)]
@@ -1090,7 +1178,7 @@ mod tests {
             size: 0,
             modified: instant,
             changed: instant,
-            mount_root: false,
+            mount: Mount::Inside,
         }
     }
 
@@ -1131,7 +1219,7 @@ mod tests {
                 Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem))
             );
             let bind_mount = Facts {
-                mount_root: true,
+                mount: Mount::Root,
                 ..facts_of(file_type, root, 7, 1)
             };
             assert_eq!(
@@ -1171,7 +1259,7 @@ mod tests {
         }]);
         assert!(matches!(
             entries_of(vec![child(c"a", file(5, 1))], &at_root(), 1, &mut seen),
-            Err(ListingFailure::Changed)
+            Err(EntriesOfError::Changed)
         ));
         // Twice in the same listing.
         assert!(matches!(
@@ -1181,7 +1269,7 @@ mod tests {
                 1,
                 &mut seen
             ),
-            Err(ListingFailure::Changed)
+            Err(EntriesOfError::Changed)
         ));
         // Nothing was recorded by a refused listing.
         assert_eq!(seen.len(), 1);

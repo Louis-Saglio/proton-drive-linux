@@ -1,4 +1,6 @@
 agent/logs/
+# Worktrees temporaires des sous-agents de Claude Code (ticket 025).
+/.claude/
 agent/STOP
 /target/
 # Clones superficiels des implémentations de référence (lecture seule, voir RESEARCH.md § Sources locales).

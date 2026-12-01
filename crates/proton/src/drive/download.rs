@@ -18,12 +18,13 @@ use sha1::Digest as _;
 
 use super::{
     DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, SeenFile, UnexpectedLink,
-    UnlockedFolder, decode_node_keeping_file_key, own_public_keys, present, read_links,
+    UnlockedFolder, check_sandbox, decode_node_keeping_file_key, own_public_keys, present,
+    read_links,
 };
 use crate::account::ByteCount;
 use crate::api::{
-    BlockUrl, BlockUrlRefused, Method, QueryName, QueryRefused, Route, RouteRefused, SendError,
-    StorageToken, StorageTokenRefused,
+    ApiCode, BlockUrl, BlockUrlRefused, Method, QueryName, QueryRefused, Route, RouteRefused,
+    SendError, StorageToken, StorageTokenRefused,
 };
 use crate::crypto::{
     DecryptBlockError, DecryptContentKeyError, DetachedSignature, ImportPublicKeyError, PublicKey,
@@ -32,7 +33,7 @@ use crate::crypto::{
 };
 use crate::drive::{CheckSandboxError, ReadLinksError, Sha1Digest};
 use crate::ids::RevisionId;
-use crate::sandbox::{Reach, SandboxRefusal, precheck_node};
+use crate::sandbox::{PrecheckNodeRefusal, Reach, precheck_node};
 use crate::session::RequestError;
 
 /// Blocks per page of the revision listing: the C# SDK's page (`RevisionReader.cs:15`), used by
@@ -72,24 +73,6 @@ pub struct DownloadReport {
     pub content_key_signature: VerificationResult,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum FetchPublicKeysError {
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Query(QueryRefused),
-    #[error(transparent)]
-    Request(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from core/v4/keys/all (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
-    #[error("a public key of {email} cannot be read: {error}")]
-    Key {
-        email: String,
-        error: ImportPublicKeyError,
-    },
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct KeysResponse {
@@ -115,11 +98,6 @@ struct RawPublicKey {
 /// `Flags` bit of a key that may still verify signatures: a key without it is compromised
 /// (`KEY_FLAG.FLAG_NOT_COMPROMISED` of the web client).
 const KEY_FLAG_NOT_COMPROMISED: i64 = 1;
-
-/// `core/v4/keys/all` answers these for an address that is not a Proton one: no keys, not an
-/// error (`accountApi.ts:7-8`, `addresses.ts:166-168`).
-const ADDRESS_MISSING: i64 = 33_102;
-const DOMAIN_EXTERNAL: i64 = 33_103;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -169,98 +147,6 @@ struct ListedBlock {
     token: StorageToken,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum DownloadError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error("only a file can be downloaded")]
-    NotAFile,
-    #[error("the file has no committed content yet (an upload in progress or abandoned)")]
-    Draft,
-    #[error("the folder given is not the one the file was listed in")]
-    WrongParent,
-    #[error(transparent)]
-    Read(ReadLinksError),
-    #[error("the file no longer exists")]
-    Vanished,
-    #[error("the file changed since it was listed (new content, moved or trashed); list it again")]
-    Changed,
-    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
-    NoServerTime,
-    #[error(transparent)]
-    Link(UnexpectedLink),
-    #[error("the file's key cannot be unlocked: {0}")]
-    FileKey(NodeKeyError),
-    #[error("the file has no content key packet")]
-    NoContentKey,
-    #[error("the file's content key packet is not base64")]
-    ContentKeyNotBase64,
-    #[error(transparent)]
-    ContentKey(DecryptContentKeyError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Query(QueryRefused),
-    #[error(transparent)]
-    Request(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from the revision listing (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
-    #[error("Proton listed another revision than the one asked for")]
-    OtherRevision,
-    #[error("the block listing is not consecutive: block {expected} expected, {got} listed")]
-    BlockOrder { expected: u64, got: u64 },
-    #[error("the block listing goes on beyond {MAX_BLOCKS} blocks; refused")]
-    TooManyBlocks,
-    #[error("the listed hash of block {index} is not a base64 SHA-256")]
-    BlockHashEncoding { index: u64 },
-    #[error("a thumbnail's listed hash is not a base64 SHA-256")]
-    ThumbnailHashEncoding,
-    #[error("the storage URL of block {index}: {refused}")]
-    BlockUrl {
-        index: u64,
-        refused: BlockUrlRefused,
-    },
-    #[error("the storage token of block {index}: {refused}")]
-    StorageToken {
-        index: u64,
-        refused: StorageTokenRefused,
-    },
-    #[error("cannot get the public keys of the signer: {0}")]
-    SignerKeys(FetchPublicKeysError),
-    #[error(
-        "the manifest signature of the revision is {}: the content cannot be trusted", describe(*.0)
-    )]
-    Manifest(VerificationResult),
-    #[error("block {index} is not the one listed (its SHA-256 differs), twice")]
-    BlockHash { index: u64 },
-    #[error("block {index} cannot be decrypted: {error}")]
-    BlockDecryption {
-        index: u64,
-        error: DecryptBlockError,
-    },
-    #[error("block {index} cannot be fetched from the storage: {error}")]
-    Storage { index: u64, error: RequestError },
-    #[error("the storage URL of block {index} expired again right after it was renewed")]
-    BlockExpired { index: u64 },
-    #[error("block {index} is listed with another hash than at first: the revision changed")]
-    BlockRelisted { index: u64 },
-    #[error("cannot write the downloaded content: {0}")]
-    Write(std::io::Error),
-    #[error("the content is {} bytes but its author declared {} bytes", .actual.get(), .declared.get())]
-    SizeMismatch {
-        declared: ByteCount,
-        actual: ByteCount,
-    },
-    #[error("the content's SHA-1 is {actual} but its author declared {declared}")]
-    Sha1Mismatch {
-        declared: Sha1Digest,
-        actual: Sha1Digest,
-    },
-}
-
 fn describe(result: VerificationResult) -> &'static str {
     match result {
         VerificationResult::Valid => "valid",
@@ -279,6 +165,24 @@ fn decode_sha256(encoded: &str) -> Option<[u8; 32]> {
         .decode(encoded)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchPublicKeysError {
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Query(QueryRefused),
+    #[error(transparent)]
+    Request(RequestError),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from core/v4/keys/all (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("a public key of {email} cannot be read: {error}")]
+    Key {
+        email: String,
+        error: ImportPublicKeyError,
+    },
 }
 
 impl DriveClient<'_> {
@@ -337,10 +241,12 @@ impl DriveClient<'_> {
                     })
                     .collect::<Result<Vec<_>, _>>()?
             }
+            // An address that is not a Proton one: no keys, not an error (`accountApi.ts:7-8`,
+            // `addresses.ts:166-168`).
             Err(RequestError::Send(SendError::Api { failure, .. }))
                 if matches!(
-                    failure.code.map(crate::api::ApiCode::number),
-                    Some(ADDRESS_MISSING | DOMAIN_EXTERNAL)
+                    failure.code,
+                    Some(ApiCode::AddressMissing | ApiCode::DomainExternal)
                 ) =>
             {
                 Vec::new()
@@ -353,14 +259,31 @@ impl DriveClient<'_> {
             .insert(email.to_owned(), keys.clone());
         Ok(keys)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum RevisionPageError {
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error(transparent)]
+    Query(QueryRefused),
+    #[error(transparent)]
+    Request(RequestError),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from the revision listing (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("Proton listed another revision than the one asked for")]
+    OtherRevision,
+}
+
+impl DriveClient<'_> {
     /// One page of the revision's blocks, from `from_index` (note 03 § 10.1).
     fn revision_page(
         &self,
         file: &SeenFile<'_>,
         revision: &RevisionId,
         from_index: u64,
-    ) -> Result<RawRevisionPage, DownloadError> {
+    ) -> Result<RawRevisionPage, RevisionPageError> {
         let route = Route::new(
             Method::Get,
             &format!(
@@ -368,38 +291,58 @@ impl DriveClient<'_> {
                 self.my_files.volume, file.link_id
             ),
         )
-        .map_err(DownloadError::Route)?
+        .map_err(RevisionPageError::Route)?
         .with_query(QueryName::PageSize, &BLOCKS_PER_PAGE.to_string())
-        .map_err(DownloadError::Query)?
+        .map_err(RevisionPageError::Query)?
         .with_query(QueryName::FromBlockIndex, &from_index.to_string())
-        .map_err(DownloadError::Query)?;
+        .map_err(RevisionPageError::Query)?;
         let body = self
             .client
             .request(&route, None)
-            .map_err(DownloadError::Request)?;
+            .map_err(RevisionPageError::Request)?;
         let response: RevisionResponse =
-            serde_json::from_slice(&body).map_err(|error| DownloadError::Unexpected {
+            serde_json::from_slice(&body).map_err(|error| RevisionPageError::Unexpected {
                 line: error.line(),
                 column: error.column(),
             })?;
         if response.revision.id != *revision {
-            return Err(DownloadError::OtherRevision);
+            return Err(RevisionPageError::OtherRevision);
         }
         Ok(response.revision)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum ListedBlocksError {
+    #[error("the block listing is not consecutive: block {expected} expected, {got} listed")]
+    BlockOrder { expected: u64, got: u64 },
+    #[error("the listed hash of block {index} is not a base64 SHA-256")]
+    BlockHashEncoding { index: u64 },
+    #[error("the storage URL of block {index}: {refused}")]
+    BlockUrl {
+        index: u64,
+        refused: BlockUrlRefused,
+    },
+    #[error("the storage token of block {index}: {refused}")]
+    StorageToken {
+        index: u64,
+        refused: StorageTokenRefused,
+    },
+}
+
+impl DriveClient<'_> {
     /// The blocks of a page, checked: consecutive from `from_index`, hashes that are SHA-256,
     /// URLs and tokens that may be sent.
     fn listed_blocks(
         &self,
         page: Vec<RawBlock>,
         from_index: u64,
-    ) -> Result<Vec<ListedBlock>, DownloadError> {
+    ) -> Result<Vec<ListedBlock>, ListedBlocksError> {
         page.into_iter()
             .zip(from_index..)
             .map(|(raw, expected)| {
                 if raw.index != expected {
-                    return Err(DownloadError::BlockOrder {
+                    return Err(ListedBlocksError::BlockOrder {
                         expected,
                         got: raw.index,
                     });
@@ -408,16 +351,34 @@ impl DriveClient<'_> {
                 Ok(ListedBlock {
                     index,
                     hash: decode_sha256(&raw.hash)
-                        .ok_or(DownloadError::BlockHashEncoding { index })?,
+                        .ok_or(ListedBlocksError::BlockHashEncoding { index })?,
                     url: BlockUrl::parse(&raw.bare_url, self.client.api().base())
-                        .map_err(|refused| DownloadError::BlockUrl { index, refused })?,
+                        .map_err(|refused| ListedBlocksError::BlockUrl { index, refused })?,
                     token: StorageToken::new(raw.token)
-                        .map_err(|refused| DownloadError::StorageToken { index, refused })?,
+                        .map_err(|refused| ListedBlocksError::StorageToken { index, refused })?,
                 })
             })
             .collect()
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error("only a file can be downloaded")]
+    NotAFile,
+    #[error("the file has no committed content yet (an upload in progress or abandoned)")]
+    Draft,
+    #[error("the file changed since it was listed (new content, moved or trashed); list it again")]
+    Changed,
+    #[error("the folder given is not the one the file was listed in")]
+    WrongParent,
+    #[error(transparent)]
+    Seen(#[from] DownloadSeenError),
+}
+
+impl DriveClient<'_> {
     /// Downloads the active revision of `file` (listed in `parent`) into `destination`, and
     /// returns what was verified. In order, before anything is written:
     /// - the sandbox guard (in test mode, only below the test folder), then a fresh read of the
@@ -458,7 +419,7 @@ impl DriveClient<'_> {
         let Some(file_parent) = file.parent.as_ref() else {
             return Err(DownloadError::WrongParent);
         };
-        self.download_seen(
+        Ok(self.download_seen(
             &SeenFile {
                 link_id: &file.link_id,
                 parent: file_parent,
@@ -466,9 +427,80 @@ impl DriveClient<'_> {
             },
             parent,
             destination,
-        )
+        )?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadSeenError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error("only a file can be downloaded")]
+    NotAFile,
+    #[error("the folder given is not the one the file was listed in")]
+    WrongParent,
+    #[error(transparent)]
+    Read(ReadLinksError),
+    #[error("the file no longer exists")]
+    Vanished,
+    #[error("the file changed since it was listed (new content, moved or trashed); list it again")]
+    Changed,
+    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
+    NoServerTime,
+    #[error(transparent)]
+    Link(UnexpectedLink),
+    #[error("the file's key cannot be unlocked: {0}")]
+    FileKey(NodeKeyError),
+    #[error("the file has no content key packet")]
+    NoContentKey,
+    #[error("the file's content key packet is not base64")]
+    ContentKeyNotBase64,
+    #[error(transparent)]
+    ContentKey(DecryptContentKeyError),
+    #[error(transparent)]
+    Page(#[from] RevisionPageError),
+    #[error(transparent)]
+    Blocks(#[from] ListedBlocksError),
+    #[error("the block listing goes on beyond {MAX_BLOCKS} blocks; refused")]
+    TooManyBlocks,
+    #[error("a thumbnail's listed hash is not a base64 SHA-256")]
+    ThumbnailHashEncoding,
+    #[error("cannot get the public keys of the signer: {0}")]
+    SignerKeys(FetchPublicKeysError),
+    #[error(
+        "the manifest signature of the revision is {}: the content cannot be trusted", describe(*.0)
+    )]
+    Manifest(VerificationResult),
+    #[error("block {index} is not the one listed (its SHA-256 differs), twice")]
+    BlockHash { index: u64 },
+    #[error("block {index} cannot be decrypted: {error}")]
+    BlockDecryption {
+        index: u64,
+        error: DecryptBlockError,
+    },
+    #[error("block {index} cannot be fetched from the storage: {error}")]
+    Storage { index: u64, error: RequestError },
+    #[error("the storage URL of block {index} expired again right after it was renewed")]
+    BlockExpired { index: u64 },
+    #[error("block {index} is listed with another hash than at first: the revision changed")]
+    BlockRelisted { index: u64 },
+    #[error("cannot write the downloaded content: {0}")]
+    Write(std::io::Error),
+    #[error("the content is {} bytes but its author declared {} bytes", .actual.get(), .declared.get())]
+    SizeMismatch {
+        declared: ByteCount,
+        actual: ByteCount,
+    },
+    #[error("the content's SHA-1 is {actual} but its author declared {declared}")]
+    Sha1Mismatch {
+        declared: Sha1Digest,
+        actual: Sha1Digest,
+    },
+}
+
+impl DriveClient<'_> {
     /// [`DriveClient::download`] of a file the caller knows only by where it saw it and which
     /// revision was active then (a sync's mirror), without its decrypted node: the fresh read
     /// checks both, and decrypts what the download needs.
@@ -477,16 +509,16 @@ impl DriveClient<'_> {
         file: &SeenFile<'_>,
         parent: &UnlockedFolder,
         destination: &mut impl Write,
-    ) -> Result<DownloadReport, DownloadError> {
+    ) -> Result<DownloadReport, DownloadSeenError> {
         precheck_node(
             &self.sandbox,
             &self.my_files.root.link_id,
             file.link_id,
             Some(file.parent),
         )
-        .map_err(DownloadError::Sandbox)?;
+        .map_err(DownloadSeenError::Sandbox)?;
         if *file.parent != parent.link_id {
-            return Err(DownloadError::WrongParent);
+            return Err(DownloadSeenError::WrongParent);
         }
         let revision = file.revision.clone();
         let fresh = read_links(
@@ -494,8 +526,8 @@ impl DriveClient<'_> {
             &self.my_files.volume,
             std::slice::from_ref(file.link_id),
         )
-        .map_err(DownloadError::Read)?;
-        let current = fresh.get(file.link_id).ok_or(DownloadError::Vanished)?;
+        .map_err(DownloadSeenError::Read)?;
+        let current = fresh.get(file.link_id).ok_or(DownloadSeenError::Vanished)?;
         // A rename does not matter to the content; a move does (the file's key is unlocked with
         // its parent's), and so does any other revision.
         let current_revision = current
@@ -508,35 +540,41 @@ impl DriveClient<'_> {
             || current.link.parent_link_id.as_ref() != Some(&parent.link_id)
             || current_revision != Some(&revision)
         {
-            return Err(DownloadError::Changed);
+            return Err(DownloadSeenError::Changed);
         }
-        self.check(&fresh, &[(file.link_id, Reach::Below)])
-            .map_err(DownloadError::Ancestry)?;
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &fresh,
+            &[(file.link_id, Reach::Below)],
+        )
+        .map_err(DownloadSeenError::Ancestry)?;
         let now = self
             .client
             .api()
             .server_time()
-            .ok_or(DownloadError::NoServerTime)?;
+            .ok_or(DownloadSeenError::NoServerTime)?;
         let raw_file = current.file.clone();
         let link_signer = present(current.link.signature_email.clone());
         let (listed, file_key) =
             decode_node_keeping_file_key(current.clone(), &parent.key, self.account, now)
-                .map_err(DownloadError::Link)?;
+                .map_err(DownloadSeenError::Link)?;
         let file_key: UnlockedPrivateKey = match (file_key, listed.node.node_key.clone()) {
             (Some(key), _) => key,
-            (None, Err(error)) => return Err(DownloadError::FileKey(error)),
-            (None, Ok(())) => return Err(DownloadError::NotAFile),
+            (None, Err(error)) => return Err(DownloadSeenError::FileKey(error)),
+            (None, Ok(())) => return Err(DownloadSeenError::NotAFile),
         };
 
         let key_packet = raw_file
             .as_ref()
             .and_then(|raw| present(raw.content_key_packet.clone()))
-            .ok_or(DownloadError::NoContentKey)?;
+            .ok_or(DownloadSeenError::NoContentKey)?;
         let key_packet = STANDARD
             .decode(key_packet.as_bytes())
-            .map_err(|_| DownloadError::ContentKeyNotBase64)?;
+            .map_err(|_| DownloadSeenError::ContentKeyNotBase64)?;
         let session_key: SessionKey =
-            decrypt_content_key(&key_packet, &file_key).map_err(DownloadError::ContentKey)?;
+            decrypt_content_key(&key_packet, &file_key).map_err(DownloadSeenError::ContentKey)?;
         // Signed by the file's key, or by the address key for older clients
         // (`nodes/cryptoService.ts:657-664`).
         let content_key_signature = match raw_file
@@ -547,7 +585,10 @@ impl DriveClient<'_> {
             Some(armored) => {
                 let mut keys = vec![file_key.public_key().clone()];
                 if let Some(email) = &link_signer {
-                    keys.extend(self.signer_keys(email).map_err(DownloadError::SignerKeys)?);
+                    keys.extend(
+                        self.signer_keys(email)
+                            .map_err(DownloadSeenError::SignerKeys)?,
+                    );
                 }
                 let keys: Vec<&PublicKey> = keys.iter().collect();
                 verify_content_key(
@@ -576,14 +617,14 @@ impl DriveClient<'_> {
             .map(|thumbnail| {
                 decode_sha256(&thumbnail.hash)
                     .map(|hash| (thumbnail.kind, hash))
-                    .ok_or(DownloadError::ThumbnailHashEncoding)
+                    .ok_or(DownloadSeenError::ThumbnailHashEncoding)
             })
             .collect::<Result<_, _>>()?;
         let mut last_page_full = first.blocks.len() >= BLOCKS_PER_PAGE;
         let mut blocks = self.listed_blocks(first.blocks, 1)?;
         while last_page_full {
             if blocks.len() > MAX_BLOCKS {
-                return Err(DownloadError::TooManyBlocks);
+                return Err(DownloadSeenError::TooManyBlocks);
             }
             let from_index = blocks.last().map_or(1, |block| block.index + 1);
             let page = self.revision_page(file, &revision, from_index)?;
@@ -592,14 +633,16 @@ impl DriveClient<'_> {
         }
 
         let manifest_keys: Vec<PublicKey> = match &revision_signer {
-            Some(email) => self.signer_keys(email).map_err(DownloadError::SignerKeys)?,
+            Some(email) => self
+                .signer_keys(email)
+                .map_err(DownloadSeenError::SignerKeys)?,
             // An anonymous upload (through a public link) is signed by the file's key.
             None => vec![file_key.public_key().clone()],
         };
         let manifest_keys: Vec<&PublicKey> = manifest_keys.iter().collect();
         let Some(manifest_signature) = manifest_signature.map(DetachedSignature::from_armored)
         else {
-            return Err(DownloadError::Manifest(VerificationResult::NotSigned));
+            return Err(DownloadSeenError::Manifest(VerificationResult::NotSigned));
         };
         let manifest = |thumbnails: &[(i64, [u8; 32])]| -> Vec<u8> {
             thumbnails
@@ -621,7 +664,7 @@ impl DriveClient<'_> {
             verification = verify_detached(&listed_order, &manifest_signature, &manifest_keys, now);
         }
         if verification != VerificationResult::Valid {
-            return Err(DownloadError::Manifest(verification));
+            return Err(DownloadSeenError::Manifest(verification));
         }
 
         let mut sha1 = sha1::Sha1::new();
@@ -639,26 +682,27 @@ impl DriveClient<'_> {
                             // A transfer damaged on the way deserves a second try; a block that
                             // is wrong on the server fails again.
                             if refetched {
-                                return Err(DownloadError::BlockHash { index });
+                                return Err(DownloadSeenError::BlockHash { index });
                             }
                             refetched = true;
                             continue;
                         }
-                        break decrypt_block(&encrypted, &session_key)
-                            .map_err(|error| DownloadError::BlockDecryption { index, error })?;
+                        break decrypt_block(&encrypted, &session_key).map_err(|error| {
+                            DownloadSeenError::BlockDecryption { index, error }
+                        })?;
                     }
                     // The storage says an expired token is not found (note 03 § 10.5).
                     Err(RequestError::Send(SendError::Api { failure, .. }))
                         if failure.status == 404 =>
                     {
                         if renewed {
-                            return Err(DownloadError::BlockExpired { index });
+                            return Err(DownloadSeenError::BlockExpired { index });
                         }
                         renewed = true;
                         let page = self.revision_page(file, &revision, index)?;
                         let fresh_blocks = self.listed_blocks(page.blocks, index)?;
                         if fresh_blocks.is_empty() {
-                            return Err(DownloadError::BlockExpired { index });
+                            return Err(DownloadSeenError::BlockExpired { index });
                         }
                         for fresh_block in fresh_blocks {
                             let Some(slot) = blocks
@@ -666,12 +710,12 @@ impl DriveClient<'_> {
                                 .find(|listed| listed.index == fresh_block.index)
                             else {
                                 // More blocks than at first: the revision changed.
-                                return Err(DownloadError::BlockRelisted {
+                                return Err(DownloadSeenError::BlockRelisted {
                                     index: fresh_block.index,
                                 });
                             };
                             if slot.hash != fresh_block.hash {
-                                return Err(DownloadError::BlockRelisted {
+                                return Err(DownloadSeenError::BlockRelisted {
                                     index: fresh_block.index,
                                 });
                             }
@@ -680,21 +724,21 @@ impl DriveClient<'_> {
                         // Slots are replaced, never removed: the block is still at its place.
                         let renewed_block = blocks
                             .get(position)
-                            .ok_or(DownloadError::BlockExpired { index })?;
+                            .ok_or(DownloadSeenError::BlockExpired { index })?;
                         url = renewed_block.url.clone();
                         token = renewed_block.token.clone();
                     }
-                    Err(error) => return Err(DownloadError::Storage { index, error }),
+                    Err(error) => return Err(DownloadSeenError::Storage { index, error }),
                 }
             };
             sha1.update(&plaintext);
             size = size.saturating_add(u64::try_from(plaintext.len()).unwrap_or(u64::MAX));
             destination
                 .write_all(&plaintext)
-                .map_err(DownloadError::Write)?;
+                .map_err(DownloadSeenError::Write)?;
             position += 1;
         }
-        destination.flush().map_err(DownloadError::Write)?;
+        destination.flush().map_err(DownloadSeenError::Write)?;
 
         let size = ByteCount::new(size);
         let sha1 = Sha1Digest::from_bytes(sha1.finalize().into());
@@ -705,7 +749,7 @@ impl DriveClient<'_> {
                     None => DeclaredCheck::NotDeclared,
                     Some(declared) if declared == size => DeclaredCheck::Matched,
                     Some(declared) => {
-                        return Err(DownloadError::SizeMismatch {
+                        return Err(DownloadSeenError::SizeMismatch {
                             declared,
                             actual: size,
                         });
@@ -715,7 +759,7 @@ impl DriveClient<'_> {
                     None => DeclaredCheck::NotDeclared,
                     Some(declared) if declared == sha1 => DeclaredCheck::Matched,
                     Some(declared) => {
-                        return Err(DownloadError::Sha1Mismatch {
+                        return Err(DownloadSeenError::Sha1Mismatch {
                             declared,
                             actual: sha1,
                         });

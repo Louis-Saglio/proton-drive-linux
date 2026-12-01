@@ -22,14 +22,20 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 mod auth;
-pub use auth::{FakeChallenge, FakeLogin, FakeSecondFactor, SIGNED_MODULUS, VerificationStep};
+pub use auth::{
+    FakeChallenge, FakeLogin, FakeSecondFactor, KeyPassphraseError, NewLoginStateError,
+    SIGNED_MODULUS, VerificationStep,
+};
 mod download;
 mod drive;
 pub use drive::{
-    BLOCK_SIZE, ContentFormat, ContentOptions, Damage, Declared, DriveBuilder, FakeBlock,
-    FakeDraft, FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail,
-    FileSpec, InspectedFile, InspectedNode, RequestedBlock, RevisionSigner, SignatureCheck,
-    inspect_file, inspect_node, realistic_id,
+    BLOCK_SIZE, ContentFormat, ContentOptions, Damage, DamagedError, Declared, DraftError,
+    DriveBuilder, EncryptSignedError, EncryptWithDetachedSignatureError, FakeBlock, FakeDraft,
+    FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail, FileError,
+    FileNodeError, FileOfZerosError, FileSpec, FileWithContentError, FileWithoutAttributesError,
+    FolderError, InspectFileError, InspectNodeError, InspectedFile, InspectedNode, NameHashError,
+    NewDriveBuilderError, NodeError, RequestedBlock, RevisionSigner, SessionKeyError,
+    SignatureCheck, inspect_file, inspect_node, realistic_id,
 };
 mod upload;
 pub use upload::packet_version;
@@ -38,8 +44,9 @@ mod keys;
 mod writes;
 pub use events::{DEFAULT_EVENTS_PAGE_SIZE, FakeEvent};
 pub use keys::{
-    FakeAddress, FakeAddressKey, FakeOtherUser, FakeUserKey, KeyFactoryError, KeyMaterial,
-    address_key, legacy_address_key, other_user, user_key,
+    AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeOtherUser,
+    FakeUserKey, GenerateKeyError, KeyMaterial, LegacyAddressKeyError, LockError, OtherUserError,
+    UserKeyError, address_key, legacy_address_key, other_user, user_key,
 };
 
 /// The account served by the fake.
@@ -60,6 +67,10 @@ pub struct FakeUser {
     pub other_users: Vec<FakeOtherUser>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct GeneratedError(#[from] GeneratedWithAddressKeyError);
+
 impl FakeUser {
     /// An account the way sign-up makes it: one user key locked by `key_passphrase`, one
     /// enabled address (`email`) with one key in the current, token-protected format.
@@ -67,17 +78,27 @@ impl FakeUser {
         name: &str,
         email: &str,
         key_passphrase: &[u8],
-    ) -> Result<Self, KeyFactoryError> {
-        Self::generated_with_address_key(name, email, key_passphrase).map(|(user, _)| user)
+    ) -> Result<Self, GeneratedError> {
+        Ok(Self::generated_with_address_key(name, email, key_passphrase).map(|(user, _)| user)?)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum GeneratedWithAddressKeyError {
+    #[error("cannot make the account's user key")]
+    UserKey(#[from] UserKeyError),
+    #[error("cannot make the account's address key")]
+    AddressKey(#[from] AddressKeyWithMaterialError),
+}
+
+impl FakeUser {
     /// Like [`FakeUser::generated`], with the unlocked key of the address, from which a test
     /// builds a Drive tree ([`DriveBuilder::new`] with the address `fake-address-1`).
     pub fn generated_with_address_key(
         name: &str,
         email: &str,
         key_passphrase: &[u8],
-    ) -> Result<(Self, KeyMaterial), KeyFactoryError> {
+    ) -> Result<(Self, KeyMaterial), GeneratedWithAddressKeyError> {
         let (user_key, material) = user_key("fake-user-key-1", email, key_passphrase)?;
         let (address_key, address_material) =
             keys::address_key_with_material("fake-address-key-1", email, &material, &material)?;
@@ -143,6 +164,9 @@ pub enum Fault {
     /// Process the request at once, then wait before answering: a write that happened but whose
     /// answer a client that gives up sooner never gets (a lost commit answer, note 08 § 5.2).
     AnswerLate(Duration),
+    /// Answer 200 with a body of this many bytes, without processing the request: a broken
+    /// server or proxy that sends more than any answer can hold.
+    OversizedBody(usize),
 }
 
 type Hook = Box<dyn FnMut(&RecordedRequest) + Send>;
@@ -196,9 +220,9 @@ struct State {
     change_before: Vec<(Matcher, DriveChange)>,
     /// Storage tokens handed out for block uploads.
     upload_tokens: HashMap<String, upload::UploadToken>,
-    /// Keep only the hash of uploaded blocks, not their bytes: for the memory measure of an
-    /// upload, which must not count the fake's own copy of the file.
-    discard_uploaded_content: bool,
+    /// `Discarded`: only the hash and size of uploaded blocks are kept, not their bytes, for the
+    /// memory measure of an upload, which must not count the fake's own copy of the file.
+    uploaded_content: upload::UploadedContent,
     /// Keep only the method and path of each request in the log: a sync of tens of thousands
     /// of files sends hundreds of thousands of requests, whose bodies would weigh gigabytes.
     log_paths_only: bool,
@@ -253,28 +277,33 @@ fn serve(server: &Arc<tiny_http::Server>, shared: &Arc<Shared>) -> JoinHandle<()
     })
 }
 
-#[derive(Debug)]
-pub struct StartError(pub String);
-
-impl std::fmt::Display for StartError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "cannot start the fake Proton server: {}", self.0)
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum ListenError {
+    #[error("cannot listen on 127.0.0.1")]
+    Bind(#[source] std::io::Error),
+    #[error("cannot set TCP_NODELAY on the listening socket")]
+    NoDelay(#[source] rustix::io::Errno),
+    #[error("cannot serve HTTP on the listening socket")]
+    Server(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
-
-impl std::error::Error for StartError {}
 
 /// A server on `127.0.0.1:port` (0: any free port) whose connections send each write at once.
 /// `tiny_http` writes a response of more than 1 KiB in two writes; with Nagle's algorithm the
 /// second waits for the client's delayed acknowledgement of the first, 40 ms on Linux, which
 /// made a sync of a thousand files spend minutes waiting (ticket 022). Linux gives an accepted
 /// connection the `TCP_NODELAY` of its listening socket.
-fn listen(port: u16) -> Result<tiny_http::Server, StartError> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
-        .map_err(|error| StartError(error.to_string()))?;
-    rustix::net::sockopt::set_tcp_nodelay(&listener, true)
-        .map_err(|error| StartError(error.to_string()))?;
-    tiny_http::Server::from_listener(listener, None).map_err(|error| StartError(error.to_string()))
+fn listen(port: u16) -> Result<tiny_http::Server, ListenError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(ListenError::Bind)?;
+    rustix::net::sockopt::set_tcp_nodelay(&listener, true).map_err(ListenError::NoDelay)?;
+    tiny_http::Server::from_listener(listener, None).map_err(ListenError::Server)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("cannot start the fake Proton server")]
+    Listen(#[from] ListenError),
+    #[error("the fake Proton server is not listening on an IP address")]
+    NotAnIpAddress,
 }
 
 impl FakeProton {
@@ -284,7 +313,7 @@ impl FakeProton {
             .server_addr()
             .to_ip()
             .map(|address| address.port())
-            .ok_or_else(|| StartError("not listening on an IP address".to_owned()))?;
+            .ok_or(StartError::NotAnIpAddress)?;
         let server = Arc::new(server);
         let base_url = format!("http://127.0.0.1:{port}/");
         let journal = events::Journal::new(user.drive.as_ref());
@@ -307,7 +336,7 @@ impl FakeProton {
                 change_at_fetch: None,
                 change_before: Vec::new(),
                 upload_tokens: HashMap::new(),
-                discard_uploaded_content: false,
+                uploaded_content: upload::UploadedContent::Kept,
                 log_paths_only: false,
                 journal,
                 stale_links: None,
@@ -349,17 +378,6 @@ impl FakeProton {
         }
     }
 
-    /// Listens again on the same port, with the same accounts, sessions, Drive and events.
-    pub fn restart(&mut self) -> Result<(), StartError> {
-        if self.server.is_some() {
-            return Ok(());
-        }
-        let server = Arc::new(listen(self.port)?);
-        self.worker = Some(serve(&server, &self.shared));
-        self.server = Some(server);
-        Ok(())
-    }
-
     /// `http://127.0.0.1:<port>/`
     #[must_use]
     pub fn base_url(&self) -> &str {
@@ -387,42 +405,96 @@ impl FakeProton {
         state.sessions.push(session);
         issued
     }
+}
 
-    /// Lets the account sign in with a password, as `login` says. Its user keys must be locked
-    /// by [`FakeLogin::key_passphrase`].
-    pub fn enable_login(&self, login: FakeLogin) -> Result<(), StartError> {
-        self.shared.state().login = Some(auth::LoginState::new(login).map_err(StartError)?);
+#[derive(Debug, thiserror::Error)]
+#[error("cannot listen again on the fake Proton server's port")]
+pub struct RestartError(#[from] ListenError);
+
+impl FakeProton {
+    /// Listens again on the same port, with the same accounts, sessions, Drive and events.
+    pub fn restart(&mut self) -> Result<(), RestartError> {
+        if self.server.is_some() {
+            return Ok(());
+        }
+        let server = Arc::new(listen(self.port)?);
+        self.worker = Some(serve(&server, &self.shared));
+        self.server = Some(server);
         Ok(())
     }
+}
 
-    /// The next `auth/v4/info` serves a modulus whose signature does not verify.
-    pub fn tamper_next_modulus(&self) {
-        if let Some(login) = self.shared.state().login.as_mut() {
-            login.tamper_modulus();
-        }
+#[derive(Debug, thiserror::Error)]
+#[error("cannot enable the password sign-in")]
+pub struct EnableLoginError(#[from] NewLoginStateError);
+
+impl FakeProton {
+    /// Lets the account sign in with a password, as `login` says. Its user keys must be locked
+    /// by [`FakeLogin::key_passphrase`].
+    pub fn enable_login(&self, login: FakeLogin) -> Result<(), EnableLoginError> {
+        self.shared.state().login = Some(auth::LoginState::new(login)?);
+        Ok(())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no modulus to tamper with: the fake has no password sign-in (see `enable_login`)")]
+pub struct TamperNextModulusError;
+
+impl FakeProton {
+    /// The next `auth/v4/info` serves a modulus whose signature does not verify.
+    pub fn tamper_next_modulus(&self) -> Result<(), TamperNextModulusError> {
+        let mut state = self.shared.state();
+        let login = state.login.as_mut().ok_or(TamperNextModulusError)?;
+        login.tamper_modulus();
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no server proof to corrupt: the fake has no password sign-in (see `enable_login`)")]
+pub struct CorruptNextServerProofError;
+
+impl FakeProton {
     /// The next `auth/v4` answers with a wrong `ServerProof`: a server that does not know the
     /// password's verifier.
-    pub fn corrupt_next_server_proof(&self) {
-        if let Some(login) = self.shared.state().login.as_mut() {
-            login.corrupt_server_proof();
-        }
+    pub fn corrupt_next_server_proof(&self) -> Result<(), CorruptNextServerProofError> {
+        let mut state = self.shared.state();
+        let login = state.login.as_mut().ok_or(CorruptNextServerProofError)?;
+        login.corrupt_server_proof();
+        Ok(())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no sign-in to refuse: the fake has no password sign-in (see `enable_login`)")]
+pub struct RefuseNextSignInError;
+
+impl FakeProton {
     /// The next `auth/v4` is refused with 8002 (wrong credentials), whatever it proves.
-    pub fn refuse_next_sign_in(&self) {
-        if let Some(login) = self.shared.state().login.as_mut() {
-            login.refuse_next_auth();
-        }
+    pub fn refuse_next_sign_in(&self) -> Result<(), RefuseNextSignInError> {
+        let mut state = self.shared.state();
+        let login = state.login.as_mut().ok_or(RefuseNextSignInError)?;
+        login.refuse_next_auth();
+        Ok(())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no sign-in to challenge: the fake has no password sign-in (see `enable_login`)")]
+pub struct RequireHumanVerificationError;
+
+impl FakeProton {
     /// Asks for a human verification (9001) at `challenge.step`, until a replay presents its
     /// token (and it is `solved`).
-    pub fn require_human_verification(&self, challenge: FakeChallenge) {
-        if let Some(login) = self.shared.state().login.as_mut() {
-            login.challenge(challenge);
-        }
+    pub fn require_human_verification(
+        &self,
+        challenge: FakeChallenge,
+    ) -> Result<(), RequireHumanVerificationError> {
+        let mut state = self.shared.state();
+        let login = state.login.as_mut().ok_or(RequireHumanVerificationError)?;
+        login.challenge(challenge);
+        Ok(())
     }
 
     /// Whether a session with this `UID` is still open (`DELETE auth/v4` closes it).
@@ -468,10 +540,6 @@ impl FakeProton {
         }
     }
 
-    pub fn push_fault(&self, fault: Fault) {
-        self.shared.state().faults.push_back(fault);
-    }
-
     /// Answers `status` (with a Proton error body) to every request for which `matches` is
     /// true, from now on: a permanent outage of one route or one page.
     pub fn fail_matching(
@@ -479,25 +547,66 @@ impl FakeProton {
         matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
         status: u16,
     ) {
-        self.fault_matching(
-            matches,
-            Fault::Status {
-                status,
-                retry_after: None,
-            },
-        );
+        let fault = Fault::Status {
+            status,
+            retry_after: None,
+        };
+        self.shared
+            .state()
+            .persistent_faults
+            .push((Box::new(matches), fault));
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum PushFaultError {
+    /// `respond` could not send it: the fault would answer without the header the test wants.
+    #[error("`Retry-After: {0:?}` is not a header value the fake can send")]
+    InvalidRetryAfter(String),
+}
+
+impl FakeProton {
+    pub fn push_fault(&self, fault: Fault) -> Result<(), PushFaultError> {
+        if let Fault::Status {
+            retry_after: Some(value),
+            ..
+        } = &fault
+            && tiny_http::Header::from_bytes("Retry-After", value.as_bytes()).is_err()
+        {
+            return Err(PushFaultError::InvalidRetryAfter(value.clone()));
+        }
+        self.shared.state().faults.push_back(fault);
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FaultMatchingError {
+    /// `respond` could not send it: the fault would answer without the header the test wants.
+    #[error("`Retry-After: {0:?}` is not a header value the fake can send")]
+    InvalidRetryAfter(String),
+}
+
+impl FakeProton {
     /// Applies `fault` to every request for which `matches` is true, from now on.
     pub fn fault_matching(
         &self,
         matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
         fault: Fault,
-    ) {
+    ) -> Result<(), FaultMatchingError> {
+        if let Fault::Status {
+            retry_after: Some(value),
+            ..
+        } = &fault
+            && tiny_http::Header::from_bytes("Retry-After", value.as_bytes()).is_err()
+        {
+            return Err(FaultMatchingError::InvalidRetryAfter(value.clone()));
+        }
         self.shared
             .state()
             .persistent_faults
             .push((Box::new(matches), fault));
+        Ok(())
     }
 
     pub fn set_children_page_size(&self, size: usize) {
@@ -529,7 +638,7 @@ impl FakeProton {
     /// Drive nor in the request log: the files uploaded can no longer be downloaded, and the
     /// fake's memory no longer grows with them.
     pub fn discard_uploaded_content(&self) {
-        self.shared.state().discard_uploaded_content = true;
+        self.shared.state().uploaded_content = upload::UploadedContent::Discarded;
     }
 
     /// From now on, logs only the method and path of each request ([`FakeProton::requests`]
@@ -544,41 +653,72 @@ impl FakeProton {
         let mut state = self.shared.state();
         state.expire_at_fetch = Some(state.block_fetches + fetch);
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no Drive to change: the fake's account never opened Drive")]
+pub struct ChangeDriveAtFetchError;
+
+impl FakeProton {
     /// Runs `change` on the Drive just before the `fetch`-th block fetch from now is answered
     /// (and before tokens expire, if they do then): the server's state moving under a download.
     pub fn change_drive_at_fetch(
         &self,
         fetch: u64,
         change: impl FnOnce(&mut FakeDrive) + Send + 'static,
-    ) {
+    ) -> Result<(), ChangeDriveAtFetchError> {
         let mut state = self.shared.state();
+        // Nothing takes the account's Drive away: there now, it is there when the change runs.
+        if state.user.drive.is_none() {
+            return Err(ChangeDriveAtFetchError);
+        }
         let at = state.block_fetches + fetch;
         state.change_at_fetch = Some((at, Box::new(change)));
+        Ok(())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no Drive to change: the fake's account never opened Drive")]
+pub struct ChangeDriveBeforeError;
+
+impl FakeProton {
     /// Runs `change` on the Drive just before the first request for which `matches` is true is
     /// processed: another device writing in the instant between a client's read and its write.
     pub fn change_drive_before(
         &self,
         matches: impl Fn(&RecordedRequest) -> bool + Send + 'static,
         change: impl FnOnce(&mut FakeDrive) + Send + 'static,
-    ) {
-        self.shared
-            .state()
+    ) -> Result<(), ChangeDriveBeforeError> {
+        let mut state = self.shared.state();
+        // Nothing takes the account's Drive away: there now, it is there when the change runs.
+        if state.user.drive.is_none() {
+            return Err(ChangeDriveBeforeError);
+        }
+        state
             .change_before
             .push((Box::new(matches), Box::new(change)));
+        Ok(())
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no Drive to change: the fake's account never opened Drive")]
+pub struct ChangeDriveError;
+
+impl FakeProton {
     /// Runs `change` on the Drive the fake serves, between two requests: a test alters a block,
     /// a signature, a revision, as the server (or someone else) might.
-    pub fn change_drive(&self, change: impl FnOnce(&mut FakeDrive)) {
+    pub fn change_drive(
+        &self,
+        change: impl FnOnce(&mut FakeDrive),
+    ) -> Result<(), ChangeDriveError> {
         let mut state = self.shared.state();
-        if let Some(drive) = state.user.drive.as_mut() {
-            change(drive);
-        }
+        let drive = state.user.drive.as_mut().ok_or(ChangeDriveError)?;
+        change(drive);
         let State { journal, user, .. } = &mut *state;
         journal.record(user.drive.as_ref());
+        Ok(())
     }
 
     /// Events per page of `events/{id}` from now on.
@@ -641,12 +781,20 @@ impl FakeProton {
     pub fn events(&self) -> Vec<FakeEvent> {
         self.shared.state().journal.events()
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error("no links to serve stale: the fake's account never opened Drive")]
+pub struct ServeStaleLinksError;
+
+impl FakeProton {
     /// The next `batches` reads of `volumes/{id}/links` answer from the Drive as it is now,
     /// whatever changes in between: a read that lags behind the writes.
-    pub fn serve_stale_links(&self, batches: u32) {
+    pub fn serve_stale_links(&self, batches: u32) -> Result<(), ServeStaleLinksError> {
         let mut state = self.shared.state();
-        state.stale_links = state.user.drive.clone().map(|drive| (batches, drive));
+        let drive = state.user.drive.clone().ok_or(ServeStaleLinksError)?;
+        state.stale_links = Some((batches, drive));
+        Ok(())
     }
 
     /// The Drive as the fake holds it now (after the client's writes), to inspect with
@@ -718,9 +866,7 @@ impl Reply {
 
 fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
     let mut body = Vec::new();
-    if request.as_reader().read_to_end(&mut body).is_err() {
-        return;
-    }
+    let read = request.as_reader().read_to_end(&mut body);
     let recorded = RecordedRequest {
         method: request.method().as_str().to_owned(),
         path: request.url().trim_start_matches('/').to_owned(),
@@ -740,13 +886,24 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
                 headers: Vec::new(),
                 body: Vec::new(),
             });
-        } else if state.discard_uploaded_content && recorded.path == upload::UPLOAD_PATH {
+        } else if state.uploaded_content == upload::UploadedContent::Discarded
+            && recorded.path == upload::UPLOAD_PATH
+        {
             state.log.push(RecordedRequest {
                 body: Vec::new(),
                 ..recorded.clone()
             });
         } else {
             state.log.push(recorded.clone());
+        }
+        // Recorded with what arrived of its body, so that a test sees the request it sent.
+        if read.is_err() {
+            drop(state);
+            respond(
+                request,
+                Reply::error(400, 2001, "Unreadable request body (fake-proton)"),
+            );
+            return;
         }
         if let Some(position) = state
             .change_before
@@ -801,6 +958,9 @@ fn handle(shared: &Arc<Shared>, mut request: tiny_http::Request) {
                 let reply = route_recorded(&mut shared.state(), &recorded);
                 respond(request, reply);
             });
+        }
+        Some(Fault::OversizedBody(length)) => {
+            respond(request, Reply::bytes(vec![b' '; length]));
         }
         Some(Fault::AnswerLate(delay)) => {
             let reply = route_recorded(&mut shared.state(), &recorded);
@@ -963,7 +1123,7 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             request.header("pm-storage-token"),
             request.header("content-type"),
             &request.body,
-            state.discard_uploaded_content,
+            state.uploaded_content,
         ),
         (method, path) if path.starts_with("drive/") => match authenticate(state, request) {
             Ok(()) => drive_route(state, method, path, &request.body),
@@ -976,6 +1136,19 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
 /// [V] 2501 for a volume, share or link that does not exist or is not active (note 02 § 12).
 fn not_exists() -> Reply {
     Reply::error(422, 2501, "The requested item does not exist")
+}
+
+/// A route that writes to the Drive with a JSON body, and the IDs its path names.
+enum Write<'a> {
+    CreateFolder,
+    CreateFile,
+    CreateRevision { link: &'a str },
+    Commit { link: &'a str, revision: &'a str },
+    DeleteDrafts,
+    Rename { link: &'a str },
+    Move { link: &'a str },
+    Trash,
+    Restore,
 }
 
 fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Reply {
@@ -1045,24 +1218,32 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
     {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let segments: Vec<&str> = path.split('/').collect();
+        let injected =
+            |code| Reply::error(422, code, "Injected event stream failure (fake-proton)");
         let answer = match (method, segments.as_slice()) {
             ("GET", ["drive", "volumes", volume, "events", "latest"]) => {
-                Some((*volume, state.journal.latest_reply()))
+                let reply = match state.journal.latest_reply() {
+                    Ok(body) => Reply::ok(body),
+                    Err(events::LatestReplyError::Unavailable) => injected(2501),
+                };
+                Some((*volume, reply))
             }
             ("GET", ["drive", "v2", "volumes", volume, "events", cursor]) => {
-                Some((*volume, state.journal.page_reply(cursor)))
+                let reply = match state.journal.page_reply(cursor) {
+                    Ok(body) => Reply::ok(body),
+                    Err(events::PageReplyError::Unavailable) => injected(2501),
+                    Err(events::PageReplyError::CursorRefused) => injected(2061),
+                };
+                Some((*volume, reply))
             }
             _ => None,
         };
-        if let Some((volume, answer)) = answer {
+        if let Some((volume, reply)) = answer {
             if !query.is_empty() {
                 return Reply::error(400, 2001, "Unexpected query string (fake-proton)");
             }
-            return match (&state.user.drive, answer) {
-                (Some(drive), Ok(body)) if drive.volume_id == volume => Reply::ok(body),
-                (Some(drive), Err((status, code))) if drive.volume_id == volume => {
-                    Reply::error(status, code, "Injected event stream failure (fake-proton)")
-                }
+            return match &state.user.drive {
+                Some(drive) if drive.volume_id == volume => reply,
                 _ => not_exists(),
             };
         }
@@ -1089,9 +1270,37 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
     };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let segments: Vec<&str> = path.split('/').collect();
-    let writes = match (method, segments.as_slice()) {
-        ("POST", ["drive", "v2", "volumes", volume, "folders"]) => Some((*volume, "folders", None)),
-        ("POST", ["drive", "v2", "volumes", volume, "files"]) => Some((*volume, "files", None)),
+    if let (
+        "DELETE",
+        [
+            "drive",
+            "v2",
+            "volumes",
+            volume,
+            "files",
+            link,
+            "revisions",
+            revision,
+        ],
+    ) = (method, segments.as_slice())
+    {
+        if !query.is_empty() {
+            return Reply::error(400, 2001, "Unexpected query string (fake-proton)");
+        }
+        if *volume != drive.volume_id {
+            return not_exists();
+        }
+        // [S] stricter: pdrive sends no body with a `DELETE`.
+        if !body.is_empty() {
+            return Reply::error(400, 2001, "Unexpected body (fake-proton)");
+        }
+        return upload::delete_revision(drive, (*link, *revision));
+    }
+    let write = match (method, segments.as_slice()) {
+        ("POST", ["drive", "v2", "volumes", volume, "folders"]) => {
+            Some((*volume, Write::CreateFolder))
+        }
+        ("POST", ["drive", "v2", "volumes", volume, "files"]) => Some((*volume, Write::CreateFile)),
         (
             "PUT",
             [
@@ -1104,34 +1313,21 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 "revisions",
                 revision,
             ],
-        ) => Some((*volume, "commit", Some((*link, *revision)))),
+        ) => Some((*volume, Write::Commit { link, revision })),
         ("POST", ["drive", "v2", "volumes", volume, "files", link, "revisions"]) => {
-            Some((*volume, "revision", Some((*link, ""))))
+            Some((*volume, Write::CreateRevision { link }))
         }
-        (
-            "DELETE",
-            [
-                "drive",
-                "v2",
-                "volumes",
-                volume,
-                "files",
-                link,
-                "revisions",
-                revision,
-            ],
-        ) => Some((*volume, "delete revision", Some((*link, *revision)))),
         ("POST", ["drive", "v2", "volumes", volume, "delete_multiple"]) => {
-            Some((*volume, "delete", None))
+            Some((*volume, Write::DeleteDrafts))
         }
         ("PUT", ["drive", "v2", "volumes", volume, "links", link, "rename"]) => {
-            Some((*volume, "rename", Some((*link, ""))))
+            Some((*volume, Write::Rename { link }))
         }
         ("PUT", ["drive", "v2", "volumes", volume, "links", link, "move"]) => {
-            Some((*volume, "move", Some((*link, ""))))
+            Some((*volume, Write::Move { link }))
         }
         ("POST", ["drive", "v2", "volumes", volume, "trash_multiple"]) => {
-            Some((*volume, "trash", None))
+            Some((*volume, Write::Trash))
         }
         (
             "PUT",
@@ -1143,40 +1339,31 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 "trash",
                 "restore_multiple",
             ],
-        ) => Some((*volume, "restore", None)),
+        ) => Some((*volume, Write::Restore)),
         _ => None,
     };
-    if let Some((volume, operation, link)) = writes {
+    if let Some((volume, write)) = write {
         if !query.is_empty() {
             return Reply::error(400, 2001, "Unexpected query string (fake-proton)");
         }
         if volume != drive.volume_id {
             return not_exists();
         }
-        if operation == "delete revision" {
-            // [S] stricter: pdrive sends no body with a `DELETE`.
-            if !body.is_empty() {
-                return Reply::error(400, 2001, "Unexpected body (fake-proton)");
-            }
-            return match link {
-                Some(ids) => upload::delete_revision(drive, ids),
-                None => Reply::error(404, 404, "Unknown route (fake-proton)"),
-            };
-        }
         let Ok(body) = serde_json::from_slice::<Value>(body) else {
             return Reply::error(400, 2001, "Body is not JSON");
         };
-        return match (operation, link) {
-            ("folders", _) => writes::create_folder(drive, &emails, &body, serial),
-            ("files", _) => upload::create_file(drive, &emails, &body, serial),
-            ("revision", Some((link, _))) => upload::create_revision(drive, link, &body, serial),
-            ("commit", Some(ids)) => upload::commit(drive, &addresses, ids, &body),
-            ("delete", _) => upload::delete_drafts(drive, &body),
-            ("rename", Some((link, _))) => writes::rename(drive, &emails, link, &body),
-            ("move", Some((link, _))) => writes::move_node(drive, &emails, link, &body),
-            ("trash", _) => writes::trash(drive, &body),
-            ("restore", _) => writes::restore(drive, &body),
-            _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
+        return match write {
+            Write::CreateFolder => writes::create_folder(drive, &emails, &body, serial),
+            Write::CreateFile => upload::create_file(drive, &emails, &body, serial),
+            Write::CreateRevision { link } => upload::create_revision(drive, link, &body, serial),
+            Write::Commit { link, revision } => {
+                upload::commit(drive, &addresses, (link, revision), &body)
+            }
+            Write::DeleteDrafts => upload::delete_drafts(drive, &body),
+            Write::Rename { link } => writes::rename(drive, &emails, link, &body),
+            Write::Move { link } => writes::move_node(drive, &emails, link, &body),
+            Write::Trash => writes::trash(drive, &body),
+            Write::Restore => writes::restore(drive, &body),
         };
     }
     let drive = &*drive;

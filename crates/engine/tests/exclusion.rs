@@ -6,7 +6,9 @@
 mod common;
 
 use common::{World, lines, sorted, tree};
-use pdrive_engine::exclusion::{NotExcludable, NotSynced, Pending, Removal, removal};
+use pdrive_engine::exclusion::{
+    NotExcludable, NotSynced, Pending, Removal, SyncedNotExcludable, removal,
+};
 use pdrive_engine::{LinkId, LocalPath, NodeName, UnsupportedKind, UnsyncableReason};
 
 fn plan(world: &World) -> Vec<String> {
@@ -456,7 +458,7 @@ fn an_exclusion_stopped_halfway_is_carried_out_or_given_up() {
     changed.local_write("docs/new.txt", "n");
     assert_eq!(
         decide(&changed),
-        Removal::GiveUp(NotExcludable::NotSynced(NotSynced {
+        Removal::GiveUp(SyncedNotExcludable::NotSynced(NotSynced {
             path: Some(path("docs/new.txt")),
             pending: Pending::NotInProtonDrive,
         }))

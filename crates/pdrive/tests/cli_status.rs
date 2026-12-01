@@ -582,10 +582,13 @@ fn a_file_being_written_is_syncing_until_it_is_uploaded() {
     // Each upload takes a second: whether the folder is created while the files settle or in
     // the run that uploads them, both files are syncing long enough to be seen, however fast
     // the fake server answers otherwise.
-    world.fake.fault_matching(
-        |request| request.method == "POST" && request.path.starts_with("storage/uploads"),
-        Fault::Delay(Duration::from_secs(1)),
-    );
+    world
+        .fake
+        .fault_matching(
+            |request| request.method == "POST" && request.path.starts_with("storage/uploads"),
+            Fault::Delay(Duration::from_secs(1)),
+        )
+        .unwrap();
     world.write("docs/fresh.txt", b"just written");
     world.write("docs/other.txt", b"just written too");
     assert!(
@@ -624,14 +627,17 @@ fn a_pause_during_a_transfer_answers_at_once_and_holds_after_it() {
     // Every block upload is slow: the run is busy for seconds with each file.
     let slow = Arc::new(AtomicBool::new(true));
     let gate = Arc::clone(&slow);
-    world.fake.fault_matching(
-        move |request| {
-            gate.load(Ordering::SeqCst)
-                && request.method == "POST"
-                && request.path.starts_with("storage/uploads")
-        },
-        Fault::Delay(Duration::from_millis(1500)),
-    );
+    world
+        .fake
+        .fault_matching(
+            move |request| {
+                gate.load(Ordering::SeqCst)
+                    && request.method == "POST"
+                    && request.path.starts_with("storage/uploads")
+            },
+            Fault::Delay(Duration::from_millis(1500)),
+        )
+        .unwrap();
     let first = content(2 * BLOCK_SIZE + 10, 1);
     let second = content(2 * BLOCK_SIZE + 20, 2);
     world.write("one.bin", &first);
@@ -1445,4 +1451,32 @@ fn exclude_with_the_daemon_stopped_works_on_the_database() {
     let output = world.pdrive(&["sync", "--once"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(world.local_has("docs/a.txt", b"a"));
+}
+
+/// An `XDG_RUNTIME_DIR` that is not absolute names no socket, like an unset one: `exclude` and
+/// `reset` work on the database (whose lock tells whether a daemon runs) instead of failing.
+#[test]
+fn a_relative_runtime_folder_is_no_socket_and_the_database_is_used() {
+    let world = World::new();
+    world.write("docs/a.txt", b"a");
+    let output = world.pdrive(&["sync", "--once"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let relative = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
+        command.args(args).current_dir(world.local());
+        world.environment(&mut command, &world.session);
+        let output = command.env("XDG_RUNTIME_DIR", "runtime").output().unwrap();
+        world.assert_no_secret(&format!("{}{}", text(&output.stdout), text(&output.stderr)));
+        output
+    };
+
+    let output = relative(&["exclude", "list"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "No directories are being excluded.\n");
+    let output = relative(&["exclude", "add", "docs"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Excluded:\ndocs\n");
+    let output = relative(&["reset"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), RESET_DONE);
 }

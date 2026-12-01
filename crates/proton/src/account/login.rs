@@ -187,8 +187,60 @@ enum Challenged {
     Auth,
 }
 
+/// The first step: the password.
+pub enum Started {
+    /// Proton wants the user to prove they are human first ([`VerificationNeeded`]).
+    HumanVerification(VerificationNeeded),
+    Authenticated(Next),
+}
+
+/// What the account asks for once the password is accepted.
+pub enum Next {
+    SecondFactor(SecondFactorNeeded),
+    SecondPassword(SecondPasswordNeeded),
+    SignedIn(SignedIn),
+}
+
 #[derive(Debug, thiserror::Error)]
-pub enum StartLoginError {
+#[error(transparent)]
+pub struct StartLoginError(#[from] pub LoginAttemptError);
+
+/// Starts a sign-in: SRP with `password`, its modulus and the server's proof checked
+/// (`auth/v4/info` then `auth/v4`).
+pub fn start(
+    api: ApiClient,
+    username: &Username,
+    password: LoginPassword,
+) -> Result<Started, StartLoginError> {
+    match attempt(api, username, password, None)? {
+        Attempt::Challenged {
+            api,
+            password,
+            step,
+            challenge,
+        } => Ok(Started::HumanVerification(VerificationNeeded {
+            api,
+            username: username.clone(),
+            password,
+            step,
+            challenge,
+        })),
+        Attempt::Done(next) => Ok(Started::Authenticated(next)),
+    }
+}
+
+enum Attempt {
+    Challenged {
+        api: ApiClient,
+        password: LoginPassword,
+        step: Challenged,
+        challenge: Box<HumanVerificationChallenge>,
+    },
+    Done(Next),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoginAttemptError {
     #[error("wrong username or password")]
     WrongPassword,
     #[error(
@@ -238,54 +290,6 @@ pub enum StartLoginError {
     Account(OpenAccountError),
 }
 
-/// The first step: the password.
-pub enum Started {
-    /// Proton wants the user to prove they are human first ([`VerificationNeeded`]).
-    HumanVerification(VerificationNeeded),
-    Authenticated(Next),
-}
-
-/// What the account asks for once the password is accepted.
-pub enum Next {
-    SecondFactor(SecondFactorNeeded),
-    SecondPassword(SecondPasswordNeeded),
-    SignedIn(SignedIn),
-}
-
-/// Starts a sign-in: SRP with `password`, its modulus and the server's proof checked
-/// (`auth/v4/info` then `auth/v4`).
-pub fn start(
-    api: ApiClient,
-    username: &Username,
-    password: LoginPassword,
-) -> Result<Started, StartLoginError> {
-    match attempt(api, username, password, None)? {
-        Attempt::Challenged {
-            api,
-            password,
-            step,
-            challenge,
-        } => Ok(Started::HumanVerification(VerificationNeeded {
-            api,
-            username: username.clone(),
-            password,
-            step,
-            challenge,
-        })),
-        Attempt::Done(next) => Ok(Started::Authenticated(next)),
-    }
-}
-
-enum Attempt {
-    Challenged {
-        api: ApiClient,
-        password: LoginPassword,
-        step: Challenged,
-        challenge: Box<HumanVerificationChallenge>,
-    },
-    Done(Next),
-}
-
 /// One SRP exchange, from `auth/v4/info` (a challenge is consumed by its `auth/v4`, so a
 /// replay starts over). `proof` goes on the request that was challenged.
 fn attempt(
@@ -293,19 +297,21 @@ fn attempt(
     username: &Username,
     password: LoginPassword,
     proof: Option<(Challenged, &HumanVerificationProof)>,
-) -> Result<Attempt, StartLoginError> {
+) -> Result<Attempt, LoginAttemptError> {
     let proof_on = |step: Challenged| match proof {
         Some((challenged, proof)) if challenged == step => Some(proof),
         _ => None,
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "`InfoRequest` derives `Serialize` over one string field; serde_json only fails \
+                  on a failing writer (a `Vec` never fails), a map with non-string keys or a \
+                  failing custom `Serialize`, none of which it has"
+    )]
     let info_request = serde_json::to_vec(&InfoRequest {
         username: username.as_str(),
     })
-    .map_err(|_| StartLoginError::Unexpected {
-        route: "auth/v4/info",
-        line: 0,
-        column: 0,
-    })?;
+    .expect("a struct of strings always serializes");
     let info = match api.send(
         &Route::AUTH_INFO,
         Some(&info_request),
@@ -323,11 +329,11 @@ fn attempt(
                     })
                 }
                 (Some(ApiCode::HumanVerificationRequired), None) => {
-                    Err(StartLoginError::HumanVerificationUnreadable)
+                    Err(LoginAttemptError::HumanVerificationUnreadable)
                 }
-                (Some(ApiCode::Unknown(8100)), _) => Err(StartLoginError::SingleSignOn),
-                (Some(ApiCode::InvalidCredentials), _) => Err(StartLoginError::WrongPassword),
-                (_, human_verification) => Err(StartLoginError::Request(SendError::Api {
+                (Some(ApiCode::SsoRequired), _) => Err(LoginAttemptError::SingleSignOn),
+                (Some(ApiCode::InvalidCredentials), _) => Err(LoginAttemptError::WrongPassword),
+                (_, human_verification) => Err(LoginAttemptError::Request(SendError::Api {
                     failure: crate::api::ApiFailure {
                         human_verification,
                         ..failure
@@ -336,16 +342,16 @@ fn attempt(
                 })),
             };
         }
-        Err(error) => return Err(StartLoginError::Request(error)),
+        Err(error) => return Err(LoginAttemptError::Request(error)),
     };
     let info: InfoResponse =
-        serde_json::from_slice(&info).map_err(|error| StartLoginError::Unexpected {
+        serde_json::from_slice(&info).map_err(|error| LoginAttemptError::Unexpected {
             route: "auth/v4/info",
             line: error.line(),
             column: error.column(),
         })?;
     if info.sso_challenge_token.is_some() {
-        return Err(StartLoginError::SingleSignOn);
+        return Err(LoginAttemptError::SingleSignOn);
     }
     let (Some(modulus), Some(server_ephemeral), Some(version), Some(salt), Some(srp_session)) = (
         info.modulus,
@@ -354,7 +360,7 @@ fn attempt(
         info.salt,
         info.srp_session,
     ) else {
-        return Err(StartLoginError::Unexpected {
+        return Err(LoginAttemptError::Unexpected {
             route: "auth/v4/info",
             line: 0,
             column: 0,
@@ -362,14 +368,20 @@ fn attempt(
     };
     let challenge = SrpChallenge {
         version: SrpVersion::from_number(version)
-            .ok_or(StartLoginError::UnsupportedVersion(version))?,
+            .ok_or(LoginAttemptError::UnsupportedVersion(version))?,
         signed_modulus: modulus,
         server_ephemeral,
         salt,
     };
-    let proofs = srp_proofs(&password, &challenge).map_err(StartLoginError::Srp)?;
+    let proofs = srp_proofs(&password, &challenge).map_err(LoginAttemptError::Srp)?;
     // No `Payload` (the official apps' anti-abuse fingerprints) and no `PersistentCookies`:
     // a third party must not fabricate the former, and pdrive keeps tokens, not cookies.
+    #[expect(
+        clippy::expect_used,
+        reason = "`AuthRequest` derives `Serialize` over four string fields; serde_json only \
+                  fails on a failing writer (a `Vec` never fails), a map with non-string keys or \
+                  a failing custom `Serialize`, none of which it has"
+    )]
     let auth_request = Zeroizing::new(
         serde_json::to_vec(&AuthRequest {
             username: username.as_str(),
@@ -377,11 +389,7 @@ fn attempt(
             client_proof: &proofs.client_proof,
             srp_session: &srp_session,
         })
-        .map_err(|_| StartLoginError::Unexpected {
-            route: "auth/v4",
-            line: 0,
-            column: 0,
-        })?,
+        .expect("a struct of strings always serializes"),
     );
     let body = match api.send(
         &Route::AUTH,
@@ -400,10 +408,10 @@ fn attempt(
                     })
                 }
                 (Some(ApiCode::HumanVerificationRequired), None) => {
-                    Err(StartLoginError::HumanVerificationUnreadable)
+                    Err(LoginAttemptError::HumanVerificationUnreadable)
                 }
-                (Some(ApiCode::InvalidCredentials), _) => Err(StartLoginError::WrongPassword),
-                (_, human_verification) => Err(StartLoginError::Request(SendError::Api {
+                (Some(ApiCode::InvalidCredentials), _) => Err(LoginAttemptError::WrongPassword),
+                (_, human_verification) => Err(LoginAttemptError::Request(SendError::Api {
                     failure: crate::api::ApiFailure {
                         human_verification,
                         ..failure
@@ -412,10 +420,10 @@ fn attempt(
                 })),
             };
         }
-        Err(error) => return Err(StartLoginError::Request(error)),
+        Err(error) => return Err(LoginAttemptError::Request(error)),
     };
     let response: AuthResponse =
-        serde_json::from_slice(&body).map_err(|error| StartLoginError::Unexpected {
+        serde_json::from_slice(&body).map_err(|error| LoginAttemptError::Unexpected {
             route: "auth/v4",
             line: error.line(),
             column: error.column(),
@@ -423,7 +431,7 @@ fn attempt(
     // Before anything else is sent with these tokens: a server that cannot prove it knows the
     // password's verifier is not Proton, and gets nothing more.
     if !proofs.server_proof_matches(&response.server_proof) {
-        return Err(StartLoginError::ServerProofMismatch);
+        return Err(LoginAttemptError::ServerProofMismatch);
     }
     let pending = Pending {
         api,
@@ -433,14 +441,14 @@ fn attempt(
     };
     if response.temporary_password == 1 {
         pending.abandon();
-        return Err(StartLoginError::TemporaryPassword);
+        return Err(LoginAttemptError::TemporaryPassword);
     }
     let keys_locked_by = match response.password_mode {
         1 => KeysLockedBy::LoginPassword(password.as_key_password()),
         2 => KeysLockedBy::SecondPassword,
         other => {
             pending.abandon();
-            return Err(StartLoginError::UnknownPasswordMode(other));
+            return Err(LoginAttemptError::UnknownPasswordMode(other));
         }
     };
     drop(password);
@@ -455,11 +463,11 @@ fn attempt(
     }
     if enabled & 2 == 2 {
         pending.abandon();
-        return Err(StartLoginError::SecurityKeyOnly);
+        return Err(LoginAttemptError::SecurityKeyOnly);
     }
     open_account(pending, &response.scopes, keys_locked_by)
         .map(Attempt::Done)
-        .map_err(StartLoginError::Account)
+        .map_err(LoginAttemptError::Account)
 }
 
 /// Proton asked for a human verification (code 9001): the user solves it at
@@ -471,6 +479,17 @@ pub struct VerificationNeeded {
     password: LoginPassword,
     step: Challenged,
     challenge: Box<HumanVerificationChallenge>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetryLoginError {
+    #[error(
+        "Proton still asks for a human verification: it was not completed, or not accepted. \
+         Try again later"
+    )]
+    ChallengedAgain,
+    #[error(transparent)]
+    Login(LoginAttemptError),
 }
 
 impl VerificationNeeded {
@@ -493,17 +512,6 @@ impl VerificationNeeded {
             Err(error) => Err(RetryLoginError::Login(error)),
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum RetryLoginError {
-    #[error(
-        "Proton still asks for a human verification: it was not completed, or not accepted. \
-         Try again later"
-    )]
-    ChallengedAgain,
-    #[error(transparent)]
-    Login(StartLoginError),
 }
 
 /// The account has two-factor authentication: [`SecondFactorNeeded::submit`] the code.
@@ -543,12 +551,22 @@ struct SecondFactorResponse {
 impl SecondFactorNeeded {
     /// `POST auth/v4/2fa`. A wrong code ends the sign-in (the session is revoked): pdrive never
     /// tries a code twice on its own.
+    ///
+    /// # Panics
+    ///
+    /// Never: see the `expect` below.
     pub fn submit(self, code: &SecondFactorCode) -> Result<Next, SecondFactorError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "`SecondFactorRequest` derives `Serialize` over one string field; serde_json \
+                      only fails on a failing writer (a `Vec` never fails), a map with \
+                      non-string keys or a failing custom `Serialize`, none of which it has"
+        )]
         let request = Zeroizing::new(
             serde_json::to_vec(&SecondFactorRequest {
                 two_factor_code: &code.0,
             })
-            .map_err(|_| SecondFactorError::Unexpected { line: 0, column: 0 })?,
+            .expect("a struct of strings always serializes"),
         );
         let sent = self
             .pending
@@ -585,8 +603,80 @@ impl SecondFactorNeeded {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SaltsResponse {
+    key_salts: Vec<RawKeySalt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawKeySalt {
+    #[serde(rename = "ID")]
+    id: String,
+    key_salt: Option<String>,
+}
+
+/// What the session opened with full scope gives, read at once: the salts' route is only open
+/// for a while after a password sign-in (note 04 § 5.2), and a second password may take the
+/// user some time to type.
+struct OpenedAccount {
+    name: AccountName,
+    user_keys: Vec<LockedUserKey>,
+    addresses: Vec<LockedAddress>,
+    /// Of the primary user key, matched by its `ID`, never "the first of the list".
+    salt: KeySalt,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OpenAccountError {
+    #[error(transparent)]
+    Read(#[from] ReadAccountError),
+    #[error(
+        "the password signs in but does not unlock the account's keys (were they reset?); sign \
+         in on account.proton.me to recover them"
+    )]
+    PasswordDoesNotUnlockKeys,
+    #[error(transparent)]
+    Unlock(UnlockError),
+}
+
+/// Checks the Drive scope, reads the salts, the user and the addresses, then unlocks the keys
+/// with the login password (one-password mode) or asks for the second one. Revokes the session
+/// on any failure.
+fn open_account(
+    pending: Pending,
+    scopes: &[String],
+    keys_locked_by: KeysLockedBy,
+) -> Result<Next, OpenAccountError> {
+    let opened = match read_account(&pending, scopes) {
+        Ok(opened) => opened,
+        Err(error) => {
+            pending.abandon();
+            return Err(OpenAccountError::Read(error));
+        }
+    };
+    match keys_locked_by {
+        KeysLockedBy::SecondPassword => Ok(Next::SecondPassword(SecondPasswordNeeded {
+            pending,
+            opened,
+        })),
+        KeysLockedBy::LoginPassword(password) => match unlock(&pending, &opened, &password) {
+            Ok(unlocked) => Ok(Next::SignedIn(signed_in(pending, opened, unlocked))),
+            Err(UnlockError::WrongPassphrase) => {
+                pending.abandon();
+                Err(OpenAccountError::PasswordDoesNotUnlockKeys)
+            }
+            Err(error) => {
+                pending.abandon();
+                Err(OpenAccountError::Unlock(error))
+            }
+        },
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadAccountError {
     #[error(
         "this Proton session has no access to Drive (no `drive` scope); is Drive enabled on \
          this account?"
@@ -614,111 +704,41 @@ pub enum OpenAccountError {
     NoKeySalt,
     #[error("the key salt of the primary user key: {0}")]
     InvalidKeySalt(KeySaltFromBase64Error),
-    #[error(transparent)]
-    Derive(DeriveKeyPassphraseError),
-    #[error(
-        "the password signs in but does not unlock the account's keys (were they reset?); sign \
-         in on account.proton.me to recover them"
-    )]
-    PasswordDoesNotUnlockKeys,
-    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
-    NoServerTime,
-    #[error(transparent)]
-    KeyChain(UnlockKeyChainError),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SaltsResponse {
-    key_salts: Vec<RawKeySalt>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct RawKeySalt {
-    #[serde(rename = "ID")]
-    id: String,
-    key_salt: Option<String>,
-}
-
-/// What the session opened with full scope gives, read at once: the salts' route is only open
-/// for a while after a password sign-in (note 04 § 5.2), and a second password may take the
-/// user some time to type.
-struct OpenedAccount {
-    name: AccountName,
-    user_keys: Vec<LockedUserKey>,
-    addresses: Vec<LockedAddress>,
-    /// Of the primary user key, matched by its `ID`, never "the first of the list".
-    salt: KeySalt,
-}
-
-/// Checks the Drive scope, reads the salts, the user and the addresses, then unlocks the keys
-/// with the login password (one-password mode) or asks for the second one. Revokes the session
-/// on any failure.
-fn open_account(
-    pending: Pending,
-    scopes: &[String],
-    keys_locked_by: KeysLockedBy,
-) -> Result<Next, OpenAccountError> {
-    let opened = match read_account(&pending, scopes) {
-        Ok(opened) => opened,
-        Err(error) => {
-            pending.abandon();
-            return Err(error);
-        }
-    };
-    match keys_locked_by {
-        KeysLockedBy::SecondPassword => Ok(Next::SecondPassword(SecondPasswordNeeded {
-            pending,
-            opened,
-        })),
-        KeysLockedBy::LoginPassword(password) => match unlock(&pending, &opened, &password) {
-            Ok(unlocked) => Ok(Next::SignedIn(signed_in(pending, opened, unlocked))),
-            Err(Unlocked::WrongPassphrase) => {
-                pending.abandon();
-                Err(OpenAccountError::PasswordDoesNotUnlockKeys)
-            }
-            Err(Unlocked::Failed(error)) => {
-                pending.abandon();
-                Err(error)
-            }
-        },
-    }
-}
-
-fn read_account(pending: &Pending, scopes: &[String]) -> Result<OpenedAccount, OpenAccountError> {
+fn read_account(pending: &Pending, scopes: &[String]) -> Result<OpenedAccount, ReadAccountError> {
     // [V] the Windows client refuses a session without it: "Scopes are not refreshed without
     // signing out and signing in again" (`AccountService.cs:210-215`).
     if !scopes.iter().any(|scope| scope == "drive") {
-        return Err(OpenAccountError::NoDriveScope);
+        return Err(ReadAccountError::NoDriveScope);
     }
     let request = |route: &Route, name: &'static str| {
         pending
             .api
             .send(route, None, pending.auth())
-            .map_err(|source| OpenAccountError::Request {
+            .map_err(|source| ReadAccountError::Request {
                 route: name,
                 source,
             })
     };
     let salts = Zeroizing::new(request(&Route::KEY_SALTS, "core/v4/keys/salts")?);
     let salts: SaltsResponse =
-        serde_json::from_slice(&salts).map_err(|error| OpenAccountError::UnexpectedSalts {
+        serde_json::from_slice(&salts).map_err(|error| ReadAccountError::UnexpectedSalts {
             line: error.line(),
             column: error.column(),
         })?;
     let user = read_user_info(&request(&Route::USERS, "core/v4/users")?)
-        .map_err(OpenAccountError::User)?;
+        .map_err(ReadAccountError::User)?;
     let addresses = read_addresses(&request(&Route::ADDRESSES, "core/v4/addresses")?)
-        .map_err(OpenAccountError::Addresses)?;
-    let primary = primary_user_key(&user.keys).ok_or(OpenAccountError::NoActiveUserKey)?;
+        .map_err(ReadAccountError::Addresses)?;
+    let primary = primary_user_key(&user.keys).ok_or(ReadAccountError::NoActiveUserKey)?;
     let salt = salts
         .key_salts
         .iter()
         .find(|salt| salt.id == primary.id().as_str())
         .and_then(|salt| salt.key_salt.as_deref())
-        .ok_or(OpenAccountError::NoKeySalt)?;
-    let salt = KeySalt::from_base64(salt).map_err(OpenAccountError::InvalidKeySalt)?;
+        .ok_or(ReadAccountError::NoKeySalt)?;
+    let salt = KeySalt::from_base64(salt).map_err(ReadAccountError::InvalidKeySalt)?;
     Ok(OpenedAccount {
         name: user.name,
         user_keys: user.keys,
@@ -727,12 +747,18 @@ fn read_account(pending: &Pending, scopes: &[String]) -> Result<OpenedAccount, O
     })
 }
 
-/// Why [`unlock`] did not give the keys.
-enum Unlocked {
+#[derive(Debug, thiserror::Error)]
+pub enum UnlockError {
     /// The derived passphrase does not open the primary user key: the password is not the one
-    /// that locks the keys.
+    /// that locks the keys. Each caller says it its own way.
+    #[error("the derived key passphrase does not unlock the primary user key")]
     WrongPassphrase,
-    Failed(OpenAccountError),
+    #[error(transparent)]
+    Derive(DeriveKeyPassphraseError),
+    #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
+    NoServerTime,
+    #[error(transparent)]
+    KeyChain(UnlockKeyChainError),
 }
 
 /// Derives the key passphrase (bcrypt with the primary key's salt) and proves it on the keys.
@@ -740,17 +766,13 @@ fn unlock(
     pending: &Pending,
     opened: &OpenedAccount,
     password: &KeyPassword,
-) -> Result<(KeyPassphrase, AccountKeys), Unlocked> {
-    let passphrase = derive_key_passphrase(password, &opened.salt)
-        .map_err(|error| Unlocked::Failed(OpenAccountError::Derive(error)))?;
-    let now = pending
-        .api
-        .server_time()
-        .ok_or(Unlocked::Failed(OpenAccountError::NoServerTime))?;
+) -> Result<(KeyPassphrase, AccountKeys), UnlockError> {
+    let passphrase = derive_key_passphrase(password, &opened.salt).map_err(UnlockError::Derive)?;
+    let now = pending.api.server_time().ok_or(UnlockError::NoServerTime)?;
     match unlock_key_chain(&opened.user_keys, &opened.addresses, &passphrase, now) {
         Ok(keys) => Ok((passphrase, keys)),
-        Err(UnlockKeyChainError::WrongKeyPassphrase) => Err(Unlocked::WrongPassphrase),
-        Err(error) => Err(Unlocked::Failed(OpenAccountError::KeyChain(error))),
+        Err(UnlockKeyChainError::WrongKeyPassphrase) => Err(UnlockError::WrongPassphrase),
+        Err(error) => Err(UnlockError::KeyChain(error)),
     }
 }
 
@@ -781,7 +803,7 @@ pub enum SecondPasswordError {
     #[error("wrong second password")]
     WrongSecondPassword,
     #[error(transparent)]
-    Account(OpenAccountError),
+    Unlock(UnlockError),
 }
 
 impl SecondPasswordNeeded {
@@ -795,13 +817,13 @@ impl SecondPasswordNeeded {
     pub fn submit(self, password: &KeyPassword) -> Result<SignedIn, SecondPasswordError> {
         match unlock(&self.pending, &self.opened, password) {
             Ok(unlocked) => Ok(signed_in(self.pending, self.opened, unlocked)),
-            Err(Unlocked::WrongPassphrase) => {
+            Err(UnlockError::WrongPassphrase) => {
                 self.pending.abandon();
                 Err(SecondPasswordError::WrongSecondPassword)
             }
-            Err(Unlocked::Failed(error)) => {
+            Err(error) => {
                 self.pending.abandon();
-                Err(SecondPasswordError::Account(error))
+                Err(SecondPasswordError::Unlock(error))
             }
         }
     }

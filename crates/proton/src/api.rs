@@ -35,6 +35,24 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 /// proxy page from flooding the terminal.
 const MAX_MESSAGE_CHARS: usize = 300;
 
+/// `text` as it may be shown in a terminal: at most `max_chars` characters, without control
+/// characters (escape sequences start with one) nor bidirectional formatting characters (which
+/// make a terminal show text in another order than it is). For text a server chose: a crafted
+/// value must not be able to rewrite the user's screen.
+pub(crate) fn displayable(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(
+                    character,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
 /// Where requests go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiBase {
@@ -198,7 +216,7 @@ pub(crate) struct MultipartBlock {
 
 #[derive(Debug, thiserror::Error)]
 #[error("the kernel's random number generator is unavailable: {0}")]
-pub struct BoundaryUnavailable(String);
+pub struct BoundaryUnavailable(#[source] getrandom::Error);
 
 impl MultipartBlock {
     /// Framing for a block of about `capacity` bytes. The boundary is random: 128 bits, so that
@@ -206,7 +224,7 @@ impl MultipartBlock {
     /// truncated block, whose hash then fails the signed manifest, never a silent corruption).
     pub(crate) fn new(capacity: usize) -> Result<Self, BoundaryUnavailable> {
         let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).map_err(|error| BoundaryUnavailable(error.to_string()))?;
+        getrandom::fill(&mut random).map_err(BoundaryUnavailable)?;
         let mut boundary = String::from("pdrive-");
         for byte in random {
             use std::fmt::Write as _;
@@ -810,11 +828,18 @@ pub enum ApiCode {
     AppVersionInvalid,
     AppVersionTooOld,
     InvalidCredentials,
+    /// 8100: the account signs in through its organization's single sign-on, not with SRP.
+    SsoRequired,
     HumanVerificationRequired,
     DeviceVerificationRequired,
     AccountDeleted,
     AccountDisabled,
     InvalidRefreshToken,
+    /// 33102: `core/v4/keys/all` for an address Proton does not know (`accountApi.ts:7-8`).
+    AddressMissing,
+    /// 33103: `core/v4/keys/all` for an address of a domain outside Proton
+    /// (`addresses.ts:166-168`).
+    DomainExternal,
     InsufficientSpace,
     TooManyChildren,
     NestingTooDeep,
@@ -841,11 +866,14 @@ impl ApiCode {
             5002 => Self::AppVersionInvalid,
             5003 => Self::AppVersionTooOld,
             8002 => Self::InvalidCredentials,
+            8100 => Self::SsoRequired,
             9001 => Self::HumanVerificationRequired,
             9002 => Self::DeviceVerificationRequired,
             10002 => Self::AccountDeleted,
             10003 => Self::AccountDisabled,
             10013 => Self::InvalidRefreshToken,
+            33_102 => Self::AddressMissing,
+            33_103 => Self::DomainExternal,
             200_002 => Self::InsufficientSpace,
             200_300 => Self::TooManyChildren,
             200_301 => Self::NestingTooDeep,
@@ -871,11 +899,14 @@ impl ApiCode {
             Self::AppVersionInvalid => 5002,
             Self::AppVersionTooOld => 5003,
             Self::InvalidCredentials => 8002,
+            Self::SsoRequired => 8100,
             Self::HumanVerificationRequired => 9001,
             Self::DeviceVerificationRequired => 9002,
             Self::AccountDeleted => 10002,
             Self::AccountDisabled => 10003,
             Self::InvalidRefreshToken => 10013,
+            Self::AddressMissing => 33_102,
+            Self::DomainExternal => 33_103,
             Self::InsufficientSpace => 200_002,
             Self::TooManyChildren => 200_300,
             Self::NestingTooDeep => 200_301,
@@ -1109,6 +1140,10 @@ pub enum SendError {
     },
     #[error("Proton answered HTTP {status} with a body that is not a Proton response")]
     UnreadableResponse { status: u16 },
+    #[error(
+        "Proton answered HTTP {status} with a body over {limit} bytes, which pdrive does not read"
+    )]
+    ResponseTooLarge { status: u16, limit: u64 },
 }
 
 /// What a request that failed says about Proton, for a status: `Offline` (try again later,
@@ -1129,6 +1164,8 @@ impl SendError {
     pub fn kind(&self) -> FailureKind {
         let status = match self {
             Self::Transport { .. } => return FailureKind::NoAnswer,
+            // A server that sends more than any answer can hold will send it again.
+            Self::ResponseTooLarge { .. } => return FailureKind::Refused,
             Self::Api { failure, .. } => failure.status,
             // A proxy's page in front of a server in trouble (502, 503) is not an answer.
             Self::UnreadableResponse { status } => *status,
@@ -1149,6 +1186,10 @@ enum Outcome {
     },
     Unreadable {
         status: u16,
+    },
+    TooLarge {
+        status: u16,
+        limit: u64,
     },
     Transport(ureq::Error),
 }
@@ -1320,6 +1361,9 @@ impl ApiClient {
                 (Outcome::Unreadable { status }, None) => {
                     return Err(SendError::UnreadableResponse { status });
                 }
+                (Outcome::TooLarge { status, limit }, None) => {
+                    return Err(SendError::ResponseTooLarge { status, limit });
+                }
                 (Outcome::Transport(source), None) => {
                     return Err(SendError::Transport {
                         attempts: attempt,
@@ -1404,7 +1448,12 @@ impl ApiClient {
             &mut response.body_mut().with_config().limit(limit).reader(),
             &mut bytes,
         ) {
-            return Outcome::Transport(ureq::Error::from(error));
+            // ureq reports its limit as an I/O error; unwrapped, it is an answer and not a
+            // network failure: the server would send the same body again.
+            return match ureq::Error::from(error) {
+                ureq::Error::BodyExceedsLimit(limit) => Outcome::TooLarge { status, limit },
+                other => Outcome::Transport(other),
+            };
         }
         if let Request::Block { .. } = request {
             // A block is raw bytes; only a failure may carry a Proton envelope.
@@ -1469,9 +1518,17 @@ fn with_headers<B>(builder: ureq::RequestBuilder<B>, auth: Auth<'_>) -> ureq::Re
             .header("x-pm-human-verification-token", proof.token.as_str())
             .header("x-pm-human-verification-token-type", proof.kind.as_str()),
         Auth::Uid(uid) => builder.header("x-pm-uid", uid),
-        Auth::Bearer { uid, access_token } => builder
-            .header("x-pm-uid", uid)
-            .header("authorization", format!("Bearer {access_token}")),
+        Auth::Bearer { uid, access_token } => {
+            // Sized up front so that no reallocation leaves an unwiped copy of the token behind.
+            let mut authorization = zeroize::Zeroizing::new(String::with_capacity(
+                "Bearer ".len() + access_token.len(),
+            ));
+            authorization.push_str("Bearer ");
+            authorization.push_str(access_token);
+            builder
+                .header("x-pm-uid", uid)
+                .header("authorization", authorization.as_str())
+        }
     }
 }
 
@@ -1538,7 +1595,7 @@ pub(crate) fn decode_batch_item(status: u16, value: &serde_json::Value) -> Resul
         _ => Err(ApiFailure {
             status,
             code: code.map(ApiCode::from_number),
-            message: error.map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
+            message: error.map(|message| displayable(&message, MAX_MESSAGE_CHARS)),
             conflict: Box::new(
                 raw.as_ref()
                     .map(|raw| conflict_details(&raw.details))
@@ -1579,7 +1636,7 @@ fn decode_envelope(status: u16, bytes: &[u8]) -> Envelope {
             },
             message: raw
                 .error
-                .map(|message| message.chars().take(MAX_MESSAGE_CHARS).collect()),
+                .map(|message| displayable(&message, MAX_MESSAGE_CHARS)),
         }),
     }
 }
@@ -1593,7 +1650,7 @@ fn retry_delay(
     random: u64,
 ) -> Option<Duration> {
     let status = match outcome {
-        Outcome::Success(_) => return None,
+        Outcome::Success(_) | Outcome::TooLarge { .. } => return None,
         Outcome::Failure { failure, .. } => failure.status,
         Outcome::Unreadable { status } => *status,
         Outcome::Transport(error) => {
@@ -2331,6 +2388,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_message_cannot_send_escape_sequences_or_reorder_text() {
+        let body = serde_json::json!({
+            "Code": 2001,
+            "Error": "Bad\u{1b}[2J\u{1b}]0;title\u{7} value\r\n\u{202e}txt.exe\u{2066}é\u{2069}\u{200f}",
+        })
+        .to_string();
+        let Envelope::Failure(failure) = decode_envelope(400, body.as_bytes()) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(
+            failure.message.as_deref(),
+            Some("Bad[2J]0;title valuetxt.exeé")
+        );
+        let batch = serde_json::json!({"Code": 2001, "Error": "a\u{1b}b\u{202d}c"});
+        let failure = decode_batch_item(200, &batch).unwrap_err();
+        assert_eq!(failure.message.as_deref(), Some("abc"));
+        assert_eq!(displayable("\u{1b}x\u{9b}yz", 2), "xy");
+    }
+
+    #[test]
     fn api_code_round_trips() {
         for number in [2000, 2028, 2064, 5001, 9001, 10013, 200_501, 424_242] {
             assert_eq!(ApiCode::from_number(number).number(), number);
@@ -2376,6 +2453,12 @@ mod tests {
             SendError::UnreadableResponse { status: 200 }.kind(),
             FailureKind::Refused
         );
+        for status in [200, 503] {
+            assert_eq!(
+                SendError::ResponseTooLarge { status, limit: 1 }.kind(),
+                FailureKind::Refused
+            );
+        }
     }
 
     fn failure(status: u16, retry_after: Option<Duration>) -> Outcome {

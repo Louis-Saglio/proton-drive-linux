@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use crate::exclusion::Exclusions;
 use crate::model::{
-    Completeness, HardLinks, InvalidName, LinkId, LocalEntryKind, LocalFileBinding, LocalName,
-    LocalObservation, NodeKind, RESERVED_ROOT_NAME, RemoteGone, RemoteKind, RemoteName,
+    Completeness, HardLinks, LinkId, LocalEntryKind, LocalFileBinding, LocalName, LocalObservation,
+    NameDefect, NodeKind, RESERVED_ROOT_NAME, RemoteGone, RemoteIndex, RemoteKind, RemoteName,
     RemoteObservation, SyncedId, SyncedKind, SyncedParent, SyncedTree,
 };
 
@@ -44,7 +44,7 @@ pub enum UnknownCause {
     /// Renamed locally to a name that is not UTF-8.
     LocalNameNotUtf8,
     /// Renamed remotely to a name Linux cannot hold.
-    RemoteNameUnsyncable(InvalidName),
+    RemoteNameUnsyncable(NameDefect),
     /// `.pdrive` directly under the root.
     ReservedName,
     Undecryptable,
@@ -135,12 +135,16 @@ impl Pairing {
             .map(crate::model::LocalEntryId)
     }
 
-    /// Whether a synced node's remote version was found again: its index in
-    /// [`RemoteObservation::nodes`] (by link, or the node pdrive was restoring, § 9).
+    /// Whether a synced node's remote version was found again, and which (by link, or the node
+    /// pdrive was restoring, § 9).
     #[must_use]
-    pub fn remote_index(&self, id: SyncedId) -> Option<usize> {
+    pub fn remote_index(&self, id: SyncedId) -> Option<RemoteIndex> {
         let position = *self.positions.get(&id)?;
-        self.remote_of_synced.get(position).copied().flatten()
+        self.remote_of_synced
+            .get(position)
+            .copied()
+            .flatten()
+            .map(RemoteIndex)
     }
 }
 
@@ -427,8 +431,14 @@ pub fn pair(
                         match (&node.kind, &entry.kind) {
                             (SyncedKind::File(synced_file), LocalEntryKind::File(file)) => {
                                 match synced_file.local {
+                                    // Only the synced inode vouches for its signature: a new
+                                    // inode under the synced name (step 3a) may carry the same
+                                    // size and modification time with other bytes (`cp -p`,
+                                    // `rsync -t`), and taking it as unchanged would let a remote
+                                    // revision overwrite content never uploaded.
                                     LocalFileBinding::Bound(state)
-                                        if state.signature == file.signature =>
+                                        if state.identity == entry.identity
+                                            && state.signature == file.signature =>
                                     {
                                         Delta::from_changes(moved, false)
                                     }

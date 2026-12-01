@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::World;
+use common::{LocalKind, World};
 use pdrive_engine::{DeletionProof, Delta, RemoteGone, UnknownCause, pair};
 
 fn deltas(world: &World, path: &str) -> (Delta, Delta) {
@@ -38,6 +38,43 @@ fn a_new_inode_under_the_synced_name_is_an_edit() {
     let mut world = base();
     world.local_replace("b.txt", "b2");
     assert_eq!(deltas(&world, "b.txt"), (Delta::Edited, Delta::Unchanged));
+}
+
+/// `cp -p` or `rsync -t` over a synced file: a new inode under the synced name, with the synced
+/// size and modification time, and other bytes. Only the SHA-1 can tell: taken as unchanged, a
+/// remote edit would be downloaded over content never uploaded.
+#[test]
+fn a_new_inode_with_the_synced_signature_is_checked_by_its_sha1() {
+    let mut world = base();
+    let LocalKind::File { signature, .. } = world.local[&vec!["b.txt".to_owned()]].kind else {
+        panic!("b.txt is a file");
+    };
+    world.local_replace("b.txt", "b2");
+    let LocalKind::File {
+        signature: copied,
+        hashed,
+        ..
+    } = &mut world.local.get_mut(&vec!["b.txt".to_owned()]).unwrap().kind
+    else {
+        panic!("b.txt is a file");
+    };
+    *copied = signature;
+    *hashed = false;
+    assert_eq!(
+        deltas(&world, "b.txt"),
+        (Delta::Unknown(UnknownCause::NeedsHash), Delta::Unchanged)
+    );
+
+    world.local_hash("b.txt");
+    world.remote_write("b.txt", "b3");
+    assert_eq!(deltas(&world, "b.txt"), (Delta::Edited, Delta::Edited));
+    assert!(
+        !world
+            .describe(&world.plan())
+            .iter()
+            .any(|line| line.starts_with("download-revision")),
+        "the local edit is never overwritten"
+    );
 }
 
 #[test]
@@ -265,7 +302,7 @@ fn undecryptable_and_unsyncable_remote_names_are_unknown() {
     assert_eq!(
         deltas(&world, "docs/a.txt").1,
         Delta::Unknown(UnknownCause::RemoteNameUnsyncable(
-            pdrive_engine::InvalidName::DotOrDotDot
+            pdrive_engine::NameDefect::DotOrDotDot
         ))
     );
 }

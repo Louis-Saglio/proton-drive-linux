@@ -10,7 +10,7 @@
 //!   (`Unconfirmed`), and the next observation says what happened;
 //! - **errors say what to do**: `Changed` / `NameTaken` / `RevisionChanged` mean "the plan is
 //!   stale, replan from a new observation", `Busy` and `Failed` "try again later", `SignedOut`
-//!   "stop everything".
+//!   "stop everything", `Unreachable` "stop the run, offline".
 //!
 //! What the port reads (ticket 015): the remote side is observed through the volume's event
 //! stream and reads by ID (note 10 § 10), never through a listing whose gaps would read as
@@ -171,6 +171,10 @@ pub enum CreateFolderError {
     Changed,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -192,6 +196,10 @@ pub enum UploadError {
     Unconfirmed(String),
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -211,6 +219,10 @@ pub enum UploadRevisionError {
     Unconfirmed(String),
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -222,6 +234,10 @@ pub enum DownloadError {
     Changed,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -234,6 +250,10 @@ pub enum MoveError {
     Changed,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -246,6 +266,10 @@ pub enum TrashError {
     Unconfirmed(String),
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, the run stops. A
+    /// write may have reached Proton all the same: the next observation says what happened.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0}")]
     Failed(String),
 }

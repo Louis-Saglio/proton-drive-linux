@@ -13,8 +13,9 @@
 //!
 //! A stop between the two ([`resume`], at startup) finishes the exclusion if the local copy is
 //! still as synced, or already gone; and gives it up otherwise (the rows were kept: the sync
-//! carries on as before, nothing was removed). The engine never sees an exclusion before it is
-//! `active`.
+//! carries on as before, nothing was removed). A trash that fails is judged the same way, from a
+//! new scan: it may have moved the folder before failing (an `fsync` after the rename). The
+//! engine never sees an exclusion before it is `active`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -31,8 +32,10 @@ use super::{Boundary, Effect, Interrupt, Now, Problem, Proceed, Report};
 use crate::local::scan::{HashPolicy, ScanError};
 use crate::local::{LocalFs, TrashError, TrashExpectation, Trashed};
 use crate::state::{
-    AuditCause, AuditEntry, AuditEvent, Exclusion, ExclusionStage, RetrySubject, Settings, StateDb,
-    remote_observation,
+    AuditCause, AuditEntry, AuditEvent, BeginError, ClearFailureError, CommitError,
+    DeleteExclusionError, DeleteSyncedError, Exclusion, ExclusionStage, LoadExclusionsError,
+    LoadMirrorError, LoadSettingsError, LoadSyncedError, MirrorObservationError, PruneMirrorError,
+    RecordAuditError, RetrySubject, SaveExclusionError, Settings, StateDb, remote_observation,
 };
 
 /// An exclusion, as `pdrive exclude list` shows it.
@@ -45,34 +48,49 @@ pub struct Listed {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ListError {
-    #[error("state database: {0}")]
-    State(String),
+pub enum MirrorViewError {
+    #[error(transparent)]
+    Load(#[from] LoadMirrorError),
+    #[error(transparent)]
+    Observation(#[from] MirrorObservationError),
 }
 
-fn mirror_view(db: &StateDb, settings: &Settings) -> Result<RemoteObservation, String> {
-    let mirror = db.load_mirror().map_err(|error| error.to_string())?;
-    remote_observation(settings.remote_root.link.clone(), &mirror)
-        .map_err(|error| error.to_string())
+fn mirror_view(db: &StateDb, settings: &Settings) -> Result<RemoteObservation, MirrorViewError> {
+    let mirror = db.load_mirror()?;
+    Ok(remote_observation(
+        settings.remote_root.link.clone(),
+        &mirror,
+    )?)
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ActiveError(#[from] LoadExclusionsError);
 
 /// The active exclusions, as the engine takes them.
-pub fn active(db: &StateDb) -> Result<Exclusions, String> {
+pub fn active(db: &StateDb) -> Result<Exclusions, ActiveError> {
     Ok(Exclusions::new(
-        db.load_exclusions()
-            .map_err(|error| error.to_string())?
+        db.load_exclusions()?
             .into_iter()
             .filter(|exclusion| exclusion.stage == ExclusionStage::Active)
             .map(|exclusion| exclusion.link),
     ))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ListError {
+    #[error("state database: {0}")]
+    Mirror(#[source] MirrorViewError),
+    #[error("state database: {0}")]
+    Exclusions(#[source] LoadExclusionsError),
+}
+
 /// The active exclusions, sorted by the path they have now.
 pub fn list(db: &StateDb, settings: &Settings) -> Result<Vec<Listed>, ListError> {
-    let remote = mirror_view(db, settings).map_err(ListError::State)?;
+    let remote = mirror_view(db, settings).map_err(ListError::Mirror)?;
     let mut listed: Vec<Listed> = db
         .load_exclusions()
-        .map_err(|error| ListError::State(error.to_string()))?
+        .map_err(ListError::Exclusions)?
         .into_iter()
         .filter(|exclusion| exclusion.stage == ExclusionStage::Active)
         .map(|exclusion| Listed {
@@ -120,10 +138,159 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// The three states, for the engine's decisions.
+struct Seen {
+    synced: SyncedTree,
+    observation: LocalObservation,
+    remote: RemoteObservation,
+    exclusions: Exclusions,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LookError {
+    #[error(transparent)]
+    Synced(LoadSyncedError),
+    #[error("the local folder kept changing while it was scanned")]
+    KeptChanging,
+    #[error(transparent)]
+    Scan(ScanError),
+    #[error(transparent)]
+    Mirror(MirrorViewError),
+    #[error(transparent)]
+    Exclusions(ActiveError),
+}
+
+fn look<L: LocalFs>(db: &StateDb, settings: &Settings, local: &L) -> Result<Seen, LookError> {
+    let synced = db.load_synced().map_err(LookError::Synced)?;
+    // Hashed where the signature changed: a file touched but not edited is still synced.
+    let scan = match local.scan(&HashPolicy::new(&synced, &[])) {
+        Ok(scan) => scan,
+        Err(ScanError::KeptChanging { .. }) => return Err(LookError::KeptChanging),
+        Err(error) => return Err(LookError::Scan(error)),
+    };
+    Ok(Seen {
+        remote: mirror_view(db, settings).map_err(LookError::Mirror)?,
+        exclusions: active(db).map_err(LookError::Exclusions)?,
+        synced,
+        observation: scan.observation,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompleteError {
+    #[error(transparent)]
+    Begin(#[from] BeginError),
+    #[error(transparent)]
+    Forget(#[from] DeleteSyncedError),
+    #[error(transparent)]
+    ClearFailure(#[from] ClearFailureError),
+    #[error(transparent)]
+    SaveExclusion(#[from] SaveExclusionError),
+    #[error(transparent)]
+    Audit(#[from] RecordAuditError),
+    #[error(transparent)]
+    PruneMirror(#[from] PruneMirrorError),
+    #[error(transparent)]
+    Commit(#[from] CommitError),
+}
+
+/// Step 2's transaction: the rows forgotten, the exclusion active, the audit line (none when
+/// where the local copy went is not known).
+fn complete(
+    db: &mut StateDb,
+    exclusion: &Exclusion,
+    rows: &[SyncedId],
+    trashed: Option<&Trashed>,
+    now: Now,
+) -> Result<(), CompleteError> {
+    let transaction = db.begin()?;
+    for &row in rows {
+        transaction.delete_synced(row)?;
+        transaction.clear_failure(&RetrySubject::Synced(row))?;
+    }
+    transaction.save_exclusion(&Exclusion {
+        stage: ExclusionStage::Active,
+        ..exclusion.clone()
+    })?;
+    if let Some(trashed) = trashed {
+        transaction.record_audit(&AuditEntry {
+            at: now.unix,
+            subject: PathBuf::from(exclusion.path.to_string()),
+            event: AuditEvent::TrashedLocally {
+                trashed_as: trashed.trashed_as.clone(),
+            },
+            cause: AuditCause::Excluded,
+        })?;
+    }
+    // The verdicts only these rows named go with them.
+    transaction.prune_gone_mirror_nodes()?;
+    Ok(transaction.commit()?)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GiveUpError {
+    #[error(transparent)]
+    Begin(#[from] BeginError),
+    #[error(transparent)]
+    Delete(#[from] DeleteExclusionError),
+    #[error(transparent)]
+    Commit(#[from] CommitError),
+}
+
+fn give_up(db: &mut StateDb, link: &LinkId) -> Result<(), GiveUpError> {
+    let transaction = db.begin()?;
+    transaction.delete_exclusion(link)?;
+    Ok(transaction.commit()?)
+}
+
+/// The local copy of a folder to the trash, still as the scan saw it, everything in it included.
+fn trash_folder<L: LocalFs>(
+    local: &mut L,
+    observation: &LocalObservation,
+    path: &LocalPath,
+    identity: LocalIdentity,
+    now: Now,
+) -> Result<Trashed, TrashError> {
+    let expected =
+        TrashExpectation::for_action(&LocalExpectation::Folder(identity), path, observation)
+            .ok_or_else(|| TrashError::Changed(path.clone()))?;
+    local.trash(path, &expected, now.local)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct GoneAfterFailedTrashError(#[from] LookError);
+
+/// After the trash reported a failure: the rows to forget if the local copy left the disk all
+/// the same (a trash that moved it, then failed to make the move durable). Giving up then would
+/// keep rows whose copy is gone, which the next run reads as a local deletion: the folder the
+/// user wanted kept in Proton Drive would go to its trash.
+fn gone_after_failed_trash<L: LocalFs>(
+    db: &StateDb,
+    settings: &Settings,
+    local: &L,
+    link: &LinkId,
+) -> Result<Option<Vec<SyncedId>>, GoneAfterFailedTrashError> {
+    let seen = look(db, settings, local)?;
+    Ok(
+        match removal(
+            &seen.synced,
+            &seen.observation,
+            &seen.remote,
+            &seen.exclusions,
+            link,
+        ) {
+            Removal::Gone { rows } => Some(rows),
+            Removal::Trash { .. } | Removal::GiveUp(_) => None,
+        },
+    )
+}
+
 /// What `pdrive exclude add` did with a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Added {
-    /// Excluded; its local copy is in the trash there (`None`: it was only in Proton Drive).
+    /// Excluded; its local copy is in the trash there (`None`: it was only in Proton Drive, or
+    /// it left the disk through a trash that failed afterwards, without saying where).
     Excluded {
         path: LocalPath,
         trashed_as: Option<PathBuf>,
@@ -147,108 +314,35 @@ pub enum AddError {
     #[error("the local folder kept changing while it was scanned; try again in a moment")]
     KeptChanging,
     #[error("local folder: {0}")]
-    Local(String),
+    Local(#[source] ScanError),
     #[error("state database: {0}")]
-    State(String),
+    Synced(#[source] LoadSyncedError),
+    #[error("state database: {0}")]
+    Mirror(#[source] MirrorViewError),
+    #[error("state database: {0}")]
+    Exclusions(#[source] ActiveError),
+    #[error("state database: {0}")]
+    Begin(#[source] BeginError),
+    #[error("state database: {0}")]
+    SaveExclusion(#[source] SaveExclusionError),
+    #[error("state database: {0}")]
+    Commit(#[source] CommitError),
+    #[error("state database: {0}")]
+    Complete(#[source] CompleteError),
+    #[error("state database: {0}")]
+    GiveUp(#[source] GiveUpError),
+    /// The trash failed and the folder could not be looked at again: the exclusion stays
+    /// halfway, finished or given up at the next startup ([`resume`]). Boxed: rare, and large.
+    #[error("cannot exclude {path}: {trash}; and it cannot be checked again: {recheck}")]
+    Unsettled {
+        path: LocalPath,
+        trash: Box<TrashError>,
+        #[source]
+        recheck: Box<GoneAfterFailedTrashError>,
+    },
     /// Stopped at a boundary by the test's [`Interrupt`], as a crash.
     #[error("interrupted")]
     Interrupted,
-}
-
-/// The three states, for the engine's decisions.
-struct Seen {
-    synced: SyncedTree,
-    observation: LocalObservation,
-    remote: RemoteObservation,
-    exclusions: Exclusions,
-}
-
-fn look<L: LocalFs>(db: &StateDb, settings: &Settings, local: &L) -> Result<Seen, AddError> {
-    let state = |error: &dyn fmt::Display| AddError::State(error.to_string());
-    let synced = db.load_synced().map_err(|error| state(&error))?;
-    // Hashed where the signature changed: a file touched but not edited is still synced.
-    let scan = match local.scan(&HashPolicy::new(&synced, &[])) {
-        Ok(scan) => scan,
-        Err(ScanError::KeptChanging { .. }) => return Err(AddError::KeptChanging),
-        Err(error) => return Err(AddError::Local(error.to_string())),
-    };
-    Ok(Seen {
-        remote: mirror_view(db, settings).map_err(AddError::State)?,
-        exclusions: active(db).map_err(AddError::State)?,
-        synced,
-        observation: scan.observation,
-    })
-}
-
-fn boundary(interrupt: &mut dyn Interrupt, at: Boundary) -> Result<(), AddError> {
-    match interrupt.at(at) {
-        Proceed::Continue => Ok(()),
-        Proceed::Crash => Err(AddError::Interrupted),
-    }
-}
-
-/// Step 2's transaction: the rows forgotten, the exclusion active, the audit line.
-fn complete(
-    db: &mut StateDb,
-    exclusion: &Exclusion,
-    rows: &[SyncedId],
-    trashed: Option<&Trashed>,
-    now: Now,
-) -> Result<(), String> {
-    let transaction = db.begin().map_err(|error| error.to_string())?;
-    for &row in rows {
-        transaction
-            .delete_synced(row)
-            .map_err(|error| error.to_string())?;
-        transaction
-            .clear_failure(&RetrySubject::Synced(row))
-            .map_err(|error| error.to_string())?;
-    }
-    transaction
-        .save_exclusion(&Exclusion {
-            stage: ExclusionStage::Active,
-            ..exclusion.clone()
-        })
-        .map_err(|error| error.to_string())?;
-    if let Some(trashed) = trashed {
-        transaction
-            .record_audit(&AuditEntry {
-                at: now.unix,
-                subject: PathBuf::from(exclusion.path.to_string()),
-                event: AuditEvent::TrashedLocally {
-                    trashed_as: trashed.trashed_as.clone(),
-                },
-                cause: AuditCause::Excluded,
-            })
-            .map_err(|error| error.to_string())?;
-    }
-    // The verdicts only these rows named go with them.
-    transaction
-        .prune_gone_mirror_nodes()
-        .map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())
-}
-
-fn give_up(db: &mut StateDb, link: &LinkId) -> Result<(), String> {
-    let transaction = db.begin().map_err(|error| error.to_string())?;
-    transaction
-        .delete_exclusion(link)
-        .map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())
-}
-
-/// The local copy of a folder to the trash, still as the scan saw it, everything in it included.
-fn trash_folder<L: LocalFs>(
-    local: &mut L,
-    observation: &LocalObservation,
-    path: &LocalPath,
-    identity: LocalIdentity,
-    now: Now,
-) -> Result<Trashed, TrashError> {
-    let expected =
-        TrashExpectation::for_action(&LocalExpectation::Folder(identity), path, observation)
-            .ok_or_else(|| TrashError::Changed(path.clone()))?;
-    local.trash(path, &expected, now.local)
 }
 
 /// `pdrive exclude add <path>`. Between two runs of the sync (the caller sees to it: the daemon's
@@ -261,7 +355,13 @@ pub fn add<L: LocalFs>(
     now: Now,
     interrupt: &mut dyn Interrupt,
 ) -> Result<Added, AddError> {
-    let seen = look(db, settings, local)?;
+    let seen = look(db, settings, local).map_err(|error| match error {
+        LookError::Synced(error) => AddError::Synced(error),
+        LookError::KeptChanging => AddError::KeptChanging,
+        LookError::Scan(error) => AddError::Local(error),
+        LookError::Mirror(error) => AddError::Mirror(error),
+        LookError::Exclusions(error) => AddError::Exclusions(error),
+    })?;
     let decided = excludable(
         &seen.synced,
         &seen.observation,
@@ -291,37 +391,55 @@ pub fn add<L: LocalFs>(
         stage: ExclusionStage::RemovingLocal,
     };
     let Some((identity, rows)) = removal else {
-        complete(db, &exclusion, &[], None, now).map_err(AddError::State)?;
+        complete(db, &exclusion, &[], None, now).map_err(AddError::Complete)?;
         return Ok(Added::Excluded {
             path: path.clone(),
             trashed_as: None,
         });
     };
     // Step 1.
-    let transaction = db
-        .begin()
-        .map_err(|error| AddError::State(error.to_string()))?;
+    let transaction = db.begin().map_err(AddError::Begin)?;
     transaction
         .save_exclusion(&exclusion)
-        .map_err(|error| AddError::State(error.to_string()))?;
-    transaction
-        .commit()
-        .map_err(|error| AddError::State(error.to_string()))?;
-    boundary(interrupt, Boundary::BeforeEffect)?;
+        .map_err(AddError::SaveExclusion)?;
+    transaction.commit().map_err(AddError::Commit)?;
+    if interrupt.at(Boundary::BeforeEffect) == Proceed::Crash {
+        return Err(AddError::Interrupted);
+    }
     // Step 2.
     let trashed = match trash_folder(local, &seen.observation, path, identity, now) {
         Ok(trashed) => trashed,
         Err(source) => {
-            give_up(db, &link).map_err(AddError::State)?;
-            return Err(AddError::Trash {
-                path: path.clone(),
-                source,
-            });
+            return match gone_after_failed_trash(db, settings, local, &link) {
+                Ok(Some(rows)) => {
+                    complete(db, &exclusion, &rows, None, now).map_err(AddError::Complete)?;
+                    Ok(Added::Excluded {
+                        path: path.clone(),
+                        trashed_as: None,
+                    })
+                }
+                Ok(None) => {
+                    give_up(db, &link).map_err(AddError::GiveUp)?;
+                    Err(AddError::Trash {
+                        path: path.clone(),
+                        source,
+                    })
+                }
+                Err(recheck) => Err(AddError::Unsettled {
+                    path: path.clone(),
+                    trash: Box::new(source),
+                    recheck: Box::new(recheck),
+                }),
+            };
         }
     };
-    boundary(interrupt, Boundary::AfterEffect)?;
-    complete(db, &exclusion, &rows, Some(&trashed), now).map_err(AddError::State)?;
-    boundary(interrupt, Boundary::AfterTransaction)?;
+    if interrupt.at(Boundary::AfterEffect) == Proceed::Crash {
+        return Err(AddError::Interrupted);
+    }
+    complete(db, &exclusion, &rows, Some(&trashed), now).map_err(AddError::Complete)?;
+    if interrupt.at(Boundary::AfterTransaction) == Proceed::Crash {
+        return Err(AddError::Interrupted);
+    }
     Ok(Added::Excluded {
         path: path.clone(),
         trashed_as: Some(trashed.trashed_as),
@@ -332,8 +450,12 @@ pub fn add<L: LocalFs>(
 pub enum RemoveError {
     #[error("{0} is not excluded")]
     NotExcluded(LocalPath),
+    #[error(transparent)]
+    List(ListError),
     #[error("state database: {0}")]
-    State(String),
+    Exclusions(#[source] LoadExclusionsError),
+    #[error("state database: {0}")]
+    GiveUp(#[source] GiveUpError),
 }
 
 /// `pdrive exclude remove <path>`: the folder is synced again from the next run on (downloaded,
@@ -343,10 +465,8 @@ pub fn remove(
     settings: &Settings,
     path: &LocalPath,
 ) -> Result<LocalPath, RemoveError> {
-    let listed = list(db, settings).map_err(|error| RemoveError::State(error.to_string()))?;
-    let recorded = db
-        .load_exclusions()
-        .map_err(|error| RemoveError::State(error.to_string()))?;
+    let listed = list(db, settings).map_err(RemoveError::List)?;
+    let recorded = db.load_exclusions().map_err(RemoveError::Exclusions)?;
     // By the path it has now, else by the one it was excluded under.
     let found = listed
         .iter()
@@ -363,16 +483,30 @@ pub fn remove(
     let Some((link, shown)) = found else {
         return Err(RemoveError::NotExcluded(path.clone()));
     };
-    give_up(db, &link).map_err(RemoveError::State)?;
+    give_up(db, &link).map_err(RemoveError::GiveUp)?;
     Ok(shown)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResumeError {
     #[error("state database: {0}")]
-    State(String),
+    Exclusions(#[source] LoadExclusionsError),
+    #[error("state database: {0}")]
+    Settings(#[source] LoadSettingsError),
+    #[error("state database: pdrive is not set up")]
+    NotSetUp,
+    #[error("state database: {0}")]
+    Synced(#[source] LoadSyncedError),
+    #[error("state database: {0}")]
+    Mirror(#[source] MirrorViewError),
+    #[error("state database: {0}")]
+    Active(#[source] ActiveError),
+    #[error("state database: {0}")]
+    Complete(#[source] CompleteError),
+    #[error("state database: {0}")]
+    GiveUp(#[source] GiveUpError),
     #[error("local folder: {0}")]
-    Local(String),
+    Local(#[source] ScanError),
     #[error("the local folder kept changing while it was scanned")]
     KeptChanging,
 }
@@ -386,27 +520,28 @@ pub fn resume<L: LocalFs>(
     now: Now,
     report: &mut dyn FnMut(Report),
 ) -> Result<(), ResumeError> {
-    let state = |error: &dyn fmt::Display| ResumeError::State(error.to_string());
+    let looked = |error: LookError| match error {
+        LookError::Synced(error) => ResumeError::Synced(error),
+        LookError::KeptChanging => ResumeError::KeptChanging,
+        LookError::Scan(error) => ResumeError::Local(error),
+        LookError::Mirror(error) => ResumeError::Mirror(error),
+        LookError::Exclusions(error) => ResumeError::Active(error),
+    };
     let halfway: Vec<Exclusion> = db
         .load_exclusions()
-        .map_err(|error| state(&error))?
+        .map_err(ResumeError::Exclusions)?
         .into_iter()
         .filter(|exclusion| exclusion.stage == ExclusionStage::RemovingLocal)
         .collect();
     if halfway.is_empty() {
         return Ok(());
     }
-    let Some(settings) = db.load_settings().map_err(|error| state(&error))? else {
-        return Err(ResumeError::State("pdrive is not set up".to_owned()));
+    let Some(settings) = db.load_settings().map_err(ResumeError::Settings)? else {
+        return Err(ResumeError::NotSetUp);
     };
     for exclusion in halfway {
         // Looked at again for each: the previous one changed the disk and the rows.
-        let seen = match look(db, &settings, local) {
-            Ok(seen) => seen,
-            Err(AddError::KeptChanging) => return Err(ResumeError::KeptChanging),
-            Err(AddError::Local(message)) => return Err(ResumeError::Local(message)),
-            Err(error) => return Err(ResumeError::State(error.to_string())),
-        };
+        let seen = look(db, &settings, local).map_err(looked)?;
         match removal(
             &seen.synced,
             &seen.observation,
@@ -422,34 +557,45 @@ pub fn resume<L: LocalFs>(
             } => match trash_folder(local, &seen.observation, &path, identity, now) {
                 Ok(trashed) => {
                     complete(db, &exclusion, &rows, Some(&trashed), now)
-                        .map_err(ResumeError::State)?;
+                        .map_err(ResumeError::Complete)?;
                     report(Report::Done(Effect::Excluded {
                         path,
                         trashed_as: Some(trashed.trashed_as),
                     }));
                 }
                 Err(error) => {
-                    give_up(db, &exclusion.link).map_err(ResumeError::State)?;
-                    report(Report::Problem(Problem::NotExcluded {
-                        path: exclusion.path.to_string(),
-                        reason: error.to_string(),
-                    }));
+                    let gone = gone_after_failed_trash(db, &settings, local, &exclusion.link)
+                        .map_err(|GoneAfterFailedTrashError(error)| looked(error))?;
+                    if let Some(rows) = gone {
+                        complete(db, &exclusion, &rows, None, now)
+                            .map_err(ResumeError::Complete)?;
+                        report(Report::Done(Effect::Excluded {
+                            path,
+                            trashed_as: None,
+                        }));
+                    } else {
+                        give_up(db, &exclusion.link).map_err(ResumeError::GiveUp)?;
+                        report(Report::Problem(Problem::NotExcluded {
+                            path: exclusion.path.to_string(),
+                            reason: error.to_string(),
+                        }));
+                    }
                 }
             },
             Removal::Gone { rows } => {
-                complete(db, &exclusion, &rows, None, now).map_err(ResumeError::State)?;
+                complete(db, &exclusion, &rows, None, now).map_err(ResumeError::Complete)?;
                 report(Report::Done(Effect::Excluded {
                     path: exclusion.path.clone(),
                     trashed_as: None,
                 }));
             }
             Removal::GiveUp(reason) => {
-                give_up(db, &exclusion.link).map_err(ResumeError::State)?;
+                give_up(db, &exclusion.link).map_err(ResumeError::GiveUp)?;
                 report(Report::Problem(Problem::NotExcluded {
                     path: exclusion.path.to_string(),
                     reason: Refusal {
                         path: exclusion.path.clone(),
-                        reason,
+                        reason: reason.into(),
                     }
                     .to_string(),
                 }));

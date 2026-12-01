@@ -208,6 +208,49 @@ fn whoami_reports_an_expired_session_without_secrets() {
     assert!(!text(&output.stderr).contains("already-consumed"));
 }
 
+/// A refresh whose save fails leaves the only copy of the session in memory (the previous
+/// refresh token is consumed): the command tries the save once more before it exits, then says
+/// that the session is lost, instead of dropping it silently.
+#[test]
+fn a_refreshed_session_that_cannot_be_saved_is_tried_again_then_reported() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = fake();
+    let tokens = fake.open_session();
+    let directory = tempfile::tempdir().unwrap();
+    let path = write_session_file(directory.path(), &tokens);
+    let whoami = || {
+        pdrive()
+            .args(["whoami", "--session-file"])
+            .arg(&path)
+            .env("PDRIVE_API_URL", fake.base_url())
+            .output()
+            .unwrap()
+    };
+    // A first run writes this installation's client UID into the file.
+    let first = whoami();
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // The session file can be read, but nothing can be written next to it any more.
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    fake.expire_access_tokens();
+
+    let output = whoami();
+
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("Warning: the refreshed session could not be saved ("),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with("; sign in again with `pdrive login`\n"),
+        "{stderr}"
+    );
+    assert_no_secret(&output, &tokens);
+    assert_no_secret(&output, &fake.tokens(&tokens.uid).unwrap());
+}
+
 #[test]
 fn whoami_reports_a_wrong_key_passphrase_without_secrets() {
     let fake = fake();

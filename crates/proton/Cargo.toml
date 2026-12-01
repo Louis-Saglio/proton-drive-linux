@@ -7,30 +7,31 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Client HTTPS bloquant et minimal (pas de runtime async) ; rustls + racines webpki embarquées,
-# pour ne dépendre ni d'OpenSSL ni du magasin de certificats de la machine. Sans `gzip` : les
-# réponses JSON de l'API sont petites, et une dépendance de moins.
+# Minimal blocking HTTPS client (no async runtime); rustls with bundled webpki roots, so as to
+# depend neither on OpenSSL nor on the machine's certificate store. Without `gzip`: the API's
+# JSON answers are small, and it is one dependency less.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-# JSON de l'API et du fichier de session importée.
+# JSON of the API and of the imported session file.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Le mot de passe de clés est stocké en base64 standard dans le fichier de session (format rclone).
+# The key passphrase is stored as standard base64 in the session file (rclone's format).
 base64 = "0.22"
-# Effacement des secrets à la libération, garanti contre l'optimiseur sans `unsafe` de notre côté
-# (déjà présent dans l'arbre via rustls).
+# Secrets wiped when dropped, guaranteed against the optimizer without any `unsafe` on our side
+# (already in the tree through rustls).
 zeroize = "1"
-# Un type d'erreur dédié par fonction faillible, sans répéter `Display`/`Error` à la main.
+# One dedicated error type per fallible function, without writing `Display`/`Error` by hand.
 thiserror = "2"
-# Crypto exacte de Proton (OpenPGP au profil Proton, AEAD/SEIPDv2 ; SRP et bcrypt du mot de
-# passe de clés) : socle de la crypto du SDK Drive officiel en C# (RESEARCH § 4–5). Dépôt
-# officiel épinglé par `rev` (le miroir n'a pas d'étiquettes) ; jamais les crates `proton-*` de
-# crates.io, republiés par un tiers. Seul `src/crypto.rs` les importe.
+# Proton's exact cryptography (OpenPGP with Proton's profile, AEAD/SEIPDv2; SRP and the bcrypt of
+# the key password): the base of the official C# Drive SDK's cryptography (RESEARCH § 4–5). The
+# official repository pinned by `rev` (the mirror has no tags); never the `proton-*` crates of
+# crates.io, republished by a third party. Only `src/crypto.rs` imports them.
 proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 
-# HMAC-SHA256 of node names under the parent's hash key (`NameHash`, note 02 § 7.2), the only
-# hash the official clients compute outside OpenPGP. Same versions as already in the tree via
-# rPGP: no new crate is compiled.
+# The digests the official clients compute outside OpenPGP: HMAC-SHA256 of node names under the
+# parent's hash key (`NameHash`, note 02 § 7.2), and SHA-256 of each encrypted block, which the
+# signed manifest lists (note 03 §§ 6.1 and 10: computed on upload, checked on download). Same
+# versions as already in the tree via rPGP: no new crate is compiled.
 hmac = "0.12"
 sha2 = "0.10"
 # SHA-1 of a file's plaintext, the digest the official clients declare in the extended
@@ -43,15 +44,15 @@ sha1 = "0.10"
 getrandom = "0.4"
 
 [dev-dependencies]
-# Faux serveur Proton : les tests parlent HTTP pour de vrai, jamais au vrai serveur.
+# Fake Proton server: the tests really speak HTTP, never to the real server.
 fake-proton = { path = "../fake-proton" }
-# Dossiers temporaires pour le fichier de session des tests.
+# Temporary directories for the tests' session file.
 tempfile = "3"
-# Allocateur global de test qui compte les octets vivants du tas et leur pic (remis à zéro à
-# volonté) : la borne mémoire des transferts se mesure en octets alloués, déterministe, et non
-# plus en RSS, que la charge de la machine et l'allocateur faisaient varier. Écrire un tel
-# allocateur demande `unsafe`, interdit dans le workspace ; celui-ci tient en 200 lignes, MIT,
-# sans dépendance. Tests seulement (`download_memory.rs`, `upload_memory.rs`).
+# Test global allocator that counts the live heap bytes and their peak (reset at will): the
+# memory bound of transfers is measured in allocated bytes, deterministic, and no longer in RSS,
+# which the machine's load and the allocator made vary. Writing such an allocator takes `unsafe`,
+# forbidden in the workspace; this one is 200 lines, MIT, without dependencies. Tests only
+# (`download_memory.rs`, `upload_memory.rs`).
 peak_alloc = "0.3"
 
 [lints]

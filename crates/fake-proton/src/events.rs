@@ -228,20 +228,40 @@ impl Journal {
     fn latest(&self) -> &str {
         self.entries.last().map_or("", |entry| entry.id.as_str())
     }
+}
 
+/// Why the stream gives no latest event; the route says it in HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatestReplyError {
+    /// The volume's events are gone (2501).
+    Unavailable,
+}
+
+impl Journal {
     /// `GET drive/volumes/{volume}/events/latest`.
-    pub(crate) fn latest_reply(&self) -> Result<Value, (u16, i64)> {
+    pub(crate) fn latest_reply(&self) -> Result<Value, LatestReplyError> {
         if self.service == Service::Unavailable {
-            return Err((422, 2501));
+            return Err(LatestReplyError::Unavailable);
         }
         Ok(json!({ "Code": 1000, "EventID": self.latest() }))
     }
+}
 
+/// Why the stream gives no page of events; the route says it in HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageReplyError {
+    /// The volume's events are gone (2501).
+    Unavailable,
+    /// Every cursor is refused (2061).
+    CursorRefused,
+}
+
+impl Journal {
     /// `GET drive/v2/volumes/{volume}/events/{cursor}`.
-    pub(crate) fn page_reply(&self, cursor: &str) -> Result<Value, (u16, i64)> {
+    pub(crate) fn page_reply(&self, cursor: &str) -> Result<Value, PageReplyError> {
         match self.service {
-            Service::Unavailable => return Err((422, 2501)),
-            Service::RefusingCursors => return Err((422, 2061)),
+            Service::Unavailable => return Err(PageReplyError::Unavailable),
+            Service::RefusingCursors => return Err(PageReplyError::CursorRefused),
             Service::Normal => {}
         }
         let kept = self.entries.get(self.first_kept..).unwrap_or_default();

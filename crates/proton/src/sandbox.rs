@@ -37,7 +37,95 @@ pub(crate) enum Reach {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SandboxRefusal {
+pub enum PrecheckNodeRefusal {
+    #[error(
+        "node {0} is not inside the test folder `{TEST_FOLDER_NAME}`; refused before sending \
+         anything"
+    )]
+    Outside(LinkId),
+    #[error("the root of \"My files\" is outside the test folder; refused before sending anything")]
+    Root,
+    #[error(
+        "the test folder `{TEST_FOLDER_NAME}` itself is never renamed, moved, trashed or \
+         restored by pdrive"
+    )]
+    TestFolderItself,
+    #[error(
+        "the sandbox's folder {0} is not an active folder directly under the root of \"My \
+         files\"; nothing is written"
+    )]
+    TestFolderMisplaced(LinkId),
+}
+
+/// The caller's view of a node to write: its ID and the parent it was listed under.
+pub(crate) fn precheck_node(
+    sandbox: &Sandbox,
+    root: &LinkId,
+    node: &LinkId,
+    parent: Option<&LinkId>,
+) -> Result<(), PrecheckNodeRefusal> {
+    let Sandbox::TestFolder(test_folder) = sandbox else {
+        return Ok(());
+    };
+    if test_folder == root {
+        return Err(PrecheckNodeRefusal::TestFolderMisplaced(
+            test_folder.clone(),
+        ));
+    }
+    if node == root || parent.is_none() {
+        return Err(PrecheckNodeRefusal::Root);
+    }
+    if node == test_folder {
+        return Err(PrecheckNodeRefusal::TestFolderItself);
+    }
+    // A child of the root that is not the test folder is one of its siblings: outside.
+    if parent == Some(root) {
+        return Err(PrecheckNodeRefusal::Outside(node.clone()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrecheckDestinationRefusal {
+    #[error("the root of \"My files\" is outside the test folder; refused before sending anything")]
+    Root,
+    #[error(
+        "the sandbox's folder {0} is not an active folder directly under the root of \"My \
+         files\"; nothing is written"
+    )]
+    TestFolderMisplaced(LinkId),
+}
+
+/// The caller's view of a folder that receives a node.
+pub(crate) fn precheck_destination(
+    sandbox: &Sandbox,
+    root: &LinkId,
+    folder: &LinkId,
+) -> Result<(), PrecheckDestinationRefusal> {
+    let Sandbox::TestFolder(test_folder) = sandbox else {
+        return Ok(());
+    };
+    if test_folder == root {
+        return Err(PrecheckDestinationRefusal::TestFolderMisplaced(
+            test_folder.clone(),
+        ));
+    }
+    if folder == root {
+        return Err(PrecheckDestinationRefusal::Root);
+    }
+    Ok(())
+}
+
+/// One node of an ancestry, as the server just described it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ancestor {
+    pub(crate) link_id: LinkId,
+    pub(crate) parent: Option<LinkId>,
+    pub(crate) is_active_folder: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AncestryRefusal {
     #[error(
         "node {0} is not inside the test folder `{TEST_FOLDER_NAME}`; refused before sending \
          anything"
@@ -62,58 +150,6 @@ pub enum SandboxRefusal {
     AncestryUnknown(LinkId),
 }
 
-/// The caller's view of a node to write: its ID and the parent it was listed under.
-pub(crate) fn precheck_node(
-    sandbox: &Sandbox,
-    root: &LinkId,
-    node: &LinkId,
-    parent: Option<&LinkId>,
-) -> Result<(), SandboxRefusal> {
-    let Sandbox::TestFolder(test_folder) = sandbox else {
-        return Ok(());
-    };
-    if test_folder == root {
-        return Err(SandboxRefusal::TestFolderMisplaced(test_folder.clone()));
-    }
-    if node == root || parent.is_none() {
-        return Err(SandboxRefusal::Root);
-    }
-    if node == test_folder {
-        return Err(SandboxRefusal::TestFolderItself);
-    }
-    // A child of the root that is not the test folder is one of its siblings: outside.
-    if parent == Some(root) {
-        return Err(SandboxRefusal::Outside(node.clone()));
-    }
-    Ok(())
-}
-
-/// The caller's view of a folder that receives a node.
-pub(crate) fn precheck_destination(
-    sandbox: &Sandbox,
-    root: &LinkId,
-    folder: &LinkId,
-) -> Result<(), SandboxRefusal> {
-    let Sandbox::TestFolder(test_folder) = sandbox else {
-        return Ok(());
-    };
-    if test_folder == root {
-        return Err(SandboxRefusal::TestFolderMisplaced(test_folder.clone()));
-    }
-    if folder == root {
-        return Err(SandboxRefusal::Root);
-    }
-    Ok(())
-}
-
-/// One node of an ancestry, as the server just described it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ancestor {
-    pub(crate) link_id: LinkId,
-    pub(crate) parent: Option<LinkId>,
-    pub(crate) is_active_folder: bool,
-}
-
 /// `chain` is the target followed by its ancestors, as re-read from the server, ending with a
 /// node without parent (or cut short: then the ancestry is unknown and nothing is allowed).
 pub(crate) fn check_ancestry(
@@ -121,15 +157,15 @@ pub(crate) fn check_ancestry(
     root: &LinkId,
     chain: &[Ancestor],
     reach: Reach,
-) -> Result<(), SandboxRefusal> {
+) -> Result<(), AncestryRefusal> {
     let Sandbox::TestFolder(test_folder) = sandbox else {
         return Ok(());
     };
     let Some(target) = chain.first() else {
-        return Err(SandboxRefusal::AncestryUnknown(test_folder.clone()));
+        return Err(AncestryRefusal::AncestryUnknown(test_folder.clone()));
     };
     if test_folder == root {
-        return Err(SandboxRefusal::TestFolderMisplaced(test_folder.clone()));
+        return Err(AncestryRefusal::TestFolderMisplaced(test_folder.clone()));
     }
     // Each link must name the next one as its parent, and the last one must have none.
     let linked = chain.windows(2).all(
@@ -137,20 +173,20 @@ pub(crate) fn check_ancestry(
     );
     let ends_at_a_root = chain.last().is_some_and(|last| last.parent.is_none());
     if !linked || !ends_at_a_root {
-        return Err(SandboxRefusal::AncestryUnknown(target.link_id.clone()));
+        return Err(AncestryRefusal::AncestryUnknown(target.link_id.clone()));
     }
     let Some(position) = chain
         .iter()
         .position(|ancestor| &ancestor.link_id == test_folder)
     else {
         return Err(if &target.link_id == root {
-            SandboxRefusal::Root
+            AncestryRefusal::Root
         } else {
-            SandboxRefusal::Outside(target.link_id.clone())
+            AncestryRefusal::Outside(target.link_id.clone())
         });
     };
     if position == 0 && reach == Reach::Below {
-        return Err(SandboxRefusal::TestFolderItself);
+        return Err(AncestryRefusal::TestFolderItself);
     }
     // The test folder must be an active folder whose parent is the root of "My files", and
     // the root must be where the chain ends: a folder of the same ID elsewhere (another share
@@ -164,7 +200,7 @@ pub(crate) fn check_ancestry(
     if folder_is_well_placed {
         Ok(())
     } else {
-        Err(SandboxRefusal::TestFolderMisplaced(test_folder.clone()))
+        Err(AncestryRefusal::TestFolderMisplaced(test_folder.clone()))
     }
 }
 
@@ -221,15 +257,15 @@ mod tests {
         let sandbox = sandbox();
         assert_eq!(
             precheck_node(&sandbox, &root, &root, None),
-            Err(SandboxRefusal::Root)
+            Err(PrecheckNodeRefusal::Root)
         );
         assert_eq!(
             precheck_node(&sandbox, &root, &id("tests"), Some(&root)),
-            Err(SandboxRefusal::TestFolderItself)
+            Err(PrecheckNodeRefusal::TestFolderItself)
         );
         assert_eq!(
             precheck_node(&sandbox, &root, &id("secret"), Some(&root)),
-            Err(SandboxRefusal::Outside(id("secret")))
+            Err(PrecheckNodeRefusal::Outside(id("secret")))
         );
         assert_eq!(
             precheck_node(&sandbox, &root, &id("a"), Some(&id("run"))),
@@ -237,7 +273,7 @@ mod tests {
         );
         assert_eq!(
             precheck_destination(&sandbox, &root, &root),
-            Err(SandboxRefusal::Root)
+            Err(PrecheckDestinationRefusal::Root)
         );
         assert_eq!(precheck_destination(&sandbox, &root, &id("tests")), Ok(()));
         // The root can never be made the sandbox.
@@ -260,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             check_ancestry(&sandbox(), &root, &inside()[2..], Reach::Below),
-            Err(SandboxRefusal::TestFolderItself)
+            Err(AncestryRefusal::TestFolderItself)
         );
     }
 
@@ -274,11 +310,11 @@ mod tests {
         ];
         assert_eq!(
             check_ancestry(&sandbox(), &root, &elsewhere, Reach::Below),
-            Err(SandboxRefusal::Outside(id("a")))
+            Err(AncestryRefusal::Outside(id("a")))
         );
         assert_eq!(
             check_ancestry(&sandbox(), &root, &elsewhere[2..], Reach::BelowOrSelf),
-            Err(SandboxRefusal::Root)
+            Err(AncestryRefusal::Root)
         );
     }
 
@@ -289,13 +325,13 @@ mod tests {
         cut.pop();
         assert_eq!(
             check_ancestry(&sandbox(), &root, &cut, Reach::Below),
-            Err(SandboxRefusal::AncestryUnknown(id("a")))
+            Err(AncestryRefusal::AncestryUnknown(id("a")))
         );
         let mut unlinked = inside();
         unlinked.remove(1);
         assert_eq!(
             check_ancestry(&sandbox(), &root, &unlinked, Reach::Below),
-            Err(SandboxRefusal::AncestryUnknown(id("a")))
+            Err(AncestryRefusal::AncestryUnknown(id("a")))
         );
         assert!(check_ancestry(&sandbox(), &root, &[], Reach::Below).is_err());
     }
@@ -307,7 +343,7 @@ mod tests {
         trashed[2].is_active_folder = false;
         assert_eq!(
             check_ancestry(&sandbox(), &root, &trashed, Reach::Below),
-            Err(SandboxRefusal::TestFolderMisplaced(id("tests")))
+            Err(AncestryRefusal::TestFolderMisplaced(id("tests")))
         );
         let deeper = vec![
             folder("a", Some("tests")),
@@ -317,7 +353,7 @@ mod tests {
         ];
         assert_eq!(
             check_ancestry(&sandbox(), &root, &deeper, Reach::Below),
-            Err(SandboxRefusal::TestFolderMisplaced(id("tests")))
+            Err(AncestryRefusal::TestFolderMisplaced(id("tests")))
         );
         // Under another root without parent (a device, another share): not "My files".
         let other_root = vec![
@@ -327,7 +363,7 @@ mod tests {
         ];
         assert_eq!(
             check_ancestry(&sandbox(), &root, &other_root, Reach::Below),
-            Err(SandboxRefusal::TestFolderMisplaced(id("tests")))
+            Err(AncestryRefusal::TestFolderMisplaced(id("tests")))
         );
     }
 }

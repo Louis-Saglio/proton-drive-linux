@@ -16,7 +16,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
-use pdrive_engine::status::Headline;
+use pdrive_engine::guards::DeletionAllowance;
+use pdrive_engine::status::{FileStatus, Headline};
 use serde::{Deserialize, Serialize};
 
 /// A line longer than this is not one of ours: the connection is closed.
@@ -52,7 +53,9 @@ pub enum Request {
     },
     Pause,
     Resume {
-        allow_deletions: bool,
+        /// `true` on the wire for [`DeletionAllowance::Confirmed`].
+        #[serde(with = "allowance_as_bool")]
+        allow_deletions: DeletionAllowance,
     },
     /// Forget the synced state; the next run merges both sides.
     Reset,
@@ -68,6 +71,54 @@ pub enum Request {
     ExcludeRemove {
         paths: Vec<String>,
     },
+}
+
+/// `allow_deletions` as the boolean it is on the wire.
+mod allowance_as_bool {
+    use pdrive_engine::guards::DeletionAllowance;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `with` calls"
+    )]
+    pub fn serialize<S: Serializer>(
+        allowance: &DeletionAllowance,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(*allowance == DeletionAllowance::Confirmed)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DeletionAllowance, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            DeletionAllowance::Confirmed
+        } else {
+            DeletionAllowance::AskFirst
+        })
+    }
+}
+
+/// Whether the sync is paused (`pdrive pause`): `true` on the wire for [`PauseState::Paused`]
+/// (`already` of a pause, `was_paused` of a resume).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum PauseState {
+    Paused,
+    Running,
+}
+
+impl From<bool> for PauseState {
+    fn from(paused: bool) -> Self {
+        if paused { Self::Paused } else { Self::Running }
+    }
+}
+
+impl From<PauseState> for bool {
+    fn from(state: PauseState) -> Self {
+        state == PauseState::Paused
+    }
 }
 
 /// A problem of the last run.
@@ -173,14 +224,42 @@ impl StatusView {
     }
 }
 
+/// The state of a path, by name: what `pdrive filestatus --json` tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileState {
+    UpToDate,
+    Syncing,
+    Unsyncable,
+    Excluded,
+    Conflict,
+    Unwatched,
+    DoesNotExist,
+    /// The daemon did not answer for this path: said by the command line, never by the daemon.
+    Unknown,
+}
+
+impl FileState {
+    #[must_use]
+    pub fn of(status: &FileStatus) -> Self {
+        match status {
+            FileStatus::UpToDate => Self::UpToDate,
+            FileStatus::Syncing => Self::Syncing,
+            FileStatus::Unsyncable(_) => Self::Unsyncable,
+            FileStatus::Excluded => Self::Excluded,
+            FileStatus::Conflict => Self::Conflict,
+            FileStatus::Unwatched => Self::Unwatched,
+            FileStatus::DoesNotExist => Self::DoesNotExist,
+        }
+    }
+}
+
 /// One line of `pdrive filestatus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileView {
     /// As it was asked.
     pub path: String,
-    /// `up_to_date`, `syncing`, `unsyncable`, `excluded`, `conflict`, `unwatched`,
-    /// `does_not_exist`.
-    pub state: String,
+    pub state: FileState,
     /// `up to date`, `unsyncable (why)`…
     pub text: String,
 }
@@ -202,11 +281,12 @@ pub enum Reply {
     Status(StatusView),
     Files(Vec<FileView>),
     Paused {
-        /// It was paused before this request.
-        already: bool,
+        /// Before this request.
+        already: PauseState,
     },
     Resumed {
-        was_paused: bool,
+        /// Before this request.
+        was_paused: PauseState,
         /// The deletions the next run carries out (`--allow-deletions` with deletions held).
         deletions_confirmed: usize,
     },
@@ -290,6 +370,12 @@ pub enum BindError {
     #[error("{} exists and is not a socket: it is left alone", .0.display())]
     NotASocket(PathBuf),
     #[error("cannot listen on {}: {source}", .path.display())]
+    Stale {
+        path: PathBuf,
+        #[source]
+        source: RemoveSocketError,
+    },
+    #[error("cannot listen on {}: {source}", .path.display())]
     Bind {
         path: PathBuf,
         #[source]
@@ -306,17 +392,25 @@ pub enum SocketFile {
     NotASocket,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RemoveSocketError {
+    #[error(transparent)]
+    Look(std::io::Error),
+    #[error(transparent)]
+    Remove(std::io::Error),
+}
+
 /// Removes the socket file at `path`, and nothing else: whatever is not a socket is left where
 /// it is. The only deletion of the control socket's code (a stale socket at `bind`, the daemon's
 /// own when it stops), in a folder that is the user's only.
-pub fn remove_socket(path: &Path) -> std::io::Result<SocketFile> {
+pub fn remove_socket(path: &Path) -> Result<SocketFile, RemoveSocketError> {
     match std::fs::symlink_metadata(path) {
-        Ok(existing) if existing.file_type().is_socket() => {
-            std::fs::remove_file(path).map(|()| SocketFile::Removed)
-        }
+        Ok(existing) if existing.file_type().is_socket() => std::fs::remove_file(path)
+            .map(|()| SocketFile::Removed)
+            .map_err(RemoveSocketError::Remove),
         Ok(_) => Ok(SocketFile::NotASocket),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SocketFile::Absent),
-        Err(error) => Err(error),
+        Err(error) => Err(RemoveSocketError::Look(error)),
     }
 }
 
@@ -347,7 +441,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener, BindError> {
         Ok(SocketFile::Removed | SocketFile::Absent) => {}
         Ok(SocketFile::NotASocket) => return Err(BindError::NotASocket(socket.to_path_buf())),
         Err(source) => {
-            return Err(BindError::Bind {
+            return Err(BindError::Stale {
                 path: socket.to_path_buf(),
                 source,
             });
@@ -392,15 +486,25 @@ pub enum ConnectError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ExchangeError {
-    #[error("cannot talk to the daemon: {0}")]
-    Write(#[from] WriteMessageError),
+#[error("cannot talk to the daemon: {0}")]
+pub struct SendRequestError(#[source] WriteMessageError);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReceiveReplyError {
     #[error("cannot read the daemon's reply: {0}")]
-    Read(#[from] ReadLineError),
+    Read(#[source] ReadLineError),
     #[error("the daemon hung up")]
     HungUp,
     #[error("the daemon's reply cannot be read: {0}")]
     Decode(#[source] serde_json::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AskError {
+    #[error(transparent)]
+    Send(SendRequestError),
+    #[error(transparent)]
+    Receive(ReceiveReplyError),
 }
 
 /// A connection to the daemon.
@@ -438,21 +542,22 @@ impl Client {
         })
     }
 
-    pub fn send(&mut self, request: &Request) -> Result<(), ExchangeError> {
-        write_message(&mut self.writer, request)?;
-        Ok(())
+    pub fn send(&mut self, request: &Request) -> Result<(), SendRequestError> {
+        write_message(&mut self.writer, request).map_err(SendRequestError)
     }
 
     /// The next reply; waits as long as the daemon takes (a reset waits for the transfer in
     /// progress).
-    pub fn receive(&mut self) -> Result<Reply, ExchangeError> {
-        let line = read_line(&mut self.reader)?.ok_or(ExchangeError::HungUp)?;
-        serde_json::from_str(&line).map_err(ExchangeError::Decode)
+    pub fn receive(&mut self) -> Result<Reply, ReceiveReplyError> {
+        let line = read_line(&mut self.reader)
+            .map_err(ReceiveReplyError::Read)?
+            .ok_or(ReceiveReplyError::HungUp)?;
+        serde_json::from_str(&line).map_err(ReceiveReplyError::Decode)
     }
 
-    pub fn ask(&mut self, request: &Request) -> Result<Reply, ExchangeError> {
-        self.send(request)?;
-        self.receive()
+    pub fn ask(&mut self, request: &Request) -> Result<Reply, AskError> {
+        self.send(request).map_err(AskError::Send)?;
+        self.receive().map_err(AskError::Receive)
     }
 
     /// Whether a reply was already read from the socket but not yet received: polling the socket
@@ -521,7 +626,7 @@ mod tests {
             Request::Status,
             Request::Pause,
             Request::Resume {
-                allow_deletions: true,
+                allow_deletions: DeletionAllowance::Confirmed,
             },
             Request::Reset,
             Request::Subscribe,
@@ -532,6 +637,75 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Request::Status).unwrap(),
             "{\"request\":\"status\"}"
+        );
+    }
+
+    fn wire(value: &impl Serialize) -> String {
+        serde_json::to_string(value).unwrap()
+    }
+
+    #[test]
+    fn the_enums_of_the_protocol_keep_their_booleans_and_names_on_the_wire() {
+        assert_eq!(
+            wire(&Request::Resume {
+                allow_deletions: DeletionAllowance::Confirmed
+            }),
+            "{\"request\":\"resume\",\"allow_deletions\":true}"
+        );
+        assert_eq!(
+            wire(&Request::Resume {
+                allow_deletions: DeletionAllowance::AskFirst
+            }),
+            "{\"request\":\"resume\",\"allow_deletions\":false}"
+        );
+        assert_eq!(
+            wire(&Reply::Paused {
+                already: PauseState::Paused
+            }),
+            "{\"paused\":{\"already\":true}}"
+        );
+        assert_eq!(
+            wire(&Reply::Resumed {
+                was_paused: PauseState::Running,
+                deletions_confirmed: 2
+            }),
+            "{\"resumed\":{\"was_paused\":false,\"deletions_confirmed\":2}}"
+        );
+        for (state, name) in [
+            (FileState::UpToDate, "up_to_date"),
+            (FileState::Syncing, "syncing"),
+            (FileState::Unsyncable, "unsyncable"),
+            (FileState::Excluded, "excluded"),
+            (FileState::Conflict, "conflict"),
+            (FileState::Unwatched, "unwatched"),
+            (FileState::DoesNotExist, "does_not_exist"),
+            (FileState::Unknown, "unknown"),
+        ] {
+            assert_eq!(wire(&state), format!("\"{name}\""));
+        }
+        for status in [
+            FileStatus::UpToDate,
+            FileStatus::Syncing,
+            FileStatus::Unsyncable("why".to_owned()),
+            FileStatus::Excluded,
+            FileStatus::Conflict,
+            FileStatus::Unwatched,
+            FileStatus::DoesNotExist,
+        ] {
+            assert_eq!(
+                wire(&FileState::of(&status)),
+                format!("\"{}\"", status.kind())
+            );
+        }
+        let back: Reply =
+            serde_json::from_str("{\"resumed\":{\"was_paused\":true,\"deletions_confirmed\":0}}")
+                .unwrap();
+        assert_eq!(
+            back,
+            Reply::Resumed {
+                was_paused: PauseState::Paused,
+                deletions_confirmed: 0
+            }
         );
     }
 

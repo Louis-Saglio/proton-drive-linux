@@ -23,14 +23,26 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted_month = (5 * day_of_year + 2) / 153;
-    // Both are small by construction (1..=31 and 1..=12).
-    let day = u32::try_from(day_of_year - (153 * shifted_month + 2) / 5 + 1).unwrap_or(1);
+    #[expect(
+        clippy::expect_used,
+        reason = "`day_of_era` is a `rem_euclid(146_097)`, so in 0..=146_096; then `year_of_era` \
+                  is in 0..=399, `day_of_year` in 0..=365 and `shifted_month` in 0..=11, and the \
+                  day of month is in 1..=31 (Hinnant's proof of `civil_from_days`): never \
+                  negative nor above `u32::MAX`"
+    )]
+    let day = u32::try_from(day_of_year - (153 * shifted_month + 2) / 5 + 1)
+        .expect("a day of month is in 1..=31");
+    #[expect(
+        clippy::expect_used,
+        reason = "`shifted_month` is in 0..=11 (above), so the month is in 3..=12 or 1..=2: never \
+                  negative nor above `u32::MAX`"
+    )]
     let month = u32::try_from(if shifted_month < 10 {
         shifted_month + 3
     } else {
         shifted_month - 9
     })
-    .unwrap_or(1);
+    .expect("a month is in 1..=12");
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     (year, month, day)
 }

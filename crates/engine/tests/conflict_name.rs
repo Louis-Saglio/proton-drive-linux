@@ -204,6 +204,20 @@ fn parking_names_are_recognized_as_such() {
     assert!(is_swap_name_of(&parked, &long));
 }
 
+/// A host name may hold parentheses: the copies this machine makes are still its copies.
+#[test]
+fn a_device_name_with_parentheses_still_makes_recognized_copies() {
+    for device in ["laptop (work)", "a)b", "x) (conflicted copy y"] {
+        let label = ConflictLabel {
+            device: DeviceName::new(device.to_owned()).unwrap(),
+            ..label()
+        };
+        let made =
+            conflict_copy_name(&name("a.txt"), NodeKind::File, &label, &HashSet::new()).unwrap();
+        assert!(is_conflict_copy_name(&made), "{made:?}");
+    }
+}
+
 #[test]
 fn the_names_it_gives_are_recognized_as_conflict_copies_and_only_those() {
     let mut taken: Vec<String> = Vec::new();

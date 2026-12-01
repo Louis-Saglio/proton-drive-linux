@@ -341,10 +341,13 @@ fn children_ids_and_reads_by_id_decrypt_only_under_the_folders_given() {
 fn a_bare_404_is_a_plain_failure_not_an_inaccessible_volume() {
     let opened = open(|_| {});
     let start = opened.latest();
-    opened.fake.push_fault(Fault::Status {
-        status: 404,
-        retry_after: None,
-    });
+    opened
+        .fake
+        .push_fault(Fault::Status {
+            status: 404,
+            retry_after: None,
+        })
+        .unwrap();
     assert!(matches!(
         events_since(&opened.client, opened.my_files.volume(), &start),
         Err(EventsSinceError::Request(_))

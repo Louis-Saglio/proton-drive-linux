@@ -129,11 +129,13 @@ dépend de rien : il ne connaît ni Proton, ni SQLite, ni le disque.
 
 Posé au ticket 014 dans `pdrive` : `remote.rs` (port `RemoteDrive`, erreurs qui disent quoi
 faire : `Changed`/`NameTaken`/`RevisionChanged` = replanifier, `Busy`/`Unconfirmed`/`Failed` =
-plus tard, `SignedOut` = tout arrêter), `remote/proton.rs` (adaptateur sur `DriveClient`),
+plus tard, `SignedOut` = tout arrêter, `Unreachable` = arrêter l'exécution, hors ligne — pour les
+écritures depuis le ticket 027), `remote/proton.rs` (adaptateur sur `DriveClient`),
 `remote/memory.rs` (`MemoryDrive`, double de test aux règles de Proton qui comptent : noms uniques
 parmi les enfants actifs, révision seulement sur l'active, corbeille qui garde, enfants d'un
 dossier à la corbeille restés actifs dessous, toutes les révisions gardées ; pannes
-`fail_next_write`, `lose_next_answer`), `sync/` (orchestrateur, § 9), `local_time.rs` (heure
+`fail_next_write`, `lose_next_answer`, `cut_off_next_write`), `sync/` (orchestrateur, § 9),
+`local_time.rs` (heure
 locale, § 8.3).
 
 Revu au ticket 015 : le port ne liste plus le dossier synchronisé en entier. Il lit la racine
@@ -186,9 +188,12 @@ scan local ────────────────┤                  
   `Authorization: Bearer`. Jamais `x-pm-drive-sdk-version` (nous n'utilisons pas le SDK).
 - Enveloppe : succès `Code` 1000/1001/1002 ; erreur `{Code, Error, Details}` décodée en erreur typée
   (enum des codes connus : 2000 désynchronisé, 2011 droits, 2028 blocage, 2032, 2061, 2064, 2500
-  existe déjà, 2501 introuvable, 2511, 5001/5003 version, 8002, 9001 vérification humaine, 9002,
-  10013, 200002 quota, 200300/200301, 200501 ; le reste en `Unknown(code)`). Le texte serveur n'est
-  jamais interprété.
+  existe déjà, 2501 introuvable, 2511, 5001/5003 version, 8002, 8100 SSO, 9001 vérification
+  humaine, 9002, 10013, 33102/33103 adresse inconnue ou externe de `core/v4/keys/all`, 200002
+  quota, 200300/200301, 200501 ; le reste en `Unknown(code)`). Le texte serveur n'est jamais
+  interprété ; affiché, il passe d'abord par `api::displayable` (borné, sans caractère de contrôle
+  ni de mise en forme bidirectionnelle : un serveur ne peut pas envoyer de séquence d'échappement
+  au terminal), comme la valeur d'un identifiant refusé (`ids.rs`).
 - **Liste blanche des routes** (`api::ALLOWED_ROUTES`) : une requête ne s'exprime que par un
   `Route`, qui ne se construit que depuis la liste ; la correspondance est **exacte**
   (méthode + chemin, ni préfixe, ni `..`, ni chaîne de requête libre). Aujourd'hui : `auth/v4`
@@ -251,6 +256,9 @@ scan local ────────────────┤                  
   secondes (plafonné à 5 min, 10 s si absent ou illisible) ; autres 5xx, délai dépassé, connexion
   perdue : backoff exponentiel avec gigue dans `[d/2, d]` (1 s → 5 min). Une écriture (y compris
   le rafraîchissement) n'est **jamais** rejouée : l'appelant relit l'état et décide (§ 8.2).
+  Un corps au-delà de sa borne (16 Mio pour l'API, `MAX_BLOCK_BYTES` pour un bloc) est une
+  réponse, pas une panne réseau : `SendError::ResponseTooLarge`, jamais rejoué, classé `Refused`
+  (ureq le rend comme une erreur d'E/S, `BodyExceedsLimit`, qui passait pour `NoAnswer`).
   Limiteur global de débit (ticket 003) : seau à jetons sous la forme GCRA (heure théorique de la
   prochaine requête), partagé par tous les fils d'un `ApiClient`, appliqué à **chaque tentative**
   (réessais et rafraîchissement compris) : 10 requêtes/s en régime, rafales de 20. La place est
@@ -317,7 +325,12 @@ B287 revient.
   `init --remote` libre).
 - Un rafraîchissement dont la sauvegarde échoue laisse la seule copie de la session dans le
   client (`has_unsaved_session`) : le démon le garde et retente la sauvegarde (`save_pending`)
-  toutes les minutes au lieu de le lâcher, ce qui perdrait la session (ticket 020).
+  toutes les minutes au lieu de le lâcher, ce qui perdrait la session (ticket 020), quelle que
+  soit la fin de la connexion (ouverture de « Mes fichiers » comprise), et un arrêt demandé pendant
+  cette attente l'interrompt. Les commandes ponctuelles (`whoami`, `ls`, `mkdir`, `mv`, `get`,
+  `put`, `rm`, `init`, `sync`) passent toutes par `with_session` : avant de rendre la main, une
+  dernière tentative, puis, si elle échoue, `Warning: the refreshed session could not be saved
+  (…); sign in again with `pdrive login`` sur la sortie d'erreur.
 - Pourquoi stocker le mot de passe de clés et non les clés déverrouillées : il les déverrouille
   toutes, survit à l'ajout d'une clé, et c'est ce que stocke la CLI officielle. C'est un secret
   équivalent aux clés, traité comme tel (Secret Service, jamais sur disque en clair, jamais dans un
@@ -859,6 +872,9 @@ Mis en œuvre au ticket 010 (`crates/engine/src/delta.rs`), avec en plus :
   avant de l'enregistrer, § 9) ; puis distant par place (sous le nom et avec le contenu locaux, à
   la place d'un nœud synchronisé dont la disparition distante est prouvée : le nœud que pdrive
   restaurait à distance). « Même contenu » = deux dossiers, ou deux SHA-1 connus et égaux ;
+- la signature ne vaut que pour l'inode synchronisé : un nouvel inode sous le nom synchronisé
+  (enregistrement d'éditeur) est toujours jugé sur son SHA-1, même à taille et mtime égales
+  (`cp -p`, `rsync -t`), sans quoi une révision distante écraserait un contenu jamais envoyé ;
 - signature locale différente et SHA-1 local inconnu : `Unknown(NeedsHash)`, le nœud attend ; le
   plan porte une **demande de hachage** (`Plan::hash_requests`) que l'observateur satisfait avant la
   réconciliation suivante (le hachage reste fait à la demande, jamais pour un fichier inchangé) ;
@@ -1039,10 +1055,19 @@ Mis en œuvre au ticket 019 (`crates/engine/src/exclusion.rs`, `crates/pdrive/sr
   `active` et écrit la ligne d'audit. Le ticket 019 a inversé l'ordre prévu (oubli des lignes dès
   la première transaction) : avec les lignes gardées, une reprise sait encore vérifier la copie
   locale, et un abandon laisse la synchronisation telle qu'elle était. Un refus de la corbeille
-  (dossier changé entre-temps, aucune corbeille) abandonne l'exclusion, rien n'est enlevé. Un dossier
+  (dossier changé entre-temps, aucune corbeille) abandonne l'exclusion, rien n'est enlevé. Une
+  corbeille en échec est jugée sur un nouveau scan, comme à la reprise (`removal`) : une copie
+  locale déjà partie (renommée dans la corbeille, puis un `fsync` en échec) termine l'exclusion,
+  sans ligne d'audit (sa place dans la corbeille n'est pas connue) ; l'abandonner aurait gardé des
+  lignes sans copie, lues au cycle suivant comme une suppression locale, et le dossier serait parti
+  dans la corbeille Proton (ticket 027). Un dossier
   seulement dans Proton Drive est exclu en une transaction ; un dossier déjà exclu ou sous un
   dossier exclu ne change rien.
-- **Reprise** (`exclusion::resume`, à la fin de `sync::recover`, et avant `exclude add` sans démon) :
+- **Reprise** (`exclusion::resume`, à la fin de `sync::recover`, avant `exclude add` sans démon,
+  et au début de chaque `sync_once` — une requête quand rien n'est à mi-chemin ; un `exclude add`
+  du démon dont la corbeille a échoué sans que le dossier puisse être réexaminé laisse
+  l'exclusion en `removing_local` après la reprise de démarrage, et un plan lirait l'absence de la
+  copie locale comme une suppression à reporter dans Proton Drive) :
   une exclusion restée en `removing_local` est terminée si la copie locale est encore telle que
   synchronisée (corbeille, puis transaction) ou déjà absente (transaction seule), et abandonnée
   sinon (ligne `exclusion` effacée : les lignes `synced` sont intactes, la synchronisation reprend
@@ -1455,7 +1480,16 @@ Posé au ticket 014 (`crates/pdrive/src/sync/mod.rs`) :
   clôt son intention dans une transaction (et compte un échec s'il n'est pas un simple
   « replanifier »). Une action dont une dépendance a échoué, ou dont le sujet a échoué dans cette
   exécution, est sautée ; un sujet replanifié 3 fois dans une exécution (il ne cesse de changer)
-  est signalé et laissé. Un `SignedOut` arrête tout.
+  est signalé et laissé. Un `SignedOut` arrête tout. Proton qui ne répond pas à une écriture
+  (`Unreachable` des erreurs d'écriture du port, ticket 027) arrête l'exécution comme une lecture
+  sans réponse : le démon est `Offline`, pas `Error`. L'intention est close et ses liens marqués à
+  relire dans une transaction, sans échec compté (aucun délai `retry`) : le démon relance dans le
+  même processus, sans `recover`, et l'écriture a pu avoir lieu (création, déplacement, corbeille :
+  la relecture ou les événements le disent, la création/création fusionne) ; un envoi n'est
+  `Unreachable` qu'avant sa validation (un brouillon resté est supprimé au prochain envoi), une
+  validation sans réponse reste `Unconfirmed`. Les échecs `retry` d'un sujet disparu partent : ceux
+  d'une ligne oubliée dans la transaction qui l'oublie, ceux d'un chemin local au premier scan d'une
+  exécution qui ne le voit plus (ou dans la transaction qui écrit une ligne à ce chemin).
 - **Démarrage** (`recover`) : `clean_temporaries` (une ligne `audit` par reste mis à la
   corbeille), puis les intentions restantes : une copie de conflit dont la cible existe avec
   l'identité attendue enregistre sa ligne « mise de côté » (et son `audit`) avant toute
@@ -1526,14 +1560,14 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   déjà ses propres reprises (`Retry-After`, recul) à l'intérieur d'une requête.
 - **Refus** (ticket 023) : `SendError::kind()` / `RequestError::kind()` (`pdrive-proton`) classent
   un échec en `FailureKind::NoAnswer` (transport, 5xx, 429 après ses reprises, page de mandataire
-  5xx) ou `Refused` (tout autre code HTTP, corps illisible). Les erreurs du port distant qui
-  arrêtent une exécution (`ObserveRootError`, `LatestEventError`, `EventsError`,
+  5xx) ou `Refused` (tout autre code HTTP, corps illisible ou trop gros). Les erreurs du port
+  distant qui arrêtent une exécution (`ObserveRootError`, `LatestEventError`, `EventsError`,
   `ReadNodesError`, `ReadPlacementsError`, `ListChildrenError`) ont deux variantes,
   `Unreachable` et `Failed` ; une réponse inattendue (corps non conforme, nœud indéchiffrable,
   pagination incohérente) est un `Failed`. `Failed` → `SyncError::Remote` → `Error: Proton
   Drive: …` (`<3>` au journal), **avec le recul du hors-ligne** et non la minute fixe des erreurs
   locales : redemander aussitôt serait refusé de nouveau (consigne de Louis : ne pas solliciter
-  Proton pour rien). De même à la connexion (`Ended::Refused`). Les écritures (actions) ne
+  Proton pour rien). De même à la connexion (`ConnectionEnd::Refused`). Les écritures (actions) ne
   changent pas : un échec d'action, quelle qu'en soit la cause, est un problème de l'exécution
   et passe par la table `retry`.
 - **Veille** : à chaque réveil (au plus toutes les 10 s), l'avance de l'horloge murale est comparée
@@ -1550,11 +1584,20 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   garde de racine déclenchée (`Outcome::Stopped`) → `Needs attention`, tout est rouvert une minute
   plus tard (dossier local, connexion, résolution de la racine : un disque remonté, un dossier
   restauré) ; erreur de la base ou du dossier local → `Error`, nouvel essai une minute plus tard.
+  Session importée : dossier de test absent, qui n'est pas un dossier ouvrable, ou plusieurs
+  entrées de ce nom → `Needs attention` (seul l'utilisateur y peut quelque chose) ; son listing
+  sans réponse → `Offline`, refusé → `Error`. Ces issues sont typées (`ConnectionEnd`, une issue
+  du domaine et non l'erreur d'une fonction : `ended_by`, `open_target` → `Opened`, `run_sync` et
+  `poll` → `Next`), leurs raisons sans le `Error: ` de la ligne de commande.
 - **Arrêt** : au premier `SIGTERM`/`SIGINT`, `STOPPING=1`, puis l'exécution en cours s'arrête à sa
   prochaine frontière `BeforeIntent` ou `BeforeMirrorWrite` (comme un crash, journal cohérent ;
   une action commencée finit et s'enregistre). Après 10 s de grâce (`TimeoutStopSec=30`), ou à un
   second signal, le processus se termine où qu'il soit : chaque étape de la synchronisation est
-  faite pour y survivre (§ 9), le redémarrage reprend de l'intention.
+  faite pour y survivre (§ 9), le redémarrage reprend de l'intention. Le drapeau d'arrêt est levé
+  avant l'envoi du message `Stop`, et toute attente du contrôle (`wait`, donc `sleep`,
+  `hold_while_paused`, `keep_until_saved`) le regarde d'abord : un `Stop` déjà consommé par une
+  attente précédente n'est jamais perdu (sinon le démon dormait jusqu'à la grâce, sans retirer
+  son socket ni dire `Stopped`). Les attentes rendent `Waited::{Continue, Stop}`.
 - **Journal** sur stderr, une ligne par effet, problème nouveau (pas à chaque exécution), changement
   d'état (`Status: Up to date`, `Status: Offline (…)`, `Status: Needs attention: …`) ; préfixes
   `<3>`, `<4>`, `<6>`, `<7>`. Rien de la session ni des clés.
@@ -1580,7 +1623,7 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive start` / `stop` | `systemctl --user start/stop pdrive.service` (affiche le résultat, à la Dropbox). |
 | `pdrive daemon` | Le démon lui-même (lancé par systemd). |
 | `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json` ; `--follow` : le réimprime à chaque changement (§ 12). |
-| `pdrive filestatus [chemin…]` | `chemin: up to date | syncing | unsyncable (raison) | excluded | conflict | unwatched`, une ligne par chemin, alignées comme Dropbox. |
+| `pdrive filestatus [chemin…]` | `chemin: up to date | syncing | unsyncable (raison) | excluded | conflict | unwatched | doesn't exist`, une ligne par chemin, alignées comme Dropbox (`unknown (the daemon did not answer for it)` pour un chemin sans réponse). |
 | `pdrive exclude [list]|add|remove <dossier…>` | § 6.5 ; sorties calquées sur Dropbox (`Excluded:`, `No directories are being excluded.`, `No longer excluded:`), refus sur la sortie d'erreur et code 1. Démon en marche : par le socket ; arrêté : directement sur la base. |
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
@@ -1600,11 +1643,21 @@ Posé au ticket 018 (`crates/pdrive/src/{ipc.rs,cli.rs,daemon/serve.rs}`,
   `SO_PEERCRED` (`rustix::net::sockopt::socket_peercred`) : un autre UID est refusé et journalisé
   (décision pure `ipc::peer_allowed`, testée ; un vrai second utilisateur ne peut pas être créé
   sans `sudo` : le dossier 0700 est la première barrière, le contrôle la seconde). Sans
-  `XDG_RUNTIME_DIR`, le démon synchronise sans socket (avertissement) et la CLI le dit.
+  `XDG_RUNTIME_DIR` absolu, le démon synchronise sans socket (avertissement) et la CLI le dit
+  (`reset` et `exclude` passent alors par la base, comme démon arrêté : son verrou dit si un démon
+  tourne) ; un socket qui ne peut être lié ou servi empêche le démon de démarrer.
 - **Protocole** (`ipc.rs`, `serde`) : `{"request":"status"}`, `filestatus{paths}` (chemins
   absolus, UTF-8), `pause`, `resume{allow_deletions}`, `reset`, `subscribe` ; réponses
   `{"status":{…}}`, `{"files":[…]}`, `{"paused":{already}}`, `{"resumed":{was_paused,
-  deletions_confirmed}}`, `{"reset":{message}}`, `{"error":{message}}`. Lignes bornées à 1 Mio ;
+  deletions_confirmed}}`, `{"reset":{message}}`, `{"error":{message}}`. Les booléens du fil sont
+  des `enum` côté Rust, sérialisés en `true`/`false` : `allow_deletions` est la
+  `DeletionAllowance` du moteur (`Confirmed` ↔ `true`), `already` et `was_paused` un `PauseState`
+  (`Paused` ↔ `true`, aussi l'état de pause de l'instantané). `FileView.state` est un
+  `FileState` en `snake_case` : `up_to_date`, `syncing`, `unsyncable`, `excluded`, `conflict`,
+  `unwatched`, `does_not_exist`, et `unknown`, que seule la CLI écrit (`unknown (the daemon did
+  not answer for it)`, un chemin sans réponse du démon). `{"error":{message}}` porte le texte de
+  l'erreur typée du contrôle (`DaemonResetError`, `ChangeExclusionsError`), rendu par
+  `serve::answer`. Lignes bornées à 1 Mio ;
   délai de lecture 60 s, d'écriture 10 s par connexion ; une requête illisible reçoit une erreur et
   la connexion reste utilisable.
 - **Instantané** (`daemon/serve.rs`, `Snapshot` sous `Mutex` + `Condvar`) : activité, pause,
@@ -1670,9 +1723,11 @@ Posé au ticket 014 :
   déjà configuré ; dossier distant résolu (dossier dont la clé s'ouvre) ; en session importée
   (la seule connexion avant le ticket 020) **seulement `/proton-drive-linux-tests` ou un dossier
   dedans** (sinon usage, rien créé) ; racine locale créée si absente (`create_dir_all`, une
-  racine existante est fusionnée), marqueur `.pdrive/root-id`, identité lue après lui par le même
-  `statx` que le scan (`scan::root_identity`), nom d'hôte (`/proc/sys/kernel/hostname`, `/` et
-  contrôles remplacés, ≤ 64 octets, `linux` à défaut) ; `Settings` enregistrés. Sortie :
+  racine existante est fusionnée), identité lue par le même `statx` que le scan
+  (`scan::root_identity`) **avant** le marqueur `.pdrive/root-id` (un échec de la lecture ne
+  laisse pas de marqueur, qui ferait refuser l'`init` suivant), nom d'hôte
+  (`/proc/sys/kernel/hostname`, `/` et contrôles remplacés, ≤ 64 octets, `linux` à défaut ou
+  s'il est illisible) ; `Settings` enregistrés. Sortie :
   `pdrive will sync <local> with </distant> in Proton Drive.`
 - `pdrive sync --once [--allow-deletions]` (sans `--once` : usage, qui renvoie à `pdrive daemon`) : réglages,
   dossier distant résolu par son chemin **et** comparé au lien enregistré (renommé, déplacé,
@@ -2032,7 +2087,7 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    `OriginalHash`/`CurrentRevisionID`), répond sur la même forme (`Code`, `{Code, Error, Details}`,
    en-tête `Date`, lots en 1001), tient un journal d'événements par volume (pagination `More`,
    `Refresh`, doublons, désordre), et sait injecter des pannes (429 + `Retry-After`, 5xx, délai,
-   coupure après réception d'une écriture, jeton de rafraîchissement déjà consommé, 9001, nœud
+   corps démesuré, coupure après réception d'une écriture, jeton de rafraîchissement déjà consommé, 9001, nœud
    indéchiffrable, retard de lecture après écriture). Chaque règle cite sa source et son niveau de
    certitude (`[V]` code officiel, `[R]` rapporté par des tiers, `[O]` observé par nos essais
    réels, `[S]` supposé, et alors plus strict). Les identifiants du faux serveur ont la forme des
@@ -2069,8 +2124,10 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    `inspect_file` relit un fichier envoyé avec `proton-rpgp` seul (clé AEAD annoncée, PKESK v6,
    signature de la clé de contenu, blocs `SEIPDv2` et leur `EncSignature`, manifeste, xattr, clair).
    Pannes : `Fault::AnswerLate` (traite puis répond après le délai du client : validation perdue),
-   `fault_matching` (n'importe quelle panne sur un motif), `discard_uploaded_content` (garde les
-   condensats, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire). Révisions
+   `fault_matching` (n'importe quelle panne sur un motif), `UploadedContent::Discarded` (garde les
+   condensats et les tailles, pas les octets, ni dans l'arbre ni dans le journal : mesure mémoire ;
+   la taille chiffrée d'une révision est la somme de ses blocs, un bloc renvoyé ne compte qu'une
+   fois). Révisions
    (ticket 008) : états brouillon / active / obsolète (`FakeFile.draft`, `active_revision`,
    `obsolete_revisions`), `POST …/files/{l}/revisions` (`CurrentRevisionID` **exigé** et comparé
    à la révision active, 409/2511 sans `Details` si périmé — constaté au ticket 009 —, **un seul
@@ -2155,6 +2212,38 @@ ensembles fermés ; fonctions pures autant que possible, E/S et journalisation a
 fonctions longues et cohésives plutôt qu'une cascade de petites ; commentaires qui disent pourquoi.
 Code et identifiants en anglais ; documents et messages à Louis en français ; sorties de la CLI en
 anglais, à la Dropbox (un utilisateur de `dropbox` s'y retrouve).
+
+**Exceptions décidées au ticket 025** à « une erreur par fonction » (les seules ; tout autre partage
+est un défaut) :
+
+- **Les ports** (`RemoteDrive`, `LocalFs`, `SessionStore`) : une erreur par méthode du trait,
+  définie au-dessus du trait et rendue par chacun de ses adaptateurs ; c'est ce qui fait d'eux des
+  ports. Leurs variantes portent du texte pour l'affichage là où le type de l'adaptateur ne doit
+  pas traverser le port (`pdrive-proton` hors du moteur, `Box<dyn Error>` du magasin de session
+  défini dans `pdrive`).
+- **Les erreurs d'une couche de transport**, rendues par ses quelques points d'entrée qui font la
+  même opération : `api::SendError` (une requête HTTP, d'API ou de bloc), `session::RequestError`
+  (la même, authentifiée par la session), `RunError` de la CLI (l'écriture sur le terminal, seul
+  échec d'une commande une fois ses propres erreurs affichées).
+- **L'accumulateur de l'orchestrateur** : `Halt` (pourquoi une exécution s'arrête) et `Effecting`
+  (pourquoi un effet n'a pas eu lieu), communs aux étapes d'une exécution parce qu'elles s'arrêtent
+  toutes pour les mêmes raisons et que `attempt` les traite en un seul endroit.
+- **Le faux serveur** : ses aides de route rendent `Result<_, Reply>`, la réponse HTTP elle-même,
+  pas une erreur de la fonction.
+- **Un appel système enveloppé** : une fonction qui ne fait qu'un appel système (`statx_at`,
+  `statx_of`, `open_folder`…) rend son `Errno`, l'erreur même du noyau ; et les méthodes des traits
+  de la bibliothèque standard (`Read`, `Write`) gardent la signature imposée. Dès qu'une fonction
+  enchaîne plusieurs appels, elle a son type, qui dit lequel a échoué.
+
+Ne sont pas des exceptions : une donnée de classement que plusieurs erreurs portent sans qu'aucune
+fonction ne la rende (`secret_store::KeyringFailure` : verrouillé, injoignable, refusé), et une
+issue du domaine rendue comme une valeur (`daemon::ConnectionEnd`, `Waited`, `Next`). Le texte
+d'une erreur n'est produit qu'à la frontière : impression de la CLI (une session expirée dite
+partout de la même façon par `proton_message`), journal et `Reply::Error` du démon.
+
+`./conformity.sh`, lancé par la gate, compte dans le code de production les `Result<…, String>`, les
+`.unwrap()`/`.expect(` non couverts par un `#[expect(…, reason = …)]` et les fonctions publiques qui
+prennent un `bool` : tous à zéro depuis le ticket 025, la gate échoue au premier.
 
 ---
 

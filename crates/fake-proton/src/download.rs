@@ -195,8 +195,8 @@ pub(crate) fn revision(
             "ID": found_id,
             "ClientUID": client_uid,
             "CreateTime": link.create_time,
-            // [V] the encrypted size.
-            "Size": file.total_encrypted_size,
+            // [V] the encrypted size, that of this revision's blocks.
+            "Size": found_blocks.iter().map(|block| block.size).sum::<u64>(),
             "State": state,
             "ManifestSignature": manifest_signature,
             "SignatureEmail": signer,
@@ -238,12 +238,8 @@ pub(crate) fn revisions(drive: &FakeDrive, link_id: &str) -> Reply {
     let Some(file) = link.file.as_ref() else {
         return not_exists();
     };
-    let encrypted_size = |blocks: &[crate::drive::FakeBlock]| -> u64 {
-        blocks
-            .iter()
-            .map(|block| u64::try_from(block.data.len()).unwrap_or(u64::MAX))
-            .sum()
-    };
+    let encrypted_size =
+        |blocks: &[crate::drive::FakeBlock]| -> u64 { blocks.iter().map(|block| block.size).sum() };
     let committed = file
         .obsolete_revisions
         .iter()
@@ -300,7 +296,9 @@ pub(crate) fn revisions(drive: &FakeDrive, link_id: &str) -> Reply {
 
 /// [V] `GET {BareURL}` with `pm-storage-token`: the raw encrypted block
 /// (`apiService.ts:215-221`). [V] An expired or unknown token is HTTP 404
-/// (`fileDownloader.ts:331-339`).
+/// (`fileDownloader.ts:331-339`). A token serves the block of the revision it was issued for,
+/// whichever state that revision is in now: [`revision`] issues tokens for obsolete and draft
+/// revisions too, and a revision that becomes obsolete during a download is still readable.
 pub(crate) fn storage(
     drive: Option<&FakeDrive>,
     tokens: &HashMap<String, IssuedToken>,
@@ -314,19 +312,27 @@ pub(crate) fn storage(
         return expired();
     }
     let block = drive.and_then(|drive| {
-        drive
+        let file = drive
             .links
             .iter()
             .find(|link| link.link_id == issued.link_id)
-            .and_then(|link| link.file.as_ref())
-            .and_then(|file| file.active_revision.as_ref())
-            .filter(|revision| revision.revision_id == issued.revision_id)
-            .and_then(|revision| {
-                revision
-                    .blocks
-                    .iter()
-                    .find(|block| block.index == issued.index)
-            })
+            .and_then(|link| link.file.as_ref())?;
+        let committed = file
+            .active_revision
+            .iter()
+            .chain(&file.obsolete_revisions)
+            .find(|revision| revision.revision_id == issued.revision_id)
+            .map(|revision| &revision.blocks);
+        let draft = || {
+            file.draft
+                .as_ref()
+                .filter(|draft| draft.revision_id == issued.revision_id)
+                .map(|draft| &draft.blocks)
+        };
+        committed
+            .or_else(draft)?
+            .iter()
+            .find(|block| block.index == issued.index)
     });
     match block {
         Some(block) => Reply::bytes(block.data.to_vec()),

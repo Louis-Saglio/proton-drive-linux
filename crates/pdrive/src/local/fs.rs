@@ -22,14 +22,14 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use super::scan::{self, Facts, HashPolicy, ListingFailure, LocalScan, ScanError};
+use super::scan::{self, Facts, HashPolicy, LocalScan, Mount, ScanError};
 use super::trash::{LocateTrashError, PutError, XdgTrash};
 use super::{
     CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
     MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
-    RenameToConflictCopyError, ReplaceError, Replaced, SWAP_PREFIX, SnapshotEntry, StuckLeftover,
-    TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed, TrashedLeftover, Unreachable,
-    is_reserved, swapped_name,
+    RESERVED_ROOT_C_NAME, RenameToConflictCopyError, ReplaceError, Replaced, SWAP_PREFIX,
+    SnapshotEntry, StuckLeftover, TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed,
+    TrashedLeftover, is_reserved, swapped_name,
 };
 
 /// Attempts at a free conflict-copy name when names keep appearing meanwhile.
@@ -119,13 +119,13 @@ fn io_error(error: Errno) -> std::io::Error {
     error.into()
 }
 
-/// A name as the kernel takes it. Names hold no NUL ([`NodeName`]'s invariant).
-fn c_name(name: &NodeName) -> Result<CString, Unreachable> {
-    CString::new(name.as_str()).map_err(|_| {
-        Unreachable::Io(std::io::Error::other(
-            "a name holds a NUL character, which NodeName rules out",
-        ))
-    })
+/// A name as the kernel takes it.
+#[expect(
+    clippy::expect_used,
+    reason = "a NodeName holds no NUL character: NodeName::new, its only constructor, refuses one"
+)]
+fn c_name(name: &NodeName) -> CString {
+    CString::new(name.as_str()).expect("a NodeName holds no NUL")
 }
 
 fn statx_facts(folder: &OwnedFd, name: &CStr) -> Result<Option<Facts>, Errno> {
@@ -136,23 +136,40 @@ fn statx_facts(folder: &OwnedFd, name: &CStr) -> Result<Option<Facts>, Errno> {
     }
 }
 
-/// Sixteen random hexadecimal digits, for the names of temporary files.
-fn random_hex() -> Result<String, std::io::Error> {
+/// Sixteen random hexadecimal digits, for the names of temporary files: only `0-9a-f`.
+struct RandomHex(String);
+
+fn random_hex() -> Result<RandomHex, getrandom::Error> {
     let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
-    Ok(random
-        .iter()
-        .fold(String::with_capacity(16), |mut text, byte| {
+    getrandom::fill(&mut random)?;
+    Ok(RandomHex(random.iter().fold(
+        String::with_capacity(16),
+        |mut text, byte| {
             use std::fmt::Write as _;
             // Writing to a `String` cannot fail.
             let _ = write!(text, "{byte:02x}");
             text
-        }))
+        },
+    )))
+}
+
+/// `part-<random>`.
+#[expect(
+    clippy::expect_used,
+    reason = "the prefix is ASCII letters and `-`, a RandomHex hexadecimal digits: no NUL"
+)]
+fn partial_name(random: &RandomHex) -> CString {
+    CString::new(format!("{PARTIAL_PREFIX}{}", random.0)).expect("no NUL in a partial name")
 }
 
 /// `swap-<random>-<name>`, within 255 bytes.
-fn swap_name(random: &str, target: &NodeName) -> Result<CString, Unreachable> {
-    let prefix = format!("{SWAP_PREFIX}{random}-");
+#[expect(
+    clippy::expect_used,
+    reason = "the prefix is ASCII letters and `-`, a RandomHex hexadecimal digits, and a \
+              NodeName (a prefix of which is taken) holds no NUL: no NUL"
+)]
+fn swap_name(random: &RandomHex, target: &NodeName) -> CString {
+    let prefix = format!("{SWAP_PREFIX}{}-", random.0);
     let budget = 255_usize.saturating_sub(prefix.len());
     let name = target.as_str();
     let end = (0..=budget.min(name.len()))
@@ -160,8 +177,12 @@ fn swap_name(random: &str, target: &NodeName) -> Result<CString, Unreachable> {
         .find(|&index| name.is_char_boundary(index))
         .unwrap_or(0);
     CString::new(format!("{prefix}{}", name.get(..end).unwrap_or("")))
-        .map_err(|_| Unreachable::Io(std::io::Error::other("a swap name holds a NUL character")))
+        .expect("no NUL in a swap name")
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct LocatedError(#[from] LocateTrashError);
 
 /// The trash, located at its first need. A free function over the fields, so that the
 /// descriptors of `DiskFs` stay usable while the trash is borrowed.
@@ -170,12 +191,62 @@ fn located<'t>(
     canonical_root: &Path,
     device: u64,
     data_home: &Path,
-) -> Result<&'t XdgTrash, LocateTrashError> {
+) -> Result<&'t XdgTrash, LocatedError> {
     let trash = match slot.take() {
         Some(trash) => trash,
         None => XdgTrash::locate(canonical_root, device, data_home)?,
     };
     Ok(slot.insert(trash))
+}
+
+/// Why a path cannot be reached from the root.
+#[derive(Debug)]
+enum OpenParentError {
+    /// The path is in `.pdrive/`, pdrive's own folder: never the object of an action.
+    Reserved,
+    /// A folder on the way is missing, a link, not a folder, or on another file system.
+    ParentChanged,
+    Io(Errno),
+}
+
+impl DiskFs {
+    /// The folder holding the last component of `path`, walked from the root without following
+    /// a link nor leaving the root's file system; and that component.
+    fn open_parent<'p>(
+        &self,
+        path: &'p LocalPath,
+    ) -> Result<(OwnedFd, &'p NodeName, CString), OpenParentError> {
+        if is_reserved(path) {
+            return Err(OpenParentError::Reserved);
+        }
+        let Some((name, folders)) = path.components().split_last() else {
+            return Err(OpenParentError::ParentChanged);
+        };
+        let mut folder = openat(
+            &self.root,
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(OpenParentError::Io)?;
+        for component in folders {
+            folder = match scan::open_folder(&folder, &c_name(component)) {
+                Ok(next) => next,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
+                    return Err(OpenParentError::ParentChanged);
+                }
+                Err(error) => return Err(OpenParentError::Io(error)),
+            };
+            let facts = scan::statx_of(&folder).map_err(OpenParentError::Io)?;
+            let same_file_system = scan::facts(&facts).is_some_and(|facts| {
+                facts.identity.device == self.root_identity.device && facts.mount == Mount::Inside
+            });
+            if !same_file_system {
+                return Err(OpenParentError::ParentChanged);
+            }
+        }
+        Ok((folder, name, c_name(name)))
+    }
 }
 
 /// How a precondition on a node held.
@@ -223,17 +294,16 @@ impl DiskFs {
             .ok_or_else(|| root_error(std::io::Error::other("the kernel did not describe it")))?;
         let canonical_root = std::fs::canonicalize(root).map_err(root_error)?;
 
-        let reserved = CString::new(RESERVED_ROOT_NAME)
-            .map_err(|_| temporaries_error(std::io::Error::other("NUL in `.pdrive`")))?;
+        let reserved = RESERVED_ROOT_C_NAME;
         let temporary = CString::new(TEMPORARY_FOLDER)
             .map_err(|_| temporaries_error(std::io::Error::other("NUL in `tmp`")))?;
         let mut created = false;
-        match mkdirat(&root_folder, &reserved, Mode::from_raw_mode(0o700)) {
+        match mkdirat(&root_folder, reserved, Mode::from_raw_mode(0o700)) {
             Ok(()) => created = true,
             Err(Errno::EXIST) => {}
             Err(error) => return Err(temporaries_error(error.into())),
         }
-        let pdrive = scan::open_folder(&root_folder, &reserved)
+        let pdrive = scan::open_folder(&root_folder, reserved)
             .map_err(|error| temporaries_error(error.into()))?;
         match mkdirat(&pdrive, &temporary, Mode::from_raw_mode(0o700)) {
             Ok(()) => created = true,
@@ -245,12 +315,13 @@ impl DiskFs {
         // Downloads are readable by this user only until they are published.
         fchmod(&temporaries, Mode::from_raw_mode(0o700))
             .map_err(|error| temporaries_error(error.into()))?;
-        let temporaries_facts = scan::statx_of(&temporaries)
-            .ok()
-            .and_then(|stat| scan::facts(&stat))
-            .ok_or_else(|| temporaries_error(std::io::Error::other("cannot examine it")))?;
+        let temporaries_stat =
+            scan::statx_of(&temporaries).map_err(|error| temporaries_error(error.into()))?;
+        let temporaries_facts = scan::facts(&temporaries_stat).ok_or_else(|| {
+            temporaries_error(std::io::Error::other("the kernel did not describe it"))
+        })?;
         if temporaries_facts.identity.device != root_facts.identity.device
-            || temporaries_facts.mount_root
+            || temporaries_facts.mount == Mount::Root
         {
             return Err(temporaries_error(std::io::Error::other(
                 "it is on another file system than the folder",
@@ -272,51 +343,9 @@ impl DiskFs {
         })
     }
 
-    /// The folder holding the last component of `path`, walked from the root without following
-    /// a link nor leaving the root's file system; and that component.
-    fn open_parent<'p>(
-        &self,
-        path: &'p LocalPath,
-    ) -> Result<(OwnedFd, &'p NodeName, CString), Unreachable> {
-        if is_reserved(path) {
-            return Err(Unreachable::Reserved);
-        }
-        let Some((name, folders)) = path.components().split_last() else {
-            return Err(Unreachable::ParentChanged);
-        };
-        let mut folder = openat(
-            &self.root,
-            c".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| Unreachable::Io(error.into()))?;
-        for component in folders {
-            folder = match scan::open_folder(&folder, &c_name(component)?) {
-                Ok(next) => next,
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
-                    return Err(Unreachable::ParentChanged);
-                }
-                Err(error) => return Err(Unreachable::Io(error.into())),
-            };
-            let facts = scan::statx_of(&folder).map_err(|error| Unreachable::Io(error.into()))?;
-            let same_file_system = scan::facts(&facts).is_some_and(|facts| {
-                facts.identity.device == self.root_identity.device && !facts.mount_root
-            });
-            if !same_file_system {
-                return Err(Unreachable::ParentChanged);
-            }
-        }
-        Ok((folder, name, c_name(name)?))
-    }
-
     /// Whether `name` in `folder` is still what `expected` describes.
-    fn check(
-        folder: &OwnedFd,
-        name: &CStr,
-        expected: &LocalExpectation,
-    ) -> Result<Checked, Unreachable> {
-        match statx_facts(folder, name).map_err(|error| Unreachable::Io(error.into()))? {
+    fn check(folder: &OwnedFd, name: &CStr, expected: &LocalExpectation) -> Result<Checked, Errno> {
+        match statx_facts(folder, name)? {
             Some(facts) if matches_expectation(&facts, expected) => Ok(Checked::Holds),
             _ => Ok(Checked::Differs),
         }
@@ -345,9 +374,9 @@ impl DiskFs {
         prefix: &[NodeName],
         into: &mut BTreeMap<Vec<NodeName>, SnapshotEntry>,
     ) -> Option<()> {
-        let children = match scan::list_folder(folder) {
-            Ok((children, _)) => children,
-            Err(ListingFailure::Changed | ListingFailure::Unreadable(_)) => return None,
+        // Changed while read, or unreadable: either way, not what a snapshot can be compared to.
+        let Ok((children, _)) = scan::list_folder(folder) else {
+            return None;
         };
         for child in children {
             let name = std::str::from_utf8(child.name.to_bytes()).ok()?;
@@ -355,7 +384,7 @@ impl DiskFs {
             path.push(NodeName::new(name.to_owned()).ok()?);
             let facts = child.facts;
             let same_file_system =
-                facts.identity.device == self.root_identity.device && !facts.mount_root;
+                facts.identity.device == self.root_identity.device && facts.mount == Mount::Inside;
             let entry = match facts.file_type {
                 FileType::Directory if same_file_system => {
                     let below = scan::open_folder(folder, &child.name).ok()?;
@@ -387,12 +416,22 @@ impl DiskFs {
         let mut found = BTreeMap::new();
         self.observe_folder(&folder, &[], &mut found).is_some() && &found == snapshot.entries()
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+enum NamesInError {
+    #[error("cannot list the folder: {0}")]
+    Open(#[source] Errno),
+    #[error("cannot read the folder's entries: {0}")]
+    Read(#[source] Errno),
+}
+
+impl DiskFs {
     /// The names a folder holds, as conflict-copy names are compared with.
-    fn names_in(folder: &OwnedFd) -> Result<HashSet<NodeName>, Errno> {
+    fn names_in(folder: &OwnedFd) -> Result<HashSet<NodeName>, NamesInError> {
         let mut names = HashSet::new();
-        for entry in Dir::read_from(folder)? {
-            let entry = entry?;
+        for entry in Dir::read_from(folder).map_err(NamesInError::Open)? {
+            let entry = entry.map_err(NamesInError::Read)?;
             // A name that is not UTF-8 never equals a candidate, which is.
             if let Ok(name) = std::str::from_utf8(entry.file_name().to_bytes())
                 && let Ok(name) = NodeName::new(name.to_owned())
@@ -402,7 +441,18 @@ impl DiskFs {
         }
         Ok(names)
     }
+}
 
+/// Why [`DiskFs::rename_checked`] did not rename.
+enum RenameFailure {
+    SourceChanged,
+    Taken,
+    Reserved,
+    ParentChanged,
+    Io(Errno),
+}
+
+impl DiskFs {
     /// Renames `from` (still as expected) to the free name `to`, durably. The shared core of
     /// moves and conflict copies.
     fn rename_checked(
@@ -411,9 +461,14 @@ impl DiskFs {
         to: &LocalPath,
         expected: &LocalExpectation,
     ) -> Result<(), RenameFailure> {
-        let (from_folder, _, from_name) = self.open_parent(from).map_err(RenameFailure::Path)?;
-        let (to_folder, _, to_name) = self.open_parent(to).map_err(RenameFailure::Path)?;
-        match Self::check(&from_folder, &from_name, expected).map_err(RenameFailure::Path)? {
+        let unreachable = |error: OpenParentError| match error {
+            OpenParentError::Reserved => RenameFailure::Reserved,
+            OpenParentError::ParentChanged => RenameFailure::ParentChanged,
+            OpenParentError::Io(error) => RenameFailure::Io(error),
+        };
+        let (from_folder, _, from_name) = self.open_parent(from).map_err(unreachable)?;
+        let (to_folder, _, to_name) = self.open_parent(to).map_err(unreachable)?;
+        match Self::check(&from_folder, &from_name, expected).map_err(RenameFailure::Io)? {
             Checked::Holds => {}
             Checked::Differs => return Err(RenameFailure::SourceChanged),
         }
@@ -427,19 +482,12 @@ impl DiskFs {
             Ok(()) => {}
             Err(Errno::EXIST) => return Err(RenameFailure::Taken),
             Err(Errno::NOENT) => return Err(RenameFailure::SourceChanged),
-            Err(error) => return Err(RenameFailure::Path(Unreachable::Io(error.into()))),
+            Err(error) => return Err(RenameFailure::Io(error)),
         }
         fsync(&to_folder)
             .and_then(|()| fsync(&from_folder))
-            .map_err(|error| RenameFailure::Path(Unreachable::Io(error.into())))
+            .map_err(RenameFailure::Io)
     }
-}
-
-/// Why [`DiskFs::rename_checked`] did not rename.
-enum RenameFailure {
-    SourceChanged,
-    Taken,
-    Path(Unreachable),
 }
 
 impl LocalFs for DiskFs {
@@ -461,11 +509,11 @@ impl LocalFs for DiskFs {
         };
         let (folder, _, name) = match self.open_parent(path) {
             Ok(parent) => parent,
-            Err(Unreachable::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(OpenParentError::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
+            Err(OpenParentError::ParentChanged) => {
                 return Err(OpenSourceError::ParentChanged(path.clone()));
             }
-            Err(Unreachable::Io(source)) => return Err(io(source)),
+            Err(OpenParentError::Io(error)) => return Err(io(error.into())),
         };
         // `O_NONBLOCK`: a FIFO put at this name meanwhile must not block the read forever.
         let descriptor = match openat(
@@ -496,9 +544,9 @@ impl LocalFs for DiskFs {
     fn create_temp(&mut self) -> Result<DiskTemp, CreateTempError> {
         // A collision of 64 random bits is not expected; a few attempts cover it anyway.
         for _ in 0..4 {
-            let random = random_hex().map_err(CreateTempError::Io)?;
-            let name = CString::new(format!("{PARTIAL_PREFIX}{random}"))
-                .map_err(|_| CreateTempError::Io(std::io::Error::other("NUL in a name")))?;
+            let random =
+                random_hex().map_err(|error| CreateTempError::Io(std::io::Error::other(error)))?;
+            let name = partial_name(&random);
             match openat(
                 &self.temporaries,
                 &name,
@@ -555,9 +603,11 @@ impl LocalFs for DiskFs {
             Err(unreachable) => {
                 self.discard_temp(temp);
                 return Err(match unreachable {
-                    Unreachable::Reserved => PublishNewError::Reserved(target.clone()),
-                    Unreachable::ParentChanged => PublishNewError::ParentChanged(target.clone()),
-                    Unreachable::Io(source) => io(source),
+                    OpenParentError::Reserved => PublishNewError::Reserved(target.clone()),
+                    OpenParentError::ParentChanged => {
+                        PublishNewError::ParentChanged(target.clone())
+                    }
+                    OpenParentError::Io(error) => io(error.into()),
                 });
             }
         };
@@ -594,10 +644,12 @@ impl LocalFs for DiskFs {
         };
         let written = temp.file.sync_all().map_err(&io).and_then(|()| {
             scan::statx_of(&temp.file)
-                .ok()
-                .and_then(|stat| scan::facts(&stat))
-                .and_then(|facts| facts.file_state())
-                .ok_or_else(|| io(std::io::Error::other("cannot examine the download")))
+                .map_err(|error| io(error.into()))
+                .and_then(|stat| {
+                    scan::facts(&stat)
+                        .and_then(|facts| facts.file_state())
+                        .ok_or_else(|| io(std::io::Error::other("cannot examine the download")))
+                })
         });
         let state = match written {
             Ok(state) => state,
@@ -611,9 +663,9 @@ impl LocalFs for DiskFs {
             Err(unreachable) => {
                 self.discard_temp(temp);
                 return Err(match unreachable {
-                    Unreachable::Reserved => ReplaceError::Reserved(target.clone()),
-                    Unreachable::ParentChanged => ReplaceError::ParentChanged(target.clone()),
-                    Unreachable::Io(source) => io(source),
+                    OpenParentError::Reserved => ReplaceError::Reserved(target.clone()),
+                    OpenParentError::ParentChanged => ReplaceError::ParentChanged(target.clone()),
+                    OpenParentError::Io(error) => io(error.into()),
                 });
             }
         };
@@ -632,18 +684,11 @@ impl LocalFs for DiskFs {
         }
         // Renamed first, so that after a crash a version that left by the exchange is never
         // taken for a partial download (`swap-` goes to the trash, `part-` is removed).
-        let swap = match random_hex()
-            .map_err(Unreachable::Io)
-            .and_then(|random| swap_name(&random, target_name))
-        {
-            Ok(swap) => swap,
-            Err(Unreachable::Io(source)) => {
+        let swap = match random_hex() {
+            Ok(random) => swap_name(&random, target_name),
+            Err(error) => {
                 self.discard_temp(temp);
-                return Err(io(source));
-            }
-            Err(Unreachable::Reserved | Unreachable::ParentChanged) => {
-                self.discard_temp(temp);
-                return Err(ReplaceError::TargetChanged(target.clone()));
+                return Err(io(std::io::Error::other(error)));
             }
         };
         if let Err(error) = renameat_with(
@@ -689,7 +734,9 @@ impl LocalFs for DiskFs {
         if unchanged {
             let previous = match self.remove_temporary(&swap) {
                 Ok(()) => PreviousVersion::Removed,
-                Err(_) => PreviousVersion::LeftInTemporaries,
+                Err(error) => PreviousVersion::LeftInTemporaries {
+                    reason: format!("it could not be removed: {}", io_error(error)),
+                },
             };
             return Ok(Replaced { state, previous });
         }
@@ -698,14 +745,13 @@ impl LocalFs for DiskFs {
             Some(FileType::Directory) => NodeKind::Folder,
             _ => NodeKind::File,
         };
+        // Names unread are not known taken: the rename below never replaces, and moves on.
         let mut taken = Self::names_in(&folder).unwrap_or_default();
         for _ in 0..CONFLICT_NAME_ATTEMPTS {
             let Some(copy_name) = conflict_copy_name(target_name, kind, label, &taken) else {
                 break;
             };
-            let Ok(copy_c) = c_name(&copy_name) else {
-                break;
-            };
+            let copy_c = c_name(&copy_name);
             match renameat_with(
                 &self.temporaries,
                 &swap,
@@ -740,27 +786,28 @@ impl LocalFs for DiskFs {
         }
         // No conflict copy: the XDG trash, or else `.pdrive/tmp/` until the next startup.
         let original = self.original(target);
-        let previous = located(
+        let previous = match located(
             &mut self.trash,
             &self.canonical_root,
             self.root_identity.device,
             &self.data_home,
-        )
-        .ok()
-        .and_then(|trash| {
-            trash
-                .put(
-                    &self.temporaries,
-                    &swap,
-                    &original,
-                    target_name.as_str(),
-                    label.time,
-                )
-                .ok()
-        })
-        .map_or(PreviousVersion::LeftInTemporaries, |trashed_as| {
-            PreviousVersion::Trashed(Trashed { trashed_as })
-        });
+        ) {
+            Err(error) => PreviousVersion::LeftInTemporaries {
+                reason: error.to_string(),
+            },
+            Ok(trash) => match trash.put(
+                &self.temporaries,
+                &swap,
+                &original,
+                target_name.as_str(),
+                label.time,
+            ) {
+                Ok(trashed_as) => PreviousVersion::Trashed(Trashed { trashed_as }),
+                Err(error) => PreviousVersion::LeftInTemporaries {
+                    reason: error.to_string(),
+                },
+            },
+        };
         Ok(Replaced { state, previous })
     }
 
@@ -776,15 +823,13 @@ impl LocalFs for DiskFs {
                     RenameToConflictCopyError::SourceChanged(from.clone())
                 }
                 RenameFailure::Taken => RenameToConflictCopyError::Taken(to.clone()),
-                RenameFailure::Path(Unreachable::Reserved) => {
-                    RenameToConflictCopyError::Reserved(from.clone())
-                }
-                RenameFailure::Path(Unreachable::ParentChanged) => {
+                RenameFailure::Reserved => RenameToConflictCopyError::Reserved(from.clone()),
+                RenameFailure::ParentChanged => {
                     RenameToConflictCopyError::ParentChanged(to.clone())
                 }
-                RenameFailure::Path(Unreachable::Io(source)) => RenameToConflictCopyError::Io {
+                RenameFailure::Io(error) => RenameToConflictCopyError::Io {
                     path: from.clone(),
-                    source,
+                    source: error.into(),
                 },
             })
     }
@@ -797,9 +842,9 @@ impl LocalFs for DiskFs {
         let (folder, _, name) =
             self.open_parent(path)
                 .map_err(|unreachable| match unreachable {
-                    Unreachable::Reserved => CreateDirError::Reserved(path.clone()),
-                    Unreachable::ParentChanged => CreateDirError::ParentChanged(path.clone()),
-                    Unreachable::Io(source) => io(source),
+                    OpenParentError::Reserved => CreateDirError::Reserved(path.clone()),
+                    OpenParentError::ParentChanged => CreateDirError::ParentChanged(path.clone()),
+                    OpenParentError::Io(error) => io(error.into()),
                 })?;
         match mkdirat(&folder, &name, Mode::from_raw_mode(0o777)) {
             Ok(()) => {}
@@ -808,9 +853,8 @@ impl LocalFs for DiskFs {
         }
         fsync(&folder).map_err(|error| io(error.into()))?;
         let created = scan::open_folder(&folder, &name).map_err(|error| io(error.into()))?;
-        scan::statx_of(&created)
-            .ok()
-            .and_then(|stat| scan::facts(&stat))
+        let stat = scan::statx_of(&created).map_err(|error| io(error.into()))?;
+        scan::facts(&stat)
             .map(|facts| facts.identity)
             .ok_or_else(|| io(std::io::Error::other("cannot examine the new folder")))
     }
@@ -825,13 +869,11 @@ impl LocalFs for DiskFs {
             .map_err(|failure| match failure {
                 RenameFailure::SourceChanged => MoveError::SourceChanged(from.clone()),
                 RenameFailure::Taken => MoveError::Taken(to.clone()),
-                RenameFailure::Path(Unreachable::Reserved) => MoveError::Reserved(from.clone()),
-                RenameFailure::Path(Unreachable::ParentChanged) => {
-                    MoveError::ParentChanged(to.clone())
-                }
-                RenameFailure::Path(Unreachable::Io(source)) => MoveError::Io {
+                RenameFailure::Reserved => MoveError::Reserved(from.clone()),
+                RenameFailure::ParentChanged => MoveError::ParentChanged(to.clone()),
+                RenameFailure::Io(error) => MoveError::Io {
                     path: from.clone(),
-                    source,
+                    source: error.into(),
                 },
             })
     }
@@ -849,9 +891,9 @@ impl LocalFs for DiskFs {
         let (folder, node_name, name) =
             self.open_parent(path)
                 .map_err(|unreachable| match unreachable {
-                    Unreachable::Reserved => TrashError::Reserved(path.clone()),
-                    Unreachable::ParentChanged => TrashError::ParentChanged(path.clone()),
-                    Unreachable::Io(source) => io(source),
+                    OpenParentError::Reserved => TrashError::Reserved(path.clone()),
+                    OpenParentError::ParentChanged => TrashError::ParentChanged(path.clone()),
+                    OpenParentError::Io(error) => io(error.into()),
                 })?;
         let holds = match expected {
             TrashExpectation::File(state) => matches!(
@@ -926,6 +968,7 @@ impl LocalFs for DiskFs {
             }
             let trash_name = swapped_name(&text).unwrap_or(&text).to_owned();
             let original = temporaries_path.join(OsStr::from_bytes(name.to_bytes()));
+            // As text: the reason crosses the port (`StuckLeftover`), the adapter's types do not.
             let put = located(
                 &mut self.trash,
                 &self.canonical_root,

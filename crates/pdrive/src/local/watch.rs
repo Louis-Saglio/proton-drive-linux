@@ -17,6 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pdrive_engine::RESERVED_ROOT_NAME;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
@@ -46,7 +47,7 @@ pub enum Coverage {
     /// The root itself is not watched (missing, unmounted, replaced): tried again every second.
     RootUnwatched,
     /// inotify cannot be used at all.
-    Unavailable(String),
+    Unavailable(Errno),
 }
 
 /// What the watcher asks of the kernel for each folder (ARCHITECTURE § 7.1).
@@ -62,9 +63,6 @@ const EVENTS: WatchFlags = WatchFlags::CREATE
     // A folder replaced by a link between its listing and its watch is not followed.
     .union(WatchFlags::DONT_FOLLOW)
     .union(WatchFlags::ONLYDIR);
-
-/// The root's `.pdrive/` (marker, temporary files) is pdrive's own: not watched.
-const RESERVED: &str = ".pdrive";
 
 /// How long the watcher waits for events before it looks at the root again, when lost.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -134,7 +132,8 @@ impl Watches {
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if folder.as_os_str().is_empty() && name == OsStr::new(RESERVED) {
+                // The root's `.pdrive/` (marker, temporary files) is pdrive's own: not watched.
+                if folder.as_os_str().is_empty() && name == OsStr::new(RESERVED_ROOT_NAME) {
                     continue;
                 }
                 let path = folder.join(&name);
@@ -316,9 +315,7 @@ pub fn spawn(
             let inotify = match inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK) {
                 Ok(inotify) => inotify,
                 Err(error) => {
-                    send(WatchSignal::Coverage(Coverage::Unavailable(
-                        error.to_string(),
-                    )));
+                    send(WatchSignal::Coverage(Coverage::Unavailable(error)));
                     return;
                 }
             };
@@ -348,9 +345,7 @@ pub fn spawn(
                         Ok(ready) => ready,
                         Err(Errno::INTR) => 0,
                         Err(error) => {
-                            send(WatchSignal::Coverage(Coverage::Unavailable(
-                                error.to_string(),
-                            )));
+                            send(WatchSignal::Coverage(Coverage::Unavailable(error)));
                             return;
                         }
                     }
@@ -361,9 +356,7 @@ pub fn spawn(
                     match read_events(&watches.inotify, &mut buffer) {
                         Ok(events) => (changed, lost) = watches.digest(events),
                         Err(error) => {
-                            send(WatchSignal::Coverage(Coverage::Unavailable(
-                                error.to_string(),
-                            )));
+                            send(WatchSignal::Coverage(Coverage::Unavailable(error)));
                             return;
                         }
                     }

@@ -31,6 +31,9 @@ sha2 = "0.10"
 # attributes declare. Same versions as already in the tree.
 base64 = "0.22"
 sha1 = "0.10"
+# One error type per fallible function without writing `Display` and `Error` by hand. Same
+# version as pdrive-proton's: nothing new to compile.
+thiserror = "2"
 
 [lints]
 workspace = true

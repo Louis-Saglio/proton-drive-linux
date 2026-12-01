@@ -849,6 +849,40 @@ fn a_refusal_is_an_error_and_a_server_in_trouble_is_offline() {
     assert!(status.success(), "{log}");
 }
 
+/// A write Proton does not answer (5xx) is `Offline`, not `Error`, like a read; it is done once
+/// Proton answers again, once, without waiting for a retry delay.
+#[test]
+fn a_write_proton_does_not_answer_is_offline_and_done_once_it_answers() {
+    let world = World::new();
+    let trouble = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&trouble);
+    world.fake.fail_matching(
+        move |request| {
+            gate.load(Ordering::SeqCst)
+                && request.method == "POST"
+                && request.path.ends_with("/folders")
+        },
+        500,
+    );
+    let daemon = world.daemon(FAST, &[]);
+    daemon.wait_for("Status: Up to date", 1);
+    trouble.store(true, Ordering::SeqCst);
+    world.write("made-here/f.txt", b"f");
+    daemon.wait_for("Status: Offline", 1);
+    assert_eq!(daemon.count("Status: Error"), 0, "{}", daemon.log());
+    trouble.store(false, Ordering::SeqCst);
+    assert!(
+        eventually(PATIENCE, || world.remote_has("made-here/f.txt", b"f")),
+        "{}",
+        daemon.log()
+    );
+    daemon.wait_for("Status: Up to date", 2);
+    assert_eq!(world.remote_tree(), world.local_tree());
+    assert_eq!(daemon.count("Status: Error"), 0, "{}", daemon.log());
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+}
+
 #[test]
 fn sigterm_during_an_upload_then_a_restart_converges_without_duplicates() {
     let world = World::new();
@@ -856,14 +890,17 @@ fn sigterm_during_an_upload_then_a_restart_converges_without_duplicates() {
     let big = content(2 * BLOCK_SIZE + 1000, 7);
     let slow = Arc::new(AtomicBool::new(true));
     let gate = Arc::clone(&slow);
-    world.fake.fault_matching(
-        move |request| {
-            gate.load(Ordering::SeqCst)
-                && request.method == "POST"
-                && request.path.starts_with("storage/uploads")
-        },
-        Fault::Delay(Duration::from_millis(1500)),
-    );
+    world
+        .fake
+        .fault_matching(
+            move |request| {
+                gate.load(Ordering::SeqCst)
+                    && request.method == "POST"
+                    && request.path.starts_with("storage/uploads")
+            },
+            Fault::Delay(Duration::from_millis(1500)),
+        )
+        .unwrap();
     let daemon = world.daemon(
         "poll_ms=300,settle_ms=300,settle_limit_ms=1500,stop_grace_ms=500",
         &[],
@@ -986,6 +1023,71 @@ fn without_its_session_it_waits_and_signs_in_once_the_session_is_there() {
     );
     let (status, log) = daemon.terminate();
     assert!(status.success(), "{log}");
+}
+
+/// Two entries named like the test folder: only the user can sort that out. `Needs attention`,
+/// looked at again later; not an outage (`Offline`, polled with a backoff), and its reason
+/// without an `Error: ` before it.
+#[test]
+fn two_test_folders_need_attention_and_are_not_an_outage() {
+    let world = World::new();
+    world
+        .fake
+        .change_drive(|drive| {
+            let root = drive.root_link_id.clone();
+            let mut twin = drive
+                .links
+                .iter()
+                .find(|link| link.parent_link_id.as_deref() == Some(root.as_str()))
+                .cloned()
+                .unwrap();
+            twin.link_id = "twin-of-the-test-folder".to_owned();
+            drive.links.push(twin);
+        })
+        .unwrap();
+    let daemon = world.daemon(FAST, &[]);
+    daemon.wait_for(
+        "Status: Needs attention: several entries are named /proton-drive-linux-tests; pdrive \
+         will not choose",
+        1,
+    );
+    assert_eq!(daemon.count("Status: Offline"), 0, "{}", daemon.log());
+    assert_eq!(daemon.count("Error: "), 0, "{}", daemon.log());
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+}
+
+/// A stop asked while a refreshed session waits to be saved (here: its folder cannot be written)
+/// is not lost in that wait: the daemon stops at once, says so and removes its socket, instead
+/// of sleeping on until the grace period kills it.
+#[test]
+fn a_stop_while_the_session_waits_to_be_saved_stops_at_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let world = World::new();
+    let folder = world.session.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    world.fake.expire_access_tokens();
+    let runtime = world.home.path().join("runtime");
+    let daemon = world.daemon(
+        "poll_ms=300,settle_ms=300,attention_retry_ms=60000,stop_grace_ms=20000",
+        &[("XDG_RUNTIME_DIR", runtime.as_os_str())],
+    );
+    daemon.wait_for("the refreshed session cannot be saved", 1);
+    let socket = runtime.join("pdrive/control.sock");
+    assert!(socket.exists(), "{}", daemon.log());
+
+    let asked = Instant::now();
+    let (status, log) = daemon.terminate();
+    let took = asked.elapsed();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(status.success(), "{log}");
+    assert!(took < Duration::from_secs(10), "{took:?}\n{log}");
+    assert!(log.contains("<6>Stopped"), "{log}");
+    assert!(!log.contains("Stopping now"), "{log}");
+    assert!(!socket.exists(), "{log}");
+    world.assert_no_secret(&log);
 }
 
 #[test]

@@ -903,6 +903,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
  "tiny_http",
 ]
 

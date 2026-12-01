@@ -250,6 +250,10 @@ pub(crate) fn verify_detached(
     classify(&result)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the message cannot be decrypted with the keys at hand: {0}")]
+pub struct DecryptAndVerifyError(String);
+
 /// Decrypts a message signed inside (names, hash keys, extended attributes) and checks that
 /// signature with `verification_keys`. A bad signature is reported, never an error: the
 /// official clients still show the data (note 02 § 6.4).
@@ -258,13 +262,14 @@ pub(crate) fn decrypt_and_verify(
     decryption_keys: &[&UnlockedPrivateKey],
     verification_keys: &[&PublicKey],
     now: ServerTime,
-) -> Result<(Plaintext, VerificationResult), DecryptMessageError> {
+) -> Result<(Plaintext, VerificationResult), DecryptAndVerifyError> {
     let decrypted = Decryptor::new(DEFAULT_PROFILE.clone())
         .with_decryption_keys(decryption_keys.iter().map(|key| &key.secret))
         .with_verification_keys(verification_keys.iter().map(|key| &key.0))
         .at_date(verification_date(now))
         .decrypt(message.0.as_bytes(), DataEncoding::Armored)
-        .map_err(|error| DecryptMessageError(error.to_string()))?;
+        // rPGP's messages name packets and key IDs, never plaintext.
+        .map_err(|error| DecryptAndVerifyError(error.to_string()))?;
     let verification = classify(&decrypted.verification_result);
     Ok((
         Plaintext(Zeroizing::new(decrypted.into_unverified_data())),
@@ -416,15 +421,14 @@ pub(crate) fn session_key_of(
 
 #[derive(Debug, thiserror::Error)]
 #[error("the kernel's random number generator is unavailable: {0}")]
-pub struct RandomnessUnavailable(String);
+pub struct RandomnessUnavailable(#[source] getrandom::Error);
 
 /// P1: 32 random bytes in standard base64 with padding, 44 ASCII characters. The passphrase is
 /// that text, not the bytes (`openPGPCrypto.ts:14-19`); the JS SDK makes the hash keys of new
 /// folders the same way (`driveCrypto.ts:418-440`).
 pub(crate) fn random_passphrase() -> Result<Plaintext, RandomnessUnavailable> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(bytes.as_mut_slice())
-        .map_err(|error| RandomnessUnavailable(error.to_string()))?;
+    getrandom::fill(bytes.as_mut_slice()).map_err(RandomnessUnavailable)?;
     Ok(Plaintext(Zeroizing::new(
         STANDARD.encode(bytes.as_slice()).into_bytes(),
     )))
@@ -741,6 +745,10 @@ pub(crate) fn encrypt_block(
         .map_err(|error| EncryptBlockError(error.to_string()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot encrypt the block: {0}")]
+pub struct EncryptBlockSignatureError(String);
+
 /// `EncSignature` of a block (note 03 § 4.3): its signature encrypted to the file's key under a
 /// fresh session key, never AEAD, as the C# SDK and rclone make it. Deprecated by the API but
 /// still sent by both SDKs, and checked by the Go clients when they download.
@@ -748,15 +756,15 @@ pub(crate) fn encrypt_block_signature(
     signature: &[u8],
     file_key: &PublicKey,
     now: ServerTime,
-) -> Result<ArmoredMessage, EncryptBlockError> {
+) -> Result<ArmoredMessage, EncryptBlockSignatureError> {
     let armored = Encryptor::new(DEFAULT_PROFILE.clone())
         .with_encryption_key(&file_key.0)
         .at_date(signing_date(now))
         .encrypt_raw(signature, DataEncoding::Armored)
-        .map_err(|error| EncryptBlockError(error.to_string()))?;
+        .map_err(|error| EncryptBlockSignatureError(error.to_string()))?;
     String::from_utf8(armored)
         .map(ArmoredMessage)
-        .map_err(|error| EncryptBlockError(error.to_string()))
+        .map_err(|error| EncryptBlockSignatureError(error.to_string()))
 }
 
 /// The 16-byte bcrypt salt of a user key (`core/v4/keys/salts`, `KeySalt`).
@@ -890,9 +898,9 @@ pub struct SrpChallenge {
 /// The client's half of an SRP exchange, and the proof the server must answer with.
 pub struct SrpProofs {
     /// Base64, sent as `ClientEphemeral`.
-    pub client_ephemeral: String,
+    pub client_ephemeral: Zeroizing<String>,
     /// Base64, sent as `ClientProof`.
-    pub client_proof: String,
+    pub client_proof: Zeroizing<String>,
     proof: proton_srp::SRPProof,
 }
 
@@ -956,8 +964,8 @@ pub fn srp_proofs(
     .map_err(classify)?;
     let proof = auth.generate_proofs().map_err(classify)?;
     Ok(SrpProofs {
-        client_ephemeral: STANDARD.encode(proof.client_ephemeral),
-        client_proof: STANDARD.encode(proof.client_proof),
+        client_ephemeral: Zeroizing::new(STANDARD.encode(proof.client_ephemeral)),
+        client_proof: Zeroizing::new(STANDARD.encode(proof.client_proof)),
         proof,
     })
 }
@@ -1079,7 +1087,7 @@ mod tests {
         assert!(!proofs.server_proof_matches(&STANDARD.encode(&genuine)));
         assert!(!proofs.server_proof_matches("not base64!"));
         assert!(!proofs.server_proof_matches(&STANDARD.encode([0_u8; 32])));
-        assert!(!format!("{proofs:?}").contains(&proofs.client_proof));
+        assert!(!format!("{proofs:?}").contains(proofs.client_proof.as_str()));
     }
 
     fn fixture(name: &str) -> Value {

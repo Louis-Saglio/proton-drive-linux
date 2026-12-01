@@ -131,29 +131,16 @@ pub struct XdgTrash {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum LocateTrashError {
-    #[error("cannot examine {}: {source}", .path.display())]
-    Examine {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(
-        "no trash can receive files from {}: the home trash is on another file system, and \
-         the trash of {} cannot be used ({reason})",
-        .root.display(),
-        .top.display()
-    )]
-    Unusable {
-        root: PathBuf,
-        top: PathBuf,
-        reason: String,
-    },
+#[error("cannot examine {}: {source}", .path.display())]
+pub struct DeviceOfNearestError {
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
 }
 
 /// The device of `path`, or of its nearest existing ancestor (a trash not created yet would be
 /// created there).
-fn device_of_nearest(path: &Path) -> Result<u64, LocateTrashError> {
+fn device_of_nearest(path: &Path) -> Result<u64, DeviceOfNearestError> {
     let mut candidate = path;
     loop {
         match std::fs::metadata(candidate) {
@@ -162,7 +149,7 @@ fn device_of_nearest(path: &Path) -> Result<u64, LocateTrashError> {
                 match candidate.parent() {
                     Some(parent) => candidate = parent,
                     None => {
-                        return Err(LocateTrashError::Examine {
+                        return Err(DeviceOfNearestError {
                             path: path.to_path_buf(),
                             source: error,
                         });
@@ -170,7 +157,7 @@ fn device_of_nearest(path: &Path) -> Result<u64, LocateTrashError> {
                 }
             }
             Err(source) => {
-                return Err(LocateTrashError::Examine {
+                return Err(DeviceOfNearestError {
                     path: candidate.to_path_buf(),
                     source,
                 });
@@ -179,9 +166,17 @@ fn device_of_nearest(path: &Path) -> Result<u64, LocateTrashError> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("cannot examine {}: {source}", .path.display())]
+pub struct TopDirectoryError {
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
+}
+
 /// The top directory of the file system holding `canonical_root` (`$topdir`): the highest
 /// ancestor still on `device` that is not itself a mount point's root below it.
-fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, LocateTrashError> {
+fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, TopDirectoryError> {
     let examine = |path: &Path| {
         statx(
             CWD,
@@ -189,7 +184,7 @@ fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, LocateTr
             AtFlags::empty(),
             StatxFlags::TYPE | StatxFlags::INO,
         )
-        .map_err(|error| LocateTrashError::Examine {
+        .map_err(|error| TopDirectoryError {
             path: path.to_path_buf(),
             source: error.into(),
         })
@@ -215,11 +210,19 @@ fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, LocateTr
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TrashFolderError {
+    #[error("cannot create it: {0}")]
+    Create(#[source] Errno),
+    #[error("cannot open it: {0}")]
+    Open(#[source] Errno),
+}
+
 /// A folder of the trash, created 0700 if needed, opened without following a link.
-fn trash_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errno> {
+fn trash_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, TrashFolderError> {
     match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
-        Err(error) => return Err(error),
+        Err(error) => return Err(TrashFolderError::Create(error)),
     }
     openat(
         parent,
@@ -227,11 +230,20 @@ fn trash_folder(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd, Errno> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+    .map_err(TrashFolderError::Open)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct UnusableTopTrash(String);
+#[derive(Debug, thiserror::Error)]
+pub enum OpenInError {
+    #[error("its files/ folder: {0}")]
+    Files(#[source] TrashFolderError),
+    #[error("its info/ folder: {0}")]
+    Info(#[source] TrashFolderError),
+    #[error("cannot examine it: {0}")]
+    Examine(#[source] Errno),
+    #[error("it is on another file system")]
+    OtherFileSystem,
+}
 
 impl XdgTrash {
     /// Opens `files/` and `info/` in `directory` (open), and checks they are on `device`.
@@ -240,14 +252,14 @@ impl XdgTrash {
         base: &OwnedFd,
         device: u64,
         paths: InfoPaths,
-    ) -> Result<Self, String> {
-        let files = trash_folder(base, c"files").map_err(|error| error.to_string())?;
-        let info = trash_folder(base, c"info").map_err(|error| error.to_string())?;
+    ) -> Result<Self, OpenInError> {
+        let files = trash_folder(base, c"files").map_err(OpenInError::Files)?;
+        let info = trash_folder(base, c"info").map_err(OpenInError::Info)?;
         for folder in [&files, &info] {
             let stat = statx(folder, c"", AtFlags::EMPTY_PATH, StatxFlags::TYPE)
-                .map_err(|error| error.to_string())?;
+                .map_err(OpenInError::Examine)?;
             if makedev(stat.stx_dev_major, stat.stx_dev_minor) != device {
-                return Err("it is on another file system".to_owned());
+                return Err(OpenInError::OtherFileSystem);
             }
         }
         Ok(Self {
@@ -257,13 +269,41 @@ impl XdgTrash {
             paths,
         })
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum OpenTopError {
+    #[error("cannot open it: {0}")]
+    Open(#[source] Errno),
+    #[error("{name}: {source}")]
+    Folder {
+        name: String,
+        #[source]
+        source: TrashFolderError,
+    },
+    #[error("{name}: cannot examine it: {source}")]
+    Examine {
+        name: String,
+        #[source]
+        source: Errno,
+    },
+    #[error("{0} belongs to another user")]
+    NotOurs(String),
+    #[error("{name}: {source}")]
+    In {
+        name: String,
+        #[source]
+        source: OpenInError,
+    },
+}
+
+impl XdgTrash {
     /// The trash of the top directory `top` for this user, for files on `device`.
-    pub fn in_top_directory(top: &Path, device: u64) -> Result<Self, UnusableTopTrash> {
-        Self::open_top(top, device).map_err(UnusableTopTrash)
-    }
-
-    fn open_top(top: &Path, device: u64) -> Result<Self, String> {
+    #[expect(
+        clippy::expect_used,
+        reason = "a decimal number written out holds no NUL byte"
+    )]
+    fn open_top(top: &Path, device: u64) -> Result<Self, OpenTopError> {
         let uid = rustix::process::getuid().as_raw();
         let top_folder = openat(
             CWD,
@@ -271,9 +311,9 @@ impl XdgTrash {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(OpenTopError::Open)?;
         let paths = InfoPaths::RelativeTo(top.to_path_buf());
-        let user = CString::new(uid.to_string()).map_err(|error| error.to_string())?;
+        let user = CString::new(uid.to_string()).expect("no NUL in a number");
         // Method 1: an administrator's `.Trash`, a real folder with the sticky bit.
         let shared = statx(
             &top_folder,
@@ -305,16 +345,67 @@ impl XdgTrash {
         }
         // Method 2: `.Trash-$uid`, which must be ours.
         let name = format!(".Trash-{uid}");
-        let name_c = CString::new(name.clone()).map_err(|error| error.to_string())?;
-        let mine = trash_folder(&top_folder, &name_c).map_err(|error| error.to_string())?;
-        let owner = statx(&mine, c"", AtFlags::EMPTY_PATH, StatxFlags::UID)
-            .map_err(|error| error.to_string())?;
+        let name_c = CString::new(name.clone()).expect("no NUL in `.Trash-` and a number");
+        let mine = trash_folder(&top_folder, &name_c).map_err(|source| OpenTopError::Folder {
+            name: name.clone(),
+            source,
+        })?;
+        let owner = statx(&mine, c"", AtFlags::EMPTY_PATH, StatxFlags::UID).map_err(|source| {
+            OpenTopError::Examine {
+                name: name.clone(),
+                source,
+            }
+        })?;
         if owner.stx_uid != uid {
-            return Err(format!("{name} belongs to another user"));
+            return Err(OpenTopError::NotOurs(name));
         }
         Self::open_in(&top.join(&name), &mine, device, paths)
+            .map_err(|source| OpenTopError::In { name, source })
     }
+}
 
+/// Why the home trash, on the synced folder's file system, cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum HomeTrashError {
+    #[error("cannot create it: {0}")]
+    Create(#[source] std::io::Error),
+    #[error("cannot open it: {0}")]
+    Open(#[source] Errno),
+    #[error(transparent)]
+    In(OpenInError),
+}
+
+/// What [`HomeTrashError`] says, if the home trash was tried.
+fn home_trash_failure(home: Option<&HomeTrashError>) -> String {
+    home.map_or_else(
+        || "the home trash is on another file system".to_owned(),
+        |error| format!("the home trash cannot be used ({error})"),
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LocateTrashError {
+    #[error(transparent)]
+    HomeDevice(DeviceOfNearestError),
+    #[error(transparent)]
+    TopDirectory(TopDirectoryError),
+    /// The home trash failed too, or is elsewhere (`None`).
+    #[error(
+        "no trash can receive files from {}: {}, and the trash of {} cannot be used ({top_trash})",
+        .root.display(),
+        home_trash_failure(.home_trash.as_ref()),
+        .top.display()
+    )]
+    Unusable {
+        root: PathBuf,
+        home_trash: Option<HomeTrashError>,
+        top: PathBuf,
+        #[source]
+        top_trash: OpenTopError,
+    },
+}
+
+impl XdgTrash {
     /// The trash for the files of a synced folder at `canonical_root` (no link in it), on
     /// `device`, with `data_home` the user's `$XDG_DATA_HOME`.
     pub fn locate(
@@ -323,12 +414,15 @@ impl XdgTrash {
         data_home: &Path,
     ) -> Result<Self, LocateTrashError> {
         let home_trash = data_home.join("Trash");
-        if device_of_nearest(&home_trash)? == device {
+        let home_device = device_of_nearest(&home_trash).map_err(LocateTrashError::HomeDevice)?;
+        // `None`: not tried, being on another file system.
+        let mut home_failure = None;
+        if home_device == device {
             let opened = std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&home_trash)
-                .map_err(|error| error.to_string())
+                .map_err(HomeTrashError::Create)
                 .and_then(|()| {
                     openat(
                         CWD,
@@ -336,18 +430,24 @@ impl XdgTrash {
                         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                         Mode::empty(),
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(HomeTrashError::Open)
                 })
-                .and_then(|base| Self::open_in(&home_trash, &base, device, InfoPaths::Absolute));
-            if let Ok(trash) = opened {
-                return Ok(trash);
+                .and_then(|base| {
+                    Self::open_in(&home_trash, &base, device, InfoPaths::Absolute)
+                        .map_err(HomeTrashError::In)
+                });
+            match opened {
+                Ok(trash) => return Ok(trash),
+                // Kept, to be told if the trash of `$topdir` fails too.
+                Err(error) => home_failure = Some(error),
             }
         }
-        let top = top_directory(canonical_root, device)?;
-        Self::open_top(&top, device).map_err(|reason| LocateTrashError::Unusable {
+        let top = top_directory(canonical_root, device).map_err(LocateTrashError::TopDirectory)?;
+        Self::open_top(&top, device).map_err(|top_trash| LocateTrashError::Unusable {
             root: canonical_root.to_path_buf(),
+            home_trash: home_failure,
             top: top.clone(),
-            reason,
+            top_trash,
         })
     }
 
@@ -541,7 +641,7 @@ mod tests {
         std::fs::write(root.join("b c"), b"x").unwrap();
         let uid = rustix::process::getuid().as_raw();
 
-        let trash = XdgTrash::in_top_directory(top.path(), device(top.path())).unwrap();
+        let trash = XdgTrash::open_top(top.path(), device(top.path())).unwrap();
         let expected = top.path().join(format!(".Trash-{uid}"));
         assert_eq!(trash.directory(), expected);
         let mode = std::fs::metadata(&expected).unwrap().permissions().mode();
@@ -564,7 +664,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o1777),
         )
         .unwrap();
-        let trash = XdgTrash::in_top_directory(sticky.path(), device(sticky.path())).unwrap();
+        let trash = XdgTrash::open_top(sticky.path(), device(sticky.path())).unwrap();
         assert_eq!(
             trash.directory(),
             sticky.path().join(".Trash").join(uid.to_string())
@@ -572,7 +672,7 @@ mod tests {
 
         let plain = tempfile::tempdir().unwrap();
         std::fs::create_dir(plain.path().join(".Trash")).unwrap();
-        let trash = XdgTrash::in_top_directory(plain.path(), device(plain.path())).unwrap();
+        let trash = XdgTrash::open_top(plain.path(), device(plain.path())).unwrap();
         assert_eq!(
             trash.directory(),
             plain.path().join(format!(".Trash-{uid}"))
@@ -586,7 +686,7 @@ mod tests {
         let uid = rustix::process::getuid().as_raw();
         std::os::unix::fs::symlink(elsewhere.path(), top.path().join(format!(".Trash-{uid}")))
             .unwrap();
-        assert!(XdgTrash::in_top_directory(top.path(), device(top.path())).is_err());
+        assert!(XdgTrash::open_top(top.path(), device(top.path())).is_err());
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 

@@ -11,6 +11,9 @@ cargo fmt --all -- --check
 
 # `--locked` : le Cargo.lock commité doit correspondre aux manifestes, sinon une
 # dépendance pourrait changer de version sans que personne ne l'ait relue.
+step "Conformité au skill rust-developer (conformity.sh)"
+./conformity.sh
+
 step "Lint (clippy, warnings = erreurs, toutes cibles)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 

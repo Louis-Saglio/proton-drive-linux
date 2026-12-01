@@ -127,55 +127,55 @@ struct Stored {
     client_uid: String,
 }
 
+/// How a call to the Secret Service failed, as pdrive tells the cases apart: the data that the
+/// errors of the functions below carry, not the error of any of them.
 #[derive(Debug, thiserror::Error)]
-pub enum SecretServiceError {
-    #[error(
-        "the system keyring is not available to pdrive here (tests against a test server use a \
-         private keyring of their own, or none)"
-    )]
-    Refused,
-    // The library's messages name D-Bus objects and errors, never a secret.
-    #[error("cannot reach the system keyring (Secret Service): {0}")]
-    Unreachable(String),
-    #[error("the system keyring has no default collection to keep the session in")]
-    NoDefaultCollection,
+pub enum KeyringFailure {
     #[error(
         "the system keyring is locked; unlock it (it usually is once you are logged in), then \
          try again"
     )]
     Locked,
+    // The library's messages name D-Bus objects and errors, never a secret.
+    #[error("cannot reach the system keyring (Secret Service): {0}")]
+    Unreachable(String),
     #[error("the system keyring refused: {0}")]
     Failed(String),
-    #[error(
-        "the system keyring holds several pdrive sessions; pdrive will not choose (remove them \
-         with `pdrive logout`)"
-    )]
-    Ambiguous,
-    #[error("the session in the system keyring is unreadable (sign in again): {0}")]
-    Unreadable(&'static str),
 }
 
-fn failed(error: dbus_secret_service::Error) -> SecretServiceError {
+fn failure(error: dbus_secret_service::Error) -> KeyringFailure {
     match error {
         dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt => {
-            SecretServiceError::Locked
+            KeyringFailure::Locked
         }
-        dbus_secret_service::Error::Unavailable => {
-            SecretServiceError::Unreachable(error.to_string())
-        }
-        other => SecretServiceError::Failed(other.to_string()),
+        dbus_secret_service::Error::Unavailable => KeyringFailure::Unreachable(error.to_string()),
+        other => KeyringFailure::Failed(other.to_string()),
     }
 }
 
-fn connect(access: SecretServiceAccess) -> Result<SecretService, SecretServiceError> {
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectKeyringError {
+    #[error(
+        "the system keyring is not available to pdrive here (tests against a test server use a \
+         private keyring of their own, or none)"
+    )]
+    Refused,
+    #[error("cannot reach the system keyring (Secret Service): {0}")]
+    Unreachable(String),
+}
+
+fn connect(access: SecretServiceAccess) -> Result<SecretService, ConnectKeyringError> {
     match access {
-        SecretServiceAccess::Refused => Err(SecretServiceError::Refused),
+        SecretServiceAccess::Refused => Err(ConnectKeyringError::Refused),
         SecretServiceAccess::SessionBus => {
             SecretService::connect_with_connection_timeout(EncryptionType::Dh, BUS_TIMEOUT)
-                .map_err(|error| SecretServiceError::Unreachable(error.to_string()))
+                .map_err(|error| ConnectKeyringError::Unreachable(error.to_string()))
         }
     }
 }
+
+const AMBIGUOUS: &str = "the system keyring holds several pdrive sessions; pdrive will not choose \
+                         (remove them with `pdrive logout`)";
 
 /// The pdrive item, as found in the keyring.
 pub struct StoredSession {
@@ -183,12 +183,23 @@ pub struct StoredSession {
     pub session: Session,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum FindSessionError {
+    #[error(transparent)]
+    Keyring(KeyringFailure),
+    #[error("{AMBIGUOUS}")]
+    Ambiguous,
+    #[error("the session in the system keyring is unreadable (sign in again): {0}")]
+    Unreadable(&'static str),
+}
+
 /// The one pdrive item of the keyring, unlocked (with a prompt if `prompting` allows it);
 /// `None` if there is none.
 fn find(
     service: &SecretService,
     prompting: Prompting,
-) -> Result<Option<StoredSession>, SecretServiceError> {
+) -> Result<Option<StoredSession>, FindSessionError> {
+    let failed = |error| FindSessionError::Keyring(failure(error));
     let found = service
         .search_items(HashMap::from([(ATTRIBUTE_APPLICATION, APPLICATION)]))
         .map_err(failed)?;
@@ -197,12 +208,12 @@ fn find(
         return Ok(None);
     };
     if !items.is_empty() {
-        return Err(SecretServiceError::Ambiguous);
+        return Err(FindSessionError::Ambiguous);
     }
     if item.is_locked().map_err(failed)? {
         match prompting {
             Prompting::Allowed => item.unlock().map_err(failed)?,
-            Prompting::Never => return Err(SecretServiceError::Locked),
+            Prompting::Never => return Err(FindSessionError::Keyring(KeyringFailure::Locked)),
         }
     }
     let attributes = item.get_attributes().map_err(failed)?;
@@ -210,10 +221,10 @@ fn find(
         .get(ATTRIBUTE_ACCOUNT)
         .filter(|account| !account.is_empty())
         .cloned()
-        .ok_or(SecretServiceError::Unreadable("no account attribute"))?;
+        .ok_or(FindSessionError::Unreadable("no account attribute"))?;
     let secret = Zeroizing::new(item.get_secret().map_err(failed)?);
     let stored: Stored = serde_json::from_slice(&secret)
-        .map_err(|_| SecretServiceError::Unreadable("not the JSON pdrive writes"))?;
+        .map_err(|_| FindSessionError::Unreadable("not the JSON pdrive writes"))?;
     let Stored {
         uid,
         access_token,
@@ -227,10 +238,10 @@ fn find(
     let key_passphrase = KeyPassphrase::new(
         BASE64
             .decode(key_passphrase.as_bytes())
-            .map_err(|_| SecretServiceError::Unreadable("key passphrase is not base64"))?,
+            .map_err(|_| FindSessionError::Unreadable("key passphrase is not base64"))?,
     );
     let client_uid = ClientUid::new(client_uid)
-        .map_err(|_| SecretServiceError::Unreadable("malformed client UID"))?;
+        .map_err(|_| FindSessionError::Unreadable("malformed client UID"))?;
     Ok(Some(StoredSession {
         account: AccountName::new(account),
         session: Session::new(
@@ -243,6 +254,18 @@ fn find(
     }))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WriteSessionError {
+    #[error(transparent)]
+    Keyring(KeyringFailure),
+    #[error("the system keyring refused: cannot serialize the session")]
+    Serialize,
+    #[error("the system keyring has no default collection to keep the session in")]
+    NoDefaultCollection,
+    #[error("{AMBIGUOUS}")]
+    Ambiguous,
+}
+
 /// Writes the session as the pdrive item of `account`: the existing item is updated in place,
 /// in whichever collection it is (a refresh never makes a second item); a first one goes to the
 /// default collection. Durable when it returns: the service writes its keyring file before
@@ -252,7 +275,8 @@ fn write(
     prompting: Prompting,
     account: &AccountName,
     session: &Session,
-) -> Result<(), SecretServiceError> {
+) -> Result<(), WriteSessionError> {
+    let failed = |error| WriteSessionError::Keyring(failure(error));
     let key_passphrase = Zeroizing::new(BASE64.encode(session.key_passphrase().expose_secret()));
     let secret = Zeroizing::new(
         serde_json::to_vec(&StoredRef {
@@ -262,7 +286,7 @@ fn write(
             key_passphrase: &key_passphrase,
             client_uid: session.client_uid().as_str(),
         })
-        .map_err(|_| SecretServiceError::Failed("cannot serialize the session".to_owned()))?,
+        .map_err(|_| WriteSessionError::Serialize)?,
     );
     let attributes = HashMap::from([
         (ATTRIBUTE_APPLICATION, APPLICATION),
@@ -275,7 +299,9 @@ fn write(
             if item.is_locked().map_err(failed)? {
                 match prompting {
                     Prompting::Allowed => item.unlock().map_err(failed)?,
-                    Prompting::Never => return Err(SecretServiceError::Locked),
+                    Prompting::Never => {
+                        return Err(WriteSessionError::Keyring(KeyringFailure::Locked));
+                    }
                 }
             }
             item.set_secret(&secret, CONTENT_TYPE).map_err(failed)
@@ -284,14 +310,16 @@ fn write(
             let collection = service
                 .get_default_collection()
                 .map_err(|error| match error {
-                    dbus_secret_service::Error::NoResult => SecretServiceError::NoDefaultCollection,
+                    dbus_secret_service::Error::NoResult => WriteSessionError::NoDefaultCollection,
                     other => failed(other),
                 })?;
             if collection.is_locked().map_err(failed)? {
                 match prompting {
                     Prompting::Allowed => collection.unlock().map_err(failed)?,
                     // `create_item` on a locked collection would wait on a dialog nobody sees.
-                    Prompting::Never => return Err(SecretServiceError::Locked),
+                    Prompting::Never => {
+                        return Err(WriteSessionError::Keyring(KeyringFailure::Locked));
+                    }
                 }
             }
             collection
@@ -305,7 +333,7 @@ fn write(
                 .map(|_| ())
                 .map_err(failed)
         }
-        _ => Err(SecretServiceError::Ambiguous),
+        _ => Err(WriteSessionError::Ambiguous),
     }
 }
 
@@ -323,7 +351,9 @@ pub enum OpenSecretServiceStoreError {
     #[error("Not signed in: run `pdrive login` (or pass --session-file <PATH>).")]
     NotSignedIn,
     #[error(transparent)]
-    Keyring(SecretServiceError),
+    Connect(ConnectKeyringError),
+    #[error(transparent)]
+    Find(FindSessionError),
 }
 
 impl SecretServiceStore {
@@ -334,9 +364,9 @@ impl SecretServiceStore {
         access: SecretServiceAccess,
         prompting: Prompting,
     ) -> Result<Self, OpenSecretServiceStoreError> {
-        let service = connect(access).map_err(OpenSecretServiceStoreError::Keyring)?;
+        let service = connect(access).map_err(OpenSecretServiceStoreError::Connect)?;
         let stored = find(&service, prompting)
-            .map_err(OpenSecretServiceStoreError::Keyring)?
+            .map_err(OpenSecretServiceStoreError::Find)?
             .ok_or(OpenSecretServiceStoreError::NotSignedIn)?;
         Ok(Self {
             _lock: lock,
@@ -359,12 +389,30 @@ impl SessionStore for SecretServiceStore {
     }
 
     fn save(&mut self, session: &Session) -> Result<(), SaveSessionError> {
-        connect(self.access)
-            .and_then(|service| write(&service, self.prompting, &self.account, session))
-            .map_err(|error| SaveSessionError(Box::new(error)))?;
+        let service = connect(self.access)
+            .map_err(|error| SaveSessionError(Box::new(SaveToKeyringError::Connect(error))))?;
+        write(&service, self.prompting, &self.account, session)
+            .map_err(|error| SaveSessionError(Box::new(SaveToKeyringError::Write(error))))?;
         self.session = session.clone();
         Ok(())
     }
+}
+
+/// What [`SecretServiceStore`]'s port error carries.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveToKeyringError {
+    #[error(transparent)]
+    Connect(ConnectKeyringError),
+    #[error(transparent)]
+    Write(WriteSessionError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoredSessionError {
+    #[error(transparent)]
+    Connect(ConnectKeyringError),
+    #[error(transparent)]
+    Find(FindSessionError),
 }
 
 /// The session stored now, if any (to keep its `ClientUID` across a new sign-in, or to see that
@@ -373,8 +421,17 @@ pub fn stored(
     _lock: &SessionLock,
     access: SecretServiceAccess,
     prompting: Prompting,
-) -> Result<Option<StoredSession>, SecretServiceError> {
-    find(&connect(access)?, prompting)
+) -> Result<Option<StoredSession>, StoredSessionError> {
+    let service = connect(access).map_err(StoredSessionError::Connect)?;
+    find(&service, prompting).map_err(StoredSessionError::Find)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreSessionError {
+    #[error(transparent)]
+    Connect(ConnectKeyringError),
+    #[error(transparent)]
+    Write(WriteSessionError),
 }
 
 /// Stores the session of a new sign-in, replacing the item of the same account.
@@ -383,16 +440,33 @@ pub fn store(
     access: SecretServiceAccess,
     account: &AccountName,
     session: &Session,
-) -> Result<(), SecretServiceError> {
-    write(&connect(access)?, Prompting::Allowed, account, session)
+) -> Result<(), StoreSessionError> {
+    let service = connect(access).map_err(StoreSessionError::Connect)?;
+    write(&service, Prompting::Allowed, account, session).map_err(StoreSessionError::Write)
 }
 
-/// Removes every pdrive item (`pdrive logout`). `true` if there was one.
+/// What [`remove`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NothingStored,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RemoveSessionError {
+    #[error(transparent)]
+    Connect(ConnectKeyringError),
+    #[error(transparent)]
+    Keyring(KeyringFailure),
+}
+
+/// Removes every pdrive item (`pdrive logout`).
 pub fn remove(
     _lock: &SessionLock,
     access: SecretServiceAccess,
-) -> Result<bool, SecretServiceError> {
-    let service = connect(access)?;
+) -> Result<Removal, RemoveSessionError> {
+    let failed = |error| RemoveSessionError::Keyring(failure(error));
+    let service = connect(access).map_err(RemoveSessionError::Connect)?;
     let found = service
         .search_items(HashMap::from([(ATTRIBUTE_APPLICATION, APPLICATION)]))
         .map_err(failed)?;
@@ -400,5 +474,9 @@ pub fn remove(
     for item in &items {
         item.delete().map_err(failed)?;
     }
-    Ok(!items.is_empty())
+    Ok(if items.is_empty() {
+        Removal::NothingStored
+    } else {
+        Removal::Removed
+    })
 }

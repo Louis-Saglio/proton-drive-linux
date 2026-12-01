@@ -1,9 +1,10 @@
 //! [`LocalFs`] in memory, for the orchestrator's tests (ticket 014): the same contract as
 //! [`super::fs::DiskFs`] — checked by the same scenarios (`tests/local_fs.rs`) — on a tree of
-//! nodes, with an XDG trash that keeps what it receives. Two hooks reproduce what the disk
-//! cannot be made to do on demand: something changing between an effect's precondition and the
-//! effect itself ([`MemoryFs::interfere_before_next_effect`]), and an effect that fails
-//! ([`MemoryFs::fail_next_effect`]).
+//! nodes, with an XDG trash that keeps what it receives. Hooks reproduce what the disk cannot be
+//! made to do on demand: something changing between an effect's precondition and the effect
+//! itself ([`MemoryFs::interfere_before_next_effect`]), an effect that fails
+//! ([`MemoryFs::fail_next_effect`]), and a trash that fails after its move
+//! ([`MemoryFs::fail_after_next_trash`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -24,7 +25,7 @@ use super::{
     CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
     MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
     RenameToConflictCopyError, ReplaceError, Replaced, SnapshotEntry, TEMPORARY_FOLDER, TrashError,
-    TrashExpectation, Trashed, TrashedLeftover, Unreachable, is_reserved, swapped_name,
+    TrashExpectation, Trashed, TrashedLeftover, is_reserved, swapped_name,
 };
 
 /// Every node of the memory tree is on this device, as the root.
@@ -143,6 +144,7 @@ pub struct MemoryFs {
     next_temporary: u64,
     interference: Option<Interference>,
     fail_next: bool,
+    fail_after_next_trash: bool,
 }
 
 impl Default for MemoryFs {
@@ -181,6 +183,7 @@ impl MemoryFs {
             next_temporary: 1,
             interference: None,
             fail_next: false,
+            fail_after_next_trash: false,
         }
     }
 
@@ -220,14 +223,24 @@ impl MemoryFs {
             )
         })
     }
+}
 
-    fn reachable(&self, path: &LocalPath) -> Result<(), Unreachable> {
+/// Why a path cannot be reached from the root.
+enum ReachableError {
+    /// The path is in `.pdrive/`, pdrive's own folder: never the object of an action.
+    Reserved,
+    /// A folder on the way is missing, or not a folder.
+    ParentChanged,
+}
+
+impl MemoryFs {
+    fn reachable(&self, path: &LocalPath) -> Result<(), ReachableError> {
         if is_reserved(path) {
-            Err(Unreachable::Reserved)
+            Err(ReachableError::Reserved)
         } else if self.parent_exists(path.components()) {
             Ok(())
         } else {
-            Err(Unreachable::ParentChanged)
+            Err(ReachableError::ParentChanged)
         }
     }
 
@@ -464,6 +477,12 @@ impl MemoryFs {
     pub fn fail_next_effect(&mut self) {
         self.fail_next = true;
     }
+
+    /// The next trash moves its node, then fails with an I/O error: what the disk does when an
+    /// `fsync` fails after the rename into the trash.
+    pub fn fail_after_next_trash(&mut self) {
+        self.fail_after_next_trash = true;
+    }
 }
 
 impl LocalFs for MemoryFs {
@@ -477,15 +496,9 @@ impl LocalFs for MemoryFs {
     ) -> Result<MemorySource, OpenSourceError> {
         match self.reachable(path) {
             Ok(()) => {}
-            Err(Unreachable::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(ReachableError::Reserved) => return Err(OpenSourceError::Reserved(path.clone())),
+            Err(ReachableError::ParentChanged) => {
                 return Err(OpenSourceError::ParentChanged(path.clone()));
-            }
-            Err(Unreachable::Io(source)) => {
-                return Err(OpenSourceError::Io {
-                    path: path.clone(),
-                    source,
-                });
             }
         }
         let content = match self.nodes.get(path.components()) {
@@ -603,11 +616,10 @@ impl LocalFs for MemoryFs {
             .ok_or_else(|| io(std::io::Error::other("cannot examine it")))?;
         match self.reachable(target) {
             Ok(()) => {}
-            Err(Unreachable::Reserved) => return Err(PublishNewError::Reserved(target.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(ReachableError::Reserved) => return Err(PublishNewError::Reserved(target.clone())),
+            Err(ReachableError::ParentChanged) => {
                 return Err(PublishNewError::ParentChanged(target.clone()));
             }
-            Err(Unreachable::Io(source)) => return Err(io(source)),
         }
         self.begin_effect().map_err(&io)?;
         let key = target.components().to_vec();
@@ -646,11 +658,10 @@ impl LocalFs for MemoryFs {
             .ok_or_else(|| io(std::io::Error::other("cannot examine the download")))?;
         match self.reachable(target) {
             Ok(()) => {}
-            Err(Unreachable::Reserved) => return Err(ReplaceError::Reserved(target.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(ReachableError::Reserved) => return Err(ReplaceError::Reserved(target.clone())),
+            Err(ReachableError::ParentChanged) => {
                 return Err(ReplaceError::ParentChanged(target.clone()));
             }
-            Err(Unreachable::Io(source)) => return Err(io(source)),
         }
         let key = target.components().to_vec();
         if !matches!(self.nodes.get(&key), Some(MemoryNode::File { .. })) {
@@ -723,13 +734,11 @@ impl LocalFs for MemoryFs {
                 Err(RenameToConflictCopyError::SourceChanged(from.clone()))
             }
             Err(MoveFailure::Taken) => Err(RenameToConflictCopyError::Taken(to.clone())),
-            Err(MoveFailure::Path(Unreachable::Reserved)) => {
-                Err(RenameToConflictCopyError::Reserved(from.clone()))
-            }
-            Err(MoveFailure::Path(Unreachable::ParentChanged)) => {
+            Err(MoveFailure::Reserved) => Err(RenameToConflictCopyError::Reserved(from.clone())),
+            Err(MoveFailure::ParentChanged) => {
                 Err(RenameToConflictCopyError::ParentChanged(to.clone()))
             }
-            Err(MoveFailure::Path(Unreachable::Io(source))) => Err(RenameToConflictCopyError::Io {
+            Err(MoveFailure::Io(source)) => Err(RenameToConflictCopyError::Io {
                 path: from.clone(),
                 source,
             }),
@@ -739,15 +748,9 @@ impl LocalFs for MemoryFs {
     fn create_dir(&mut self, path: &LocalPath) -> Result<LocalIdentity, CreateDirError> {
         match self.reachable(path) {
             Ok(()) => {}
-            Err(Unreachable::Reserved) => return Err(CreateDirError::Reserved(path.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(ReachableError::Reserved) => return Err(CreateDirError::Reserved(path.clone())),
+            Err(ReachableError::ParentChanged) => {
                 return Err(CreateDirError::ParentChanged(path.clone()));
-            }
-            Err(Unreachable::Io(source)) => {
-                return Err(CreateDirError::Io {
-                    path: path.clone(),
-                    source,
-                });
             }
         }
         self.begin_effect().map_err(|source| CreateDirError::Io {
@@ -776,11 +779,9 @@ impl LocalFs for MemoryFs {
             Ok(()) => Ok(()),
             Err(MoveFailure::SourceChanged) => Err(MoveError::SourceChanged(from.clone())),
             Err(MoveFailure::Taken) => Err(MoveError::Taken(to.clone())),
-            Err(MoveFailure::Path(Unreachable::Reserved)) => Err(MoveError::Reserved(from.clone())),
-            Err(MoveFailure::Path(Unreachable::ParentChanged)) => {
-                Err(MoveError::ParentChanged(to.clone()))
-            }
-            Err(MoveFailure::Path(Unreachable::Io(source))) => Err(MoveError::Io {
+            Err(MoveFailure::Reserved) => Err(MoveError::Reserved(from.clone())),
+            Err(MoveFailure::ParentChanged) => Err(MoveError::ParentChanged(to.clone())),
+            Err(MoveFailure::Io(source)) => Err(MoveError::Io {
                 path: from.clone(),
                 source,
             }),
@@ -795,15 +796,9 @@ impl LocalFs for MemoryFs {
     ) -> Result<Trashed, TrashError> {
         match self.reachable(path) {
             Ok(()) => {}
-            Err(Unreachable::Reserved) => return Err(TrashError::Reserved(path.clone())),
-            Err(Unreachable::ParentChanged) => {
+            Err(ReachableError::Reserved) => return Err(TrashError::Reserved(path.clone())),
+            Err(ReachableError::ParentChanged) => {
                 return Err(TrashError::ParentChanged(path.clone()));
-            }
-            Err(Unreachable::Io(source)) => {
-                return Err(TrashError::Io {
-                    path: path.clone(),
-                    source,
-                });
             }
         }
         let key = path.components();
@@ -829,7 +824,14 @@ impl LocalFs for MemoryFs {
             return Err(TrashError::Changed(path.clone()));
         }
         let name = name.as_str().to_owned();
-        Ok(self.put_in_trash(path.clone(), &name, nodes, now))
+        let trashed = self.put_in_trash(path.clone(), &name, nodes, now);
+        if std::mem::take(&mut self.fail_after_next_trash) {
+            return Err(TrashError::Io {
+                path: path.clone(),
+                source: std::io::Error::other("injected failure after the move"),
+            });
+        }
+        Ok(trashed)
     }
 
     fn clean_temporaries(&mut self, now: ConflictTime) -> Result<Cleanup, CleanTemporariesError> {
@@ -871,7 +873,9 @@ impl LocalFs for MemoryFs {
 enum MoveFailure {
     SourceChanged,
     Taken,
-    Path(Unreachable),
+    Reserved,
+    ParentChanged,
+    Io(std::io::Error),
 }
 
 impl MemoryFs {
@@ -881,8 +885,12 @@ impl MemoryFs {
         to: &LocalPath,
         expected: &LocalExpectation,
     ) -> Result<(), MoveFailure> {
-        self.reachable(from).map_err(MoveFailure::Path)?;
-        self.reachable(to).map_err(MoveFailure::Path)?;
+        let unreachable = |error: ReachableError| match error {
+            ReachableError::Reserved => MoveFailure::Reserved,
+            ReachableError::ParentChanged => MoveFailure::ParentChanged,
+        };
+        self.reachable(from).map_err(unreachable)?;
+        self.reachable(to).map_err(unreachable)?;
         if !self
             .nodes
             .get(from.components())
@@ -890,22 +898,21 @@ impl MemoryFs {
         {
             return Err(MoveFailure::SourceChanged);
         }
-        self.begin_effect()
-            .map_err(|source| MoveFailure::Path(Unreachable::Io(source)))?;
+        self.begin_effect().map_err(MoveFailure::Io)?;
         let (from, to) = (from.components(), to.components());
         if !self.nodes.contains_key(from) {
             return Err(MoveFailure::SourceChanged);
         }
         if !self.parent_exists(to) {
-            return Err(MoveFailure::Path(Unreachable::ParentChanged));
+            return Err(MoveFailure::ParentChanged);
         }
         if self.nodes.contains_key(to) {
             return Err(MoveFailure::Taken);
         }
         if to.starts_with(from) {
-            return Err(MoveFailure::Path(Unreachable::Io(std::io::Error::other(
+            return Err(MoveFailure::Io(std::io::Error::other(
                 "a folder cannot move below itself",
-            ))));
+            )));
         }
         self.move_subtree(from, to);
         Ok(())

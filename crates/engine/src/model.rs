@@ -21,8 +21,10 @@ pub const RESERVED_ROOT_NAME: &str = ".pdrive";
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeName(String);
 
+/// What keeps a name from being a [`NodeName`]: also what the engine reports of a remote name
+/// Linux cannot hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InvalidName {
+pub enum NameDefect {
     Empty,
     TooLong,
     DotOrDotDot,
@@ -30,7 +32,7 @@ pub enum InvalidName {
     ContainsNul,
 }
 
-impl fmt::Display for InvalidName {
+impl fmt::Display for NameDefect {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Empty => "the name is empty",
@@ -42,23 +44,33 @@ impl fmt::Display for InvalidName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidName(pub NameDefect);
+
+impl fmt::Display for InvalidName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 impl std::error::Error for InvalidName {}
 
 impl NodeName {
     pub fn new(name: String) -> Result<Self, InvalidName> {
-        if name.is_empty() {
-            Err(InvalidName::Empty)
+        let defect = if name.is_empty() {
+            NameDefect::Empty
         } else if name.len() > MAX_NAME_BYTES {
-            Err(InvalidName::TooLong)
+            NameDefect::TooLong
         } else if name == "." || name == ".." {
-            Err(InvalidName::DotOrDotDot)
+            NameDefect::DotOrDotDot
         } else if name.contains('/') {
-            Err(InvalidName::ContainsSlash)
+            NameDefect::ContainsSlash
         } else if name.contains('\0') {
-            Err(InvalidName::ContainsNul)
+            NameDefect::ContainsNul
         } else {
-            Ok(Self(name))
-        }
+            return Ok(Self(name));
+        };
+        Err(InvalidName(defect))
     }
 
     #[must_use]
@@ -394,7 +406,8 @@ impl SyncedTree {
             }
             children.entry(row.parent).or_default().push(position);
         }
-        // Breadth-first from the root: whatever is not reached hangs on a cycle.
+        // Depth-first from the root, each folder's children placed when it is visited (so parents
+        // come first): whatever is not reached hangs on a cycle.
         let mut order: Vec<usize> = Vec::with_capacity(rows.len());
         let mut frontier = vec![SyncedParent::Root];
         while let Some(parent) = frontier.pop() {
@@ -405,14 +418,17 @@ impl SyncedTree {
                 }
             }
         }
+        // Each row is reached at most once (it has a single parent): fewer means some are not.
         if order.len() != rows.len() {
             let reached: HashSet<usize> = order.iter().copied().collect();
-            let stranded = rows
+            if let Some(stranded) = rows
                 .iter()
                 .enumerate()
                 .find(|(position, _)| !reached.contains(position))
-                .map_or(SyncedId(0), |(_, row)| row.id);
-            return Err(InvalidSyncedTree::Cycle(stranded));
+                .map(|(_, row)| row.id)
+            {
+                return Err(InvalidSyncedTree::Cycle(stranded));
+            }
         }
         let mut slots: Vec<Option<SyncedNode>> = rows.into_iter().map(Some).collect();
         let nodes: Vec<SyncedNode> = order
@@ -579,7 +595,7 @@ impl std::error::Error for InvalidLocalObservation {}
 impl LocalObservation {
     pub fn new(entries: Vec<LocalEntry>) -> Result<Self, InvalidLocalObservation> {
         let mut names = HashSet::new();
-        let mut identities = HashSet::new();
+        let mut identities: HashMap<LocalIdentity, HardLinks> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             let id = LocalEntryId(index);
             if let Some(parent) = entry.parent {
@@ -601,15 +617,15 @@ impl LocalObservation {
                     return Err(InvalidLocalObservation::DuplicateName(id));
                 }
             }
-            let shared = matches!(
-                &entry.kind,
-                LocalEntryKind::File(LocalFile {
-                    links: HardLinks::Multiple,
-                    ..
-                })
-            );
-            if !shared && !identities.insert(entry.identity) {
-                return Err(InvalidLocalObservation::DuplicateIdentity(id));
+            // The links of one hard-linked file, and only they, share an inode: a folder or a
+            // singly linked file with the inode of another entry is no snapshot of a disk.
+            let links = match &entry.kind {
+                LocalEntryKind::File(file) => file.links,
+                LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_) => HardLinks::Single,
+            };
+            match (identities.insert(entry.identity, links), links) {
+                (None, _) | (Some(HardLinks::Multiple), HardLinks::Multiple) => {}
+                (Some(_), _) => return Err(InvalidLocalObservation::DuplicateIdentity(id)),
             }
         }
         Ok(Self { entries })
@@ -641,7 +657,7 @@ pub enum RemoteName {
     Valid(NodeName),
     /// Decrypted, but Linux cannot hold it (`/`, `..`, more than 255 bytes…): the node is
     /// reported and frozen, never deleted (note 12 B215).
-    Unsyncable(InvalidName),
+    Unsyncable(NameDefect),
     /// Never treated as absent (note 12 B212).
     Undecryptable,
 }
@@ -652,7 +668,7 @@ impl RemoteName {
     pub fn from_decrypted(name: String) -> Self {
         match NodeName::new(name) {
             Ok(name) => Self::Valid(name),
-            Err(invalid) => Self::Unsyncable(invalid),
+            Err(InvalidName(defect)) => Self::Unsyncable(defect),
         }
     }
 }
@@ -692,6 +708,10 @@ pub enum RemoteGone {
     /// Absent from two reads.
     ConfirmedAbsent,
 }
+
+/// Index of a node in its [`RemoteObservation`] ([`RemoteObservation::nodes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RemoteIndex(pub usize);
 
 /// The remote mirror of the synced folder.
 #[derive(Debug, Clone)]
@@ -776,5 +796,60 @@ impl RemoteObservation {
     #[must_use]
     pub fn gone(&self, link: &LinkId) -> Option<RemoteGone> {
         self.gone.get(link).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, kind: LocalEntryKind) -> LocalEntry {
+        LocalEntry {
+            parent: None,
+            name: LocalName::Valid(NodeName::new(name.to_owned()).unwrap()),
+            identity: LocalIdentity {
+                device: 1,
+                inode: 7,
+            },
+            kind,
+        }
+    }
+
+    fn file(links: HardLinks) -> LocalEntryKind {
+        LocalEntryKind::File(LocalFile {
+            signature: ContentSignature {
+                size: FileSize(1),
+                modified: ModificationTime::new(1, 0).unwrap(),
+            },
+            links,
+            sha1: None,
+        })
+    }
+
+    #[test]
+    fn only_the_links_of_a_hard_linked_file_share_an_inode() {
+        assert!(
+            LocalObservation::new(vec![
+                entry("a", file(HardLinks::Multiple)),
+                entry("b", file(HardLinks::Multiple)),
+            ])
+            .is_ok()
+        );
+        for first in [
+            LocalEntryKind::Folder(Completeness::Complete),
+            file(HardLinks::Single),
+            LocalEntryKind::Unsupported(UnsupportedKind::Symlink),
+        ] {
+            for (earlier, later) in [
+                (first.clone(), file(HardLinks::Multiple)),
+                (file(HardLinks::Multiple), first.clone()),
+            ] {
+                assert_eq!(
+                    LocalObservation::new(vec![entry("a", earlier), entry("b", later)]).err(),
+                    Some(InvalidLocalObservation::DuplicateIdentity(LocalEntryId(1))),
+                    "{first:?}"
+                );
+            }
+        }
     }
 }

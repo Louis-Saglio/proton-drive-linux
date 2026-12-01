@@ -163,7 +163,9 @@ impl Parser<'_> {
         digits.parse().ok()
     }
 
-    /// `[+-]hh[:mm[:ss]]`, in seconds.
+    /// `[+-]hh[:mm[:ss]]`, in seconds. RFC 8536 § 3.3.1 bounds the hours to 167 (a week less an
+    /// hour, for the transition times of version 3); beyond, the footer is not one pdrive
+    /// understands, and the offsets it would give could not be added to a time.
     fn duration(&mut self) -> Option<i64> {
         let sign = if self.eat(b'-') {
             -1
@@ -171,14 +173,18 @@ impl Parser<'_> {
             self.eat(b'+');
             1
         };
-        let mut seconds = self.number()?.checked_mul(3600)?;
-        if self.eat(b':') {
-            seconds = seconds.checked_add(self.number()?.checked_mul(60)?)?;
-            if self.eat(b':') {
-                seconds = seconds.checked_add(self.number()?)?;
-            }
+        let hours = self.number()?;
+        let (minutes, seconds) = if self.eat(b':') {
+            let minutes = self.number()?;
+            let seconds = if self.eat(b':') { self.number()? } else { 0 };
+            (minutes, seconds)
+        } else {
+            (0, 0)
+        };
+        if hours > 167 || minutes > 59 || seconds > 59 {
+            return None;
         }
-        Some(sign * seconds)
+        Some(sign * (hours * 3600 + minutes * 60 + seconds))
     }
 
     fn transition(&mut self) -> Option<Transition> {
@@ -226,7 +232,7 @@ fn parse_posix(text: &[u8]) -> Option<PosixZone> {
     }
     parser.name()?;
     let offset = match parser.peek() {
-        Some(b',') | None => standard + 3600,
+        Some(b',') | None => standard.checked_add(3600)?,
         Some(_) => -parser.duration()?,
     };
     // A daylight name without a rule: POSIX leaves the rule to the implementation; take none.
@@ -277,20 +283,33 @@ fn rule_day(year: i64, date: RuleDate) -> i64 {
 
 impl PosixZone {
     fn offset_at(&self, unix_seconds: i64) -> i64 {
-        let Some(rule) = self.daylight else {
-            return self.standard;
-        };
-        let (year, _, _) = civil_from_days((unix_seconds + self.standard).div_euclid(86_400));
+        match self.daylight {
+            Some(rule) if self.in_daylight(&rule, unix_seconds) == Some(true) => rule.offset,
+            // A time so far from now that the rule's dates leave the integers: standard time.
+            Some(_) | None => self.standard,
+        }
+    }
+
+    /// Whether `unix_seconds` falls in the daylight saving time of `rule`; `None` when its
+    /// year's dates cannot be computed.
+    fn in_daylight(&self, rule: &DaylightRule, unix_seconds: i64) -> Option<bool> {
+        let (year, _, _) =
+            civil_from_days(unix_seconds.checked_add(self.standard)?.div_euclid(86_400));
         // Both changes happen at a local time: the start in standard time, the end in daylight
         // saving time.
-        let start = rule_day(year, rule.start.date) * 86_400 + rule.start.time - self.standard;
-        let end = rule_day(year, rule.end.date) * 86_400 + rule.end.time - rule.offset;
-        let daylight = if start < end {
+        let start = rule_day(year, rule.start.date)
+            .checked_mul(86_400)?
+            .checked_add(rule.start.time)?
+            .checked_sub(self.standard)?;
+        let end = rule_day(year, rule.end.date)
+            .checked_mul(86_400)?
+            .checked_add(rule.end.time)?
+            .checked_sub(rule.offset)?;
+        Some(if start < end {
             (start..end).contains(&unix_seconds)
         } else {
             !(end..start).contains(&unix_seconds)
-        };
-        if daylight { rule.offset } else { self.standard }
+        })
     }
 }
 
@@ -561,6 +580,31 @@ mod tests {
         assert_eq!(Zone::from_tzif(b"not a zone"), None);
         assert_eq!(Zone::from_tzif(&file[..60]), None);
         assert_eq!(Zone::from_tzif(&file[..file.len() - 1]), None);
+    }
+
+    #[test]
+    fn offsets_beyond_a_week_are_refused_and_far_times_never_overflow() {
+        // RFC 8536 § 3.3.1: at most 167 hours.
+        assert_eq!(
+            parse_posix(b"XST-167").map(|zone| zone.standard),
+            Some(167 * 3600)
+        );
+        for broken in [
+            &b"XST-168"[..],
+            b"XST-1:60",
+            b"XST-1:00:60",
+            // An offset that the daylight saving hour would push past the integers.
+            b"XST-2562047788015215XDT",
+            b"XST-1XDT,M3.5.0/168,M10.5.0",
+        ] {
+            assert_eq!(parse_posix(broken), None, "{broken:?}");
+        }
+        let paris = parse_posix(b"CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        assert_eq!(paris.offset_at(i64::MAX), 3600);
+        assert_eq!(paris.offset_at(i64::MIN), 3600);
+        let far = parse_posix(b"XST-167XDT-167,M3.5.0/167,M10.5.0/-167").unwrap();
+        assert_eq!(far.offset_at(i64::MAX), 167 * 3600);
+        assert_eq!(far.offset_at(i64::MIN), 167 * 3600);
     }
 
     #[test]

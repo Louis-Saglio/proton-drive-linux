@@ -290,12 +290,15 @@ fn wrong_answers_are_refused_once_and_nothing_is_kept() {
 #[test]
 fn a_human_verification_shows_its_page_waits_for_enter_and_replays_once() {
     let world = World::new(&FakeLogin::new("alice", PASSWORD));
-    world.fake.require_human_verification(FakeChallenge {
-        step: VerificationStep::Auth,
-        token: "hv-token".to_owned(),
-        web_url: Some("https://verify.proton.me/?methods=captcha&token=hv-token".to_owned()),
-        solved: true,
-    });
+    world
+        .fake
+        .require_human_verification(FakeChallenge {
+            step: VerificationStep::Auth,
+            token: "hv-token".to_owned(),
+            web_url: Some("https://verify.proton.me/?methods=captcha&token=hv-token".to_owned()),
+            solved: true,
+        })
+        .unwrap();
 
     let output = world.login(&["alice", PASSWORD, ""]);
 

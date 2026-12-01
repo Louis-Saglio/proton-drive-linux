@@ -263,6 +263,323 @@ impl std::fmt::Display for Setting {
     }
 }
 
+/// The open state database. Dropping it closes the database, then releases the lock.
+pub struct StateDb {
+    connection: Connection,
+    path: PathBuf,
+    // Never read: holding the open file holds the `flock`.
+    _lock: File,
+}
+
+impl std::fmt::Debug for StateDb {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StateDb")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TakeLockError {
+    #[error("cannot create the state folder {}: {source}", .path.display())]
+    CreateDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot open the lock file {}: {source}", .path.display())]
+    OpenLock {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("another pdrive is already using {} (is the daemon running?)", .0.display())]
+    Locked(PathBuf),
+    #[error("cannot lock {}: {source}", .path.display())]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Creates the state folder (0700) and takes the instance lock: one pdrive at a time on it.
+fn take_lock(directory: &Path) -> Result<File, TakeLockError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(|source| TakeLockError::CreateDirectory {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+    let lock_path = directory.join(LOCK_FILE);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|source| TakeLockError::OpenLock {
+            path: lock_path.clone(),
+            source,
+        })?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(TakeLockError::Locked(directory.to_path_buf()))
+        }
+        Err(std::fs::TryLockError::Error(source)) => Err(TakeLockError::Lock {
+            path: lock_path,
+            source,
+        }),
+    }
+}
+
+/// What is damaged in a state database.
+#[derive(Debug)]
+pub enum Damage {
+    /// SQLite says it is not a database, or corrupt.
+    Sqlite(rusqlite::Error),
+    /// What `PRAGMA quick_check` found.
+    Check(Vec<String>),
+}
+
+impl std::fmt::Display for Damage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(error) => error.fmt(formatter),
+            Self::Check(verdicts) => formatter.write_str(&verdicts.join("; ")),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenLockedError {
+    #[error("cannot create the state database {}: {source}", .path.display())]
+    CreateDatabase {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot open the state database {}: {source}", .path.display())]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error(
+        "{} is not a pdrive state database; it was left untouched (move it away to start over)",
+        .0.display()
+    )]
+    NotPdrive(PathBuf),
+    #[error(
+        "the state database {} has schema version {found}, this pdrive needs version {expected}; \
+         it was left untouched: run `pdrive reset` to start over from a merge of both sides \
+         (nothing is deleted)",
+        .path.display()
+    )]
+    SchemaMismatch {
+        path: PathBuf,
+        found: i64,
+        expected: i64,
+    },
+    #[error(
+        "the state database {} is damaged ({detail}); it was left untouched: run `pdrive reset` \
+         to start over from a merge of both sides (nothing is deleted)",
+        .path.display()
+    )]
+    Damaged { path: PathBuf, detail: Damage },
+    #[error("cannot read the state database {}: {detail}", .path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        detail: rusqlite::Error,
+    },
+    #[error("cannot set {setting} on the state database {}: {source}", .path.display())]
+    Configure {
+        path: PathBuf,
+        setting: Setting,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("the state database {} does not accept {setting}", .path.display())]
+    Refused { path: PathBuf, setting: Setting },
+    #[error("cannot create the schema of the state database {}: {source}", .path.display())]
+    CreateSchema {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+}
+
+/// Whether the database file holds a pdrive state of this schema.
+enum Header {
+    Fresh,
+    Current,
+}
+
+impl StateDb {
+    /// Opens (or creates) `<directory>/state.db`, the instance lock already held.
+    fn open_locked(directory: &Path, lock: File) -> Result<Self, OpenLockedError> {
+        // Created by us, 0600, before SQLite sees it; SQLite gives its `-wal` and `-shm` files
+        // the permissions of the database. Opened below without `SQLITE_OPEN_CREATE`.
+        let path = directory.join(DATABASE_FILE);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file
+                .sync_all()
+                .and_then(|()| File::open(directory)?.sync_all())
+                .map_err(|source| OpenLockedError::CreateDatabase {
+                    path: path.clone(),
+                    source,
+                })?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(OpenLockedError::CreateDatabase { path, source }),
+        }
+        let mut connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|source| OpenLockedError::Open {
+            path: path.clone(),
+            source,
+        })?;
+
+        // Read only, before anything writes: a database that is refused stays byte for byte as
+        // it was.
+        // Only what SQLite itself calls corrupt is "damaged"; anything else (busy, I/O) is a
+        // failure to open, which a later attempt may not meet.
+        let damaged = |path: &Path, error: rusqlite::Error| match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt) => {
+                OpenLockedError::Damaged {
+                    path: path.to_path_buf(),
+                    detail: Damage::Sqlite(error),
+                }
+            }
+            _ => OpenLockedError::Read {
+                path: path.to_path_buf(),
+                detail: error,
+            },
+        };
+        let read_pragma = |connection: &Connection, pragma: &str| {
+            connection.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
+        };
+        let application_id =
+            read_pragma(&connection, "application_id").map_err(|error| damaged(&path, error))?;
+        let user_version =
+            read_pragma(&connection, "user_version").map_err(|error| damaged(&path, error))?;
+        let objects: i64 = connection
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(|error| damaged(&path, error))?;
+        let header = match (application_id, user_version, objects) {
+            (0, 0, 0) => Header::Fresh,
+            (APPLICATION_ID, SCHEMA_VERSION, _) => Header::Current,
+            (APPLICATION_ID, found, _) => {
+                return Err(OpenLockedError::SchemaMismatch {
+                    path,
+                    found,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+            _ => return Err(OpenLockedError::NotPdrive(path)),
+        };
+        if matches!(header, Header::Current) {
+            let mut verdicts: Vec<String> = Vec::new();
+            {
+                let mut statement = connection
+                    .prepare("PRAGMA quick_check(10)")
+                    .map_err(|error| damaged(&path, error))?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| damaged(&path, error))?;
+                for row in rows {
+                    verdicts.push(row.map_err(|error| damaged(&path, error))?);
+                }
+            }
+            if verdicts != ["ok"] {
+                return Err(OpenLockedError::Damaged {
+                    path,
+                    detail: Damage::Check(verdicts),
+                });
+            }
+        }
+
+        let configure = |setting: Setting| {
+            let path = &path;
+            move |source| OpenLockedError::Configure {
+                path: path.clone(),
+                setting,
+                source,
+            }
+        };
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(configure(Setting::JournalMode))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(OpenLockedError::Refused {
+                path: path.clone(),
+                setting: Setting::JournalMode,
+            });
+        }
+        connection
+            .execute_batch("PRAGMA synchronous = FULL")
+            .map_err(configure(Setting::Synchronous))?;
+        let synchronous =
+            read_pragma(&connection, "synchronous").map_err(configure(Setting::Synchronous))?;
+        // 2 is FULL.
+        if synchronous != 2 {
+            return Err(OpenLockedError::Refused {
+                path: path.clone(),
+                setting: Setting::Synchronous,
+            });
+        }
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(configure(Setting::ForeignKeys))?;
+        let foreign_keys =
+            read_pragma(&connection, "foreign_keys").map_err(configure(Setting::ForeignKeys))?;
+        if foreign_keys != 1 {
+            return Err(OpenLockedError::Refused {
+                path: path.clone(),
+                setting: Setting::ForeignKeys,
+            });
+        }
+
+        if matches!(header, Header::Fresh) {
+            let create_schema = |source| OpenLockedError::CreateSchema {
+                path: path.clone(),
+                source,
+            };
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(create_schema)?;
+            transaction
+                .execute_batch(SCHEMA)
+                .and_then(|()| {
+                    transaction.execute_batch(&format!(
+                        "PRAGMA application_id = {APPLICATION_ID}; \
+                         PRAGMA user_version = {SCHEMA_VERSION};"
+                    ))
+                })
+                .map_err(create_schema)?;
+            transaction.commit().map_err(create_schema)?;
+        }
+
+        Ok(Self {
+            connection,
+            path,
+            _lock: lock,
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OpenStateError {
     #[error("cannot create the state folder {}: {source}", .path.display())]
@@ -318,9 +635,13 @@ pub enum OpenStateError {
          to start over from a merge of both sides (nothing is deleted)",
         .path.display()
     )]
-    Damaged { path: PathBuf, detail: String },
+    Damaged { path: PathBuf, detail: Damage },
     #[error("cannot read the state database {}: {detail}", .path.display())]
-    Read { path: PathBuf, detail: String },
+    Read {
+        path: PathBuf,
+        #[source]
+        detail: rusqlite::Error,
+    },
     #[error("cannot set {setting} on the state database {}: {source}", .path.display())]
     Configure {
         path: PathBuf,
@@ -338,225 +659,48 @@ pub enum OpenStateError {
     },
 }
 
-/// The open state database. Dropping it closes the database, then releases the lock.
-pub struct StateDb {
-    connection: Connection,
-    path: PathBuf,
-    // Never read: holding the open file holds the `flock`.
-    _lock: File,
-}
-
-impl std::fmt::Debug for StateDb {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StateDb")
-            .field("path", &self.path)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Creates the state folder (0700) and takes the instance lock: one pdrive at a time on it.
-fn take_lock(directory: &Path) -> Result<File, OpenStateError> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(|source| OpenStateError::CreateDirectory {
-            path: directory.to_path_buf(),
-            source,
-        })?;
-    let lock_path = directory.join(LOCK_FILE);
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|source| OpenStateError::OpenLock {
-            path: lock_path.clone(),
-            source,
-        })?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err(OpenStateError::Locked(directory.to_path_buf()))
-        }
-        Err(std::fs::TryLockError::Error(source)) => Err(OpenStateError::Lock {
-            path: lock_path,
-            source,
-        }),
-    }
-}
-
-/// Whether the database file holds a pdrive state of this schema.
-enum Header {
-    Fresh,
-    Current,
-}
-
 impl StateDb {
     /// Opens (or creates) `<directory>/state.db`, after taking the instance lock
     /// `<directory>/lock`.
     pub fn open(directory: &Path) -> Result<Self, OpenStateError> {
-        let lock = take_lock(directory)?;
-        Self::open_locked(directory, lock)
-    }
-
-    /// Opens (or creates) `<directory>/state.db`, the instance lock already held.
-    fn open_locked(directory: &Path, lock: File) -> Result<Self, OpenStateError> {
-        // Created by us, 0600, before SQLite sees it; SQLite gives its `-wal` and `-shm` files
-        // the permissions of the database. Opened below without `SQLITE_OPEN_CREATE`.
-        let path = directory.join(DATABASE_FILE);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => file
-                .sync_all()
-                .and_then(|()| File::open(directory)?.sync_all())
-                .map_err(|source| OpenStateError::CreateDatabase {
-                    path: path.clone(),
-                    source,
-                })?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(source) => return Err(OpenStateError::CreateDatabase { path, source }),
-        }
-        let mut connection = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|source| OpenStateError::Open {
-            path: path.clone(),
-            source,
+        let lock = take_lock(directory).map_err(|error| match error {
+            TakeLockError::CreateDirectory { path, source } => {
+                OpenStateError::CreateDirectory { path, source }
+            }
+            TakeLockError::OpenLock { path, source } => OpenStateError::OpenLock { path, source },
+            TakeLockError::Locked(path) => OpenStateError::Locked(path),
+            TakeLockError::Lock { path, source } => OpenStateError::Lock { path, source },
         })?;
-
-        // Read only, before anything writes: a database that is refused stays byte for byte as
-        // it was.
-        // Only what SQLite itself calls corrupt is "damaged"; anything else (busy, I/O) is a
-        // failure to open, which a later attempt may not meet.
-        let damaged = |path: &Path, error: &rusqlite::Error| match error.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt) => {
-                OpenStateError::Damaged {
-                    path: path.to_path_buf(),
-                    detail: error.to_string(),
-                }
+        Self::open_locked(directory, lock).map_err(|error| match error {
+            OpenLockedError::CreateDatabase { path, source } => {
+                OpenStateError::CreateDatabase { path, source }
             }
-            _ => OpenStateError::Read {
-                path: path.to_path_buf(),
-                detail: error.to_string(),
+            OpenLockedError::Open { path, source } => OpenStateError::Open { path, source },
+            OpenLockedError::NotPdrive(path) => OpenStateError::NotPdrive(path),
+            OpenLockedError::SchemaMismatch {
+                path,
+                found,
+                expected,
+            } => OpenStateError::SchemaMismatch {
+                path,
+                found,
+                expected,
             },
-        };
-        let read_pragma = |connection: &Connection, pragma: &str| {
-            connection.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
-        };
-        let application_id =
-            read_pragma(&connection, "application_id").map_err(|error| damaged(&path, &error))?;
-        let user_version =
-            read_pragma(&connection, "user_version").map_err(|error| damaged(&path, &error))?;
-        let objects: i64 = connection
-            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
-            .map_err(|error| damaged(&path, &error))?;
-        let header = match (application_id, user_version, objects) {
-            (0, 0, 0) => Header::Fresh,
-            (APPLICATION_ID, SCHEMA_VERSION, _) => Header::Current,
-            (APPLICATION_ID, found, _) => {
-                return Err(OpenStateError::SchemaMismatch {
-                    path,
-                    found,
-                    expected: SCHEMA_VERSION,
-                });
-            }
-            _ => return Err(OpenStateError::NotPdrive(path)),
-        };
-        if matches!(header, Header::Current) {
-            let mut verdicts: Vec<String> = Vec::new();
-            {
-                let mut statement = connection
-                    .prepare("PRAGMA quick_check(10)")
-                    .map_err(|error| damaged(&path, &error))?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|error| damaged(&path, &error))?;
-                for row in rows {
-                    verdicts.push(row.map_err(|error| damaged(&path, &error))?);
-                }
-            }
-            if verdicts != ["ok"] {
-                return Err(OpenStateError::Damaged {
-                    path,
-                    detail: verdicts.join("; "),
-                });
-            }
-        }
-
-        let configure = |setting: Setting| {
-            let path = &path;
-            move |source| OpenStateError::Configure {
-                path: path.clone(),
+            OpenLockedError::Damaged { path, detail } => OpenStateError::Damaged { path, detail },
+            OpenLockedError::Read { path, detail } => OpenStateError::Read { path, detail },
+            OpenLockedError::Configure {
+                path,
                 setting,
                 source,
-            }
-        };
-        let journal_mode: String = connection
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(configure(Setting::JournalMode))?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            return Err(OpenStateError::Refused {
-                path: path.clone(),
-                setting: Setting::JournalMode,
-            });
-        }
-        connection
-            .execute_batch("PRAGMA synchronous = FULL")
-            .map_err(configure(Setting::Synchronous))?;
-        let synchronous =
-            read_pragma(&connection, "synchronous").map_err(configure(Setting::Synchronous))?;
-        // 2 is FULL.
-        if synchronous != 2 {
-            return Err(OpenStateError::Refused {
-                path: path.clone(),
-                setting: Setting::Synchronous,
-            });
-        }
-        connection
-            .execute_batch("PRAGMA foreign_keys = ON")
-            .map_err(configure(Setting::ForeignKeys))?;
-        let foreign_keys =
-            read_pragma(&connection, "foreign_keys").map_err(configure(Setting::ForeignKeys))?;
-        if foreign_keys != 1 {
-            return Err(OpenStateError::Refused {
-                path: path.clone(),
-                setting: Setting::ForeignKeys,
-            });
-        }
-
-        if matches!(header, Header::Fresh) {
-            let create_schema = |source| OpenStateError::CreateSchema {
-                path: path.clone(),
+            } => OpenStateError::Configure {
+                path,
+                setting,
                 source,
-            };
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(create_schema)?;
-            transaction
-                .execute_batch(SCHEMA)
-                .and_then(|()| {
-                    transaction.execute_batch(&format!(
-                        "PRAGMA application_id = {APPLICATION_ID}; \
-                         PRAGMA user_version = {SCHEMA_VERSION};"
-                    ))
-                })
-                .map_err(create_schema)?;
-            transaction.commit().map_err(create_schema)?;
-        }
-
-        Ok(Self {
-            connection,
-            path,
-            _lock: lock,
+            },
+            OpenLockedError::Refused { path, setting } => OpenStateError::Refused { path, setting },
+            OpenLockedError::CreateSchema { path, source } => {
+                OpenStateError::CreateSchema { path, source }
+            }
         })
     }
 
@@ -671,17 +815,23 @@ fn stored_synced_id(id: SyncedId) -> Result<i64, UnstorableSyncedId> {
 // Proton's identifiers are checked as pdrive-proton checks those of the server: a damaged
 // database never yields an identifier that could become a path in a request.
 
-fn loaded_link(value: String) -> Result<LinkId, ids::InvalidId> {
-    ids::LinkId::new(value).map(|link| LinkId(link.as_str().into()))
+/// A stored link that Proton would not accept: the database was damaged.
+#[derive(Debug)]
+struct LoadedLinkError(ids::InvalidLinkId);
+
+fn loaded_link(value: String) -> Result<LinkId, LoadedLinkError> {
+    ids::LinkId::new(value)
+        .map(|link| LinkId(link.as_str().into()))
+        .map_err(LoadedLinkError)
 }
 
 /// A stored link that Proton would not accept: the database was damaged.
 #[derive(Debug)]
-struct StoredLinkInvalid(ids::InvalidId);
+struct StoredLinkInvalid(ids::InvalidLinkId);
 
 /// A stored revision that Proton would not accept: the database was damaged.
 #[derive(Debug)]
-struct StoredRevisionInvalid(ids::InvalidId);
+struct StoredRevisionInvalid(ids::InvalidRevisionId);
 
 /// The identifiers of one cycle's loads, each held once: a link is in the synced state and in
 /// the mirror, a folder is the parent of each of its children, a revision is in both; Proton's
@@ -713,8 +863,14 @@ impl SharedIds {
     }
 }
 
-fn loaded_volume(value: String) -> Result<VolumeId, ids::InvalidId> {
-    ids::VolumeId::new(value).map(|volume| VolumeId(volume.as_str().to_owned()))
+/// A stored volume that Proton would not accept: the database was damaged.
+#[derive(Debug)]
+struct LoadedVolumeError(ids::InvalidVolumeId);
+
+fn loaded_volume(value: String) -> Result<VolumeId, LoadedVolumeError> {
+    ids::VolumeId::new(value)
+        .map(|volume| VolumeId(volume.as_str().to_owned()))
+        .map_err(LoadedVolumeError)
 }
 
 // =============================================================================================
@@ -765,11 +921,15 @@ impl StateTransaction<'_> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum LoadSettingsError {
+pub enum ReadSettingsError {
     #[error("cannot read the settings: {0}")]
     Read(#[source] rusqlite::Error),
     #[error("the stored settings are invalid: {0}")]
-    Id(#[source] ids::InvalidId),
+    Volume(#[source] ids::InvalidVolumeId),
+    #[error("the stored settings are invalid: {0}")]
+    Link(#[source] ids::InvalidLinkId),
+    #[error("the stored settings are invalid: {0}")]
+    Share(#[source] ids::InvalidShareId),
     #[error("the stored remote folder path is invalid: {0}")]
     DisplayPath(#[source] pdrive_proton::drive::ParseDisplayPathError),
     #[error("the stored device name is invalid: {0}")]
@@ -789,16 +949,20 @@ struct StoredSettings {
     device_name: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct LoadSettingsError(#[from] ReadSettingsError);
+
 impl StateDb {
     /// `None` before `pdrive init`.
     pub fn load_settings(&self) -> Result<Option<Settings>, LoadSettingsError> {
-        read_settings(&self.connection)
+        Ok(read_settings(&self.connection)?)
     }
 }
 
 /// The settings through any connection: also that of a database set aside by `pdrive reset`,
 /// whose other tables may not be readable.
-fn read_settings(connection: &Connection) -> Result<Option<Settings>, LoadSettingsError> {
+fn read_settings(connection: &Connection) -> Result<Option<Settings>, ReadSettingsError> {
     let stored = connection
         .query_row(
             "SELECT local_root, local_root_device, local_root_inode, root_marker, volume_id,
@@ -820,7 +984,7 @@ fn read_settings(connection: &Connection) -> Result<Option<Settings>, LoadSettin
             },
         )
         .optional()
-        .map_err(LoadSettingsError::Read)?;
+        .map_err(ReadSettingsError::Read)?;
     let Some(stored) = stored else {
         return Ok(None);
     };
@@ -834,13 +998,15 @@ fn read_settings(connection: &Connection) -> Result<Option<Settings>, LoadSettin
             marker: RootMarker(stored.marker),
         },
         remote_root: RemoteRootRecord {
-            volume: loaded_volume(stored.volume).map_err(LoadSettingsError::Id)?,
-            link: loaded_link(stored.link).map_err(LoadSettingsError::Id)?,
+            volume: loaded_volume(stored.volume)
+                .map_err(|LoadedVolumeError(error)| ReadSettingsError::Volume(error))?,
+            link: loaded_link(stored.link)
+                .map_err(|LoadedLinkError(error)| ReadSettingsError::Link(error))?,
         },
-        share: ShareId::new(stored.share).map_err(LoadSettingsError::Id)?,
+        share: ShareId::new(stored.share).map_err(ReadSettingsError::Share)?,
         remote_display_path: DisplayPath::parse(&stored.display_path)
-            .map_err(LoadSettingsError::DisplayPath)?,
-        device: DeviceName::new(stored.device_name).map_err(LoadSettingsError::DeviceName)?,
+            .map_err(ReadSettingsError::DisplayPath)?,
+        device: DeviceName::new(stored.device_name).map_err(ReadSettingsError::DeviceName)?,
     }))
 }
 
@@ -894,17 +1060,21 @@ fn synced_columns(kind: &SyncedKind) -> SyncedColumns {
     }
 }
 
-fn stored_parent(parent: SyncedParent) -> Result<Option<i64>, UnstorableSyncedId> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(transparent)]
+pub struct StoredParentError(#[from] UnstorableSyncedId);
+
+fn stored_parent(parent: SyncedParent) -> Result<Option<i64>, StoredParentError> {
     match parent {
         SyncedParent::Root => Ok(None),
-        SyncedParent::Node(id) => stored_synced_id(id).map(Some),
+        SyncedParent::Node(id) => Ok(Some(stored_synced_id(id)?)),
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum InsertSyncedError {
     #[error(transparent)]
-    Parent(#[from] UnstorableSyncedId),
+    Parent(#[from] StoredParentError),
     #[error("cannot add the synced row of {name}: {source}")]
     Write {
         name: NodeName,
@@ -957,6 +1127,8 @@ impl StateTransaction<'_> {
 pub enum ReplaceSyncedError {
     #[error(transparent)]
     Id(#[from] UnstorableSyncedId),
+    #[error(transparent)]
+    Parent(#[from] StoredParentError),
     #[error("cannot rewrite synced row {}: {source}", .id.0)]
     Write {
         id: SyncedId,
@@ -1044,7 +1216,9 @@ pub enum InvalidSyncedRow {
     #[error("invalid name: {0}")]
     Name(#[source] pdrive_engine::InvalidName),
     #[error(transparent)]
-    Link(ids::InvalidId),
+    Link(ids::InvalidLinkId),
+    #[error(transparent)]
+    Revision(ids::InvalidRevisionId),
     #[error(transparent)]
     Sha1(#[from] InvalidStoredDigest),
     #[error("invalid modification time: {0}")]
@@ -1054,7 +1228,7 @@ pub enum InvalidSyncedRow {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum LoadSyncedError {
+pub enum LoadSyncedSharingError {
     #[error("cannot read the synced state: {0}")]
     Read(#[source] rusqlite::Error),
     #[error("synced row {id} is invalid: {problem}")]
@@ -1135,7 +1309,7 @@ fn loaded_synced(
                 sha1: loaded_sha1(sha1)?,
                 revision: shared
                     .revision(revision)
-                    .map_err(|invalid| InvalidSyncedRow::Link(invalid.0))?,
+                    .map_err(|invalid| InvalidSyncedRow::Revision(invalid.0))?,
             })
         }
         _ => return Err(InvalidSyncedRow::Shape),
@@ -1155,17 +1329,11 @@ fn loaded_synced(
 }
 
 impl StateDb {
-    /// The whole synced state, validated by the engine (parents, unique places, links and
-    /// identities): an inconsistent state is an error, never repaired.
-    pub fn load_synced(&self) -> Result<SyncedTree, LoadSyncedError> {
-        self.load_synced_sharing(&mut SharedIds::default())
-    }
-
     /// [`StateDb::load_synced`], its identifiers shared with the other loads of `shared`.
     pub fn load_synced_sharing(
         &self,
         shared: &mut SharedIds,
-    ) -> Result<SyncedTree, LoadSyncedError> {
+    ) -> Result<SyncedTree, LoadSyncedSharingError> {
         let mut statement = self
             .connection
             .prepare(
@@ -1173,7 +1341,7 @@ impl StateDb {
                      mtime_seconds, mtime_nanoseconds, sha1, revision_id
                  FROM synced",
             )
-            .map_err(LoadSyncedError::Read)?;
+            .map_err(LoadSyncedSharingError::Read)?;
         let rows = statement
             .query_map([], |row| {
                 Ok(StoredSynced {
@@ -1191,17 +1359,44 @@ impl StateDb {
                     revision: row.get(11)?,
                 })
             })
-            .map_err(LoadSyncedError::Read)?;
+            .map_err(LoadSyncedSharingError::Read)?;
         let mut nodes = Vec::new();
         for row in rows {
-            let stored = row.map_err(LoadSyncedError::Read)?;
+            let stored = row.map_err(LoadSyncedSharingError::Read)?;
             let id = stored.id;
             nodes.push(
                 loaded_synced(stored, shared)
-                    .map_err(|problem| LoadSyncedError::Row { id, problem })?,
+                    .map_err(|problem| LoadSyncedSharingError::Row { id, problem })?,
             );
         }
-        SyncedTree::new(nodes).map_err(LoadSyncedError::Tree)
+        SyncedTree::new(nodes).map_err(LoadSyncedSharingError::Tree)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadSyncedError {
+    #[error("cannot read the synced state: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("synced row {id} is invalid: {problem}")]
+    Row {
+        id: i64,
+        #[source]
+        problem: InvalidSyncedRow,
+    },
+    #[error("the synced state is inconsistent: {0}")]
+    Tree(#[source] pdrive_engine::InvalidSyncedTree),
+}
+
+impl StateDb {
+    /// The whole synced state, validated by the engine (parents, unique places, links and
+    /// identities): an inconsistent state is an error, never repaired.
+    pub fn load_synced(&self) -> Result<SyncedTree, LoadSyncedError> {
+        self.load_synced_sharing(&mut SharedIds::default())
+            .map_err(|error| match error {
+                LoadSyncedSharingError::Read(error) => LoadSyncedError::Read(error),
+                LoadSyncedSharingError::Row { id, problem } => LoadSyncedError::Row { id, problem },
+                LoadSyncedSharingError::Tree(error) => LoadSyncedError::Tree(error),
+            })
     }
 }
 
@@ -1407,7 +1602,9 @@ impl StateTransaction<'_> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidMirrorRow {
     #[error(transparent)]
-    Id(ids::InvalidId),
+    Link(ids::InvalidLinkId),
+    #[error(transparent)]
+    Revision(ids::InvalidRevisionId),
     #[error(transparent)]
     Sha1(#[from] InvalidStoredDigest),
     #[error("its columns do not describe a folder nor a file")]
@@ -1419,7 +1616,7 @@ pub enum InvalidMirrorRow {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum LoadMirrorError {
+pub enum LoadMirrorSharingError {
     #[error("cannot read the remote mirror: {0}")]
     Read(#[source] rusqlite::Error),
     #[error("remote node {link} is invalid in the mirror: {problem}")]
@@ -1473,12 +1670,12 @@ fn loaded_mirror(
         (FILE, None, None, Some(revision)) => MirrorKind::File(MirrorFile {
             revision: shared
                 .revision(revision)
-                .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
+                .map_err(|invalid| InvalidMirrorRow::Revision(invalid.0))?,
             previous_revision: stored
                 .previous_revision
                 .map(|revision| shared.revision(revision))
                 .transpose()
-                .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
+                .map_err(|invalid| InvalidMirrorRow::Revision(invalid.0))?,
             size: stored.size.map(|size| FileSize(loaded_u64(size))),
             sha1: stored.sha1.map(loaded_sha1).transpose()?,
         }),
@@ -1495,10 +1692,10 @@ fn loaded_mirror(
     Ok(MirrorNode {
         link: shared
             .link(stored.link)
-            .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
+            .map_err(|invalid| InvalidMirrorRow::Link(invalid.0))?,
         parent: shared
             .link(stored.parent)
-            .map_err(|invalid| InvalidMirrorRow::Id(invalid.0))?,
+            .map_err(|invalid| InvalidMirrorRow::Link(invalid.0))?,
         name: stored
             .name
             .map_or(MirrorName::Undecryptable, MirrorName::Decrypted),
@@ -1512,16 +1709,11 @@ fn loaded_mirror(
 }
 
 impl StateDb {
-    /// Every node of the mirror, gone ones included, ordered by link.
-    pub fn load_mirror(&self) -> Result<Vec<MirrorNode>, LoadMirrorError> {
-        self.load_mirror_sharing(&mut SharedIds::default())
-    }
-
     /// [`StateDb::load_mirror`], its identifiers shared with the other loads of `shared`.
     pub fn load_mirror_sharing(
         &self,
         shared: &mut SharedIds,
-    ) -> Result<Vec<MirrorNode>, LoadMirrorError> {
+    ) -> Result<Vec<MirrorNode>, LoadMirrorSharingError> {
         let mut statement = self
             .connection
             .prepare(
@@ -1530,7 +1722,7 @@ impl StateDb {
                      seen_generation
                  FROM remote_node ORDER BY link_id",
             )
-            .map_err(LoadMirrorError::Read)?;
+            .map_err(LoadMirrorSharingError::Read)?;
         let rows = statement
             .query_map([], |row| {
                 Ok(StoredMirror {
@@ -1548,17 +1740,28 @@ impl StateDb {
                     generation: row.get(11)?,
                 })
             })
-            .map_err(LoadMirrorError::Read)?;
+            .map_err(LoadMirrorSharingError::Read)?;
         let mut nodes = Vec::new();
         for row in rows {
-            let stored = row.map_err(LoadMirrorError::Read)?;
+            let stored = row.map_err(LoadMirrorSharingError::Read)?;
             let link = stored.link.clone();
             nodes.push(
                 loaded_mirror(stored, shared)
-                    .map_err(|problem| LoadMirrorError::Row { link, problem })?,
+                    .map_err(|problem| LoadMirrorSharingError::Row { link, problem })?,
             );
         }
         Ok(nodes)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct LoadMirrorError(#[from] LoadMirrorSharingError);
+
+impl StateDb {
+    /// Every node of the mirror, gone ones included, ordered by link.
+    pub fn load_mirror(&self) -> Result<Vec<MirrorNode>, LoadMirrorError> {
+        Ok(self.load_mirror_sharing(&mut SharedIds::default())?)
     }
 }
 
@@ -1860,7 +2063,7 @@ impl StateTransaction<'_> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidDirtyRow {
     #[error(transparent)]
-    Id(ids::InvalidId),
+    Id(ids::InvalidLinkId),
     #[error("unknown reason `{0}`")]
     Reason(String),
 }
@@ -1914,7 +2117,7 @@ impl StateDb {
             };
             lines.push(DirtyLine {
                 link: loaded_link(link.clone())
-                    .map_err(|error| invalid(InvalidDirtyRow::Id(error)))?,
+                    .map_err(|LoadedLinkError(error)| invalid(InvalidDirtyRow::Id(error)))?,
                 reason,
                 first_seen: UnixSeconds(first_seen),
                 not_before: UnixSeconds(not_before),
@@ -1984,7 +2187,7 @@ pub enum LoadScansError {
     Row {
         link: String,
         #[source]
-        problem: ids::InvalidId,
+        problem: ids::InvalidLinkId,
     },
     #[error("unknown examination depth `{0}`")]
     Depth(String),
@@ -2011,7 +2214,7 @@ impl StateDb {
                 _ => return Err(LoadScansError::Depth(depth)),
             };
             let link = loaded_link(link.clone())
-                .map_err(|problem| LoadScansError::Row { link, problem })?;
+                .map_err(|LoadedLinkError(problem)| LoadScansError::Row { link, problem })?;
             scans.push((link, depth));
         }
         Ok(scans)
@@ -2230,7 +2433,7 @@ pub enum InvalidIntentRow {
     #[error(transparent)]
     Path(#[from] InvalidStoredPath),
     #[error(transparent)]
-    Link(ids::InvalidId),
+    Link(ids::InvalidLinkId),
     #[error(transparent)]
     SetsAside(#[from] InvalidStoredId),
     #[error("its columns do not describe an intent")]
@@ -2353,7 +2556,7 @@ impl StateDb {
                 .map_err(LoadIntentsError::Read)?
             {
                 remote.push(loaded_link(link.map_err(LoadIntentsError::Read)?).map_err(
-                    |problem| LoadIntentsError::Row {
+                    |LoadedLinkError(problem)| LoadIntentsError::Row {
                         id,
                         problem: InvalidIntentRow::Link(problem),
                     },
@@ -2914,10 +3117,21 @@ pub struct SetAside {
     pub settings: Option<Settings>,
 }
 
+/// Why the settings could not be saved in the new database.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveSettingsFailure {
+    #[error(transparent)]
+    Begin(#[from] BeginError),
+    #[error(transparent)]
+    Save(#[from] SaveSettingsError),
+    #[error(transparent)]
+    Commit(#[from] CommitError),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SetAsideError {
     #[error(transparent)]
-    Lock(OpenStateError),
+    Lock(TakeLockError),
     #[error("there is no state database in {} to set aside", .0.display())]
     Missing(PathBuf),
     #[error("no free name to set {} aside", .0.display())]
@@ -2938,14 +3152,18 @@ pub enum SetAsideError {
     Create {
         backup: PathBuf,
         #[source]
-        source: OpenStateError,
+        source: OpenLockedError,
     },
     #[error(
         "the state database was set aside as {}, but its settings cannot be saved in the new \
          one: {reason}",
         .backup.display()
     )]
-    SaveSettings { backup: PathBuf, reason: String },
+    SaveSettings {
+        backup: PathBuf,
+        #[source]
+        reason: SaveSettingsFailure,
+    },
 }
 
 /// The settings of a database that does not open, read without changing a byte of it (read only:
@@ -3035,12 +3253,10 @@ impl StateDb {
         if let Some(settings) = &settings {
             let saved = db
                 .begin()
-                .map_err(|error| error.to_string())
+                .map_err(SaveSettingsFailure::Begin)
                 .and_then(|transaction| {
-                    transaction
-                        .save_settings(settings)
-                        .map_err(|error| error.to_string())?;
-                    transaction.commit().map_err(|error| error.to_string())
+                    transaction.save_settings(settings)?;
+                    Ok(transaction.commit()?)
                 });
             if let Err(reason) = saved {
                 return Err(SetAsideError::SaveSettings { backup, reason });

@@ -28,12 +28,17 @@ dépendance de test. Chaque dépendance externe est justifiée par un commentair
 
 ```sh
 cargo build --release      # target/release/pdrive
-./gate.sh                  # formatage, clippy -D warnings, build, tous les tests
+./gate.sh                  # formatage, conformité, clippy -D warnings, build, tous les tests
 ```
 
-`./gate.sh` doit être vert avant tout commit ; on n'affaiblit jamais un test ni une règle de lint
-pour y arriver. Les lints du workspace (`Cargo.toml`) interdisent `unsafe`, `unwrap`, `expect`,
-`panic` et l'indexation en production ; `clippy.toml` les permet dans les tests.
+`./gate.sh` doit être vert avant tout commit ; on n'affaiblit jamais un test, une règle de lint ni
+un compteur pour y arriver. Les lints du workspace (`Cargo.toml`) interdisent `unsafe`, `unwrap`,
+`expect`, `panic` et l'indexation en production ; `clippy.toml` les permet dans les tests.
+`./conformity.sh` (lancé par la gate) compte dans le code de production les `Result<…, String>`,
+les `unwrap`/`expect` sans `#[expect(…, reason = …)]` et les fonctions publiques qui prennent un
+`bool` : tous doivent rester à zéro. Le code suit le skill `rust-developer` de Louis : une erreur
+dédiée par fonction faillible, définie juste au-dessus d'elle, avec les seules exceptions
+d'ARCHITECTURE § 16.
 
 Rien dans la gate ne touche le réseau, le vrai trousseau ni le dossier personnel : dossiers
 temporaires, faux serveur, magasins en mémoire. Certains tests lancent des programmes de la

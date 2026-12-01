@@ -203,7 +203,8 @@ Installation et réglage : [`packaging/omarchy-plugin/README.md`](../packaging/o
 | `Needs attention` avec un trousseau verrouillé | Déverrouille gnome-keyring ; le démon réessaie toutes les minutes, sans jamais ouvrir de fenêtre. |
 | `Needs attention: the local folder …` (introuvable, vidé, remplacé) | Remets le dossier (disque monté, dossier restauré) : le démon reprend seul dans la minute. Si le changement est voulu, `pdrive reset`. |
 | `Waiting: N deletions need confirmation …` | Vérifie que ces suppressions sont voulues, puis `pdrive resume --allow-deletions` ; sinon remets les fichiers, ou `pdrive reset`. |
-| `Offline` | Rien à faire : pdrive reprend quand Proton répond. |
+| `Offline` | Rien à faire : pdrive reprend quand Proton répond, y compris après une coupure en plein envoi. |
+| `Warning: the refreshed session could not be saved …` | La session renouvelée n'a pas pu être enregistrée (trousseau verrouillé, disque plein) : corrige la cause, puis `pdrive login`. |
 | `Error: Proton Drive: …` | Proton refuse (vérification humaine, accès refusé) : ne relance pas en boucle, lis le journal. |
 | `Not set up: run pdrive init …` | `pdrive init --local <dossier> --remote <chemin>`. |
 | `pdrive is already set up: it syncs … with …` | Une configuration existe déjà ; voir « Pour changer de dossier ». |

@@ -48,11 +48,12 @@ const PROTON_READ_DELAY: DelaySeconds = DelaySeconds(3);
 /// Longest chain of folders not yet unlocked that is unlocked to decrypt one node.
 const MAX_UNLOCK_DEPTH: usize = 64;
 
-/// Why a node could not be read, or made ready for a write.
-enum Fetch {
-    SignedOut,
-    Unreachable(String),
-    Failed(String),
+/// Whether a folder is below the synced root, its key now at hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Inside,
+    /// Not below the synced root, gone, or not a folder whose key opens.
+    Outside,
 }
 
 /// What a failed read of nodes by ID says about Proton: anything but a request that failed (an
@@ -69,9 +70,9 @@ fn read_links_failure(error: &proton_drive::ReadLinksError) -> FailureKind {
 fn read_nodes_failure(error: &proton_drive::ReadNodesError) -> FailureKind {
     match error {
         proton_drive::ReadNodesError::Read(read) => read_links_failure(read),
-        proton_drive::ReadNodesError::NoServerTime | proton_drive::ReadNodesError::Link(_) => {
-            FailureKind::Refused
-        }
+        proton_drive::ReadNodesError::NoServerTime
+        | proton_drive::ReadNodesError::State(_)
+        | proton_drive::ReadNodesError::Link(_) => FailureKind::Refused,
     }
 }
 
@@ -79,6 +80,106 @@ fn link_states_failure(error: &proton_drive::ReadLinkStatesError) -> FailureKind
     match error {
         proton_drive::ReadLinkStatesError::Read(read) => read_links_failure(read),
         proton_drive::ReadLinkStatesError::Link(_) => FailureKind::Refused,
+    }
+}
+
+// What a failed write says about Proton: only a request that got no answer is `NoAnswer` (the
+// network, a server in trouble), whatever step it was; everything else is refused, and the same
+// would happen again.
+
+fn sandbox_failure(error: &proton_drive::CheckSandboxError) -> FailureKind {
+    match error {
+        proton_drive::CheckSandboxError::Read(read) => read_links_failure(read),
+        proton_drive::CheckSandboxError::Refused(_) => FailureKind::Refused,
+    }
+}
+
+fn create_folder_failure(error: &proton_drive::CreateFolderError) -> FailureKind {
+    match error {
+        proton_drive::CreateFolderError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::CreateFolderError::Create(proton_drive::CreateFolderInError::Request(
+            request,
+        )) => request.kind(),
+        proton_drive::CreateFolderError::Sandbox(_)
+        | proton_drive::CreateFolderError::Create(_) => FailureKind::Refused,
+    }
+}
+
+fn abort_failure(cause: &AbortCause) -> FailureKind {
+    match cause {
+        AbortCause::Verification(request)
+        | AbortCause::CommitRefused(request)
+        | AbortCause::Block(
+            proton_drive::UploadBlockError::Storage { error: request, .. }
+            | proton_drive::UploadBlockError::Link(proton_drive::UploadLinkError::BlockRequest {
+                error: request,
+                ..
+            }),
+        ) => request.kind(),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn upload_failure(error: &proton_drive::UploadError) -> FailureKind {
+    match error {
+        proton_drive::UploadError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::UploadError::DraftRefused(request)
+        | proton_drive::UploadError::DraftUnknown(request) => request.kind(),
+        proton_drive::UploadError::Aborted { cause, .. } => abort_failure(cause),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn upload_revision_failure(error: &proton_drive::UploadRevisionSeenError) -> FailureKind {
+    match error {
+        proton_drive::UploadRevisionSeenError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::UploadRevisionSeenError::Read(read) => read_links_failure(read),
+        proton_drive::UploadRevisionSeenError::DraftRefused { error: request, .. }
+        | proton_drive::UploadRevisionSeenError::DraftUnknown(request) => request.kind(),
+        proton_drive::UploadRevisionSeenError::Aborted { cause, .. } => abort_failure(cause),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn download_failure(error: &proton_drive::DownloadSeenError) -> FailureKind {
+    match error {
+        proton_drive::DownloadSeenError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::DownloadSeenError::Read(read) => read_links_failure(read),
+        proton_drive::DownloadSeenError::Page(proton_drive::RevisionPageError::Request(
+            request,
+        ))
+        | proton_drive::DownloadSeenError::SignerKeys(
+            proton_drive::FetchPublicKeysError::Request(request),
+        )
+        | proton_drive::DownloadSeenError::Storage { error: request, .. } => request.kind(),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn rename_failure(error: &proton_drive::RenameError) -> FailureKind {
+    match error {
+        proton_drive::RenameError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::RenameError::Read(read) => read_links_failure(read),
+        proton_drive::RenameError::Request(request) => request.kind(),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn move_failure(error: &proton_drive::MoveNodeError) -> FailureKind {
+    match error {
+        proton_drive::MoveNodeError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::MoveNodeError::Read(read) => read_links_failure(read),
+        proton_drive::MoveNodeError::Request(request) => request.kind(),
+        _ => FailureKind::Refused,
+    }
+}
+
+fn trash_failure(error: &proton_drive::TrashError) -> FailureKind {
+    match &error.0 {
+        proton_drive::ChangeTrashStateError::Ancestry(ancestry) => sandbox_failure(ancestry),
+        proton_drive::ChangeTrashStateError::Read(read) => read_links_failure(read),
+        proton_drive::ChangeTrashStateError::Request(request) => request.kind(),
+        _ => FailureKind::Refused,
     }
 }
 
@@ -116,6 +217,19 @@ fn engine_link(link: &ids::LinkId) -> LinkId {
 
 fn proton_link(link: &LinkId) -> Option<ids::LinkId> {
     ids::LinkId::new(link.0.to_string()).ok()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read nodes by ID: {0}")]
+struct ProtonLinksError(#[source] ids::InvalidLinkId);
+
+/// The links to read by ID, all of them: a stored link is always valid (the database checks
+/// it), and one that is not cannot be left out, as a node absent from the answer does not exist.
+fn proton_links(links: &[LinkId]) -> Result<Vec<ids::LinkId>, ProtonLinksError> {
+    links
+        .iter()
+        .map(|link| ids::LinkId::new(link.0.to_string()).map_err(ProtonLinksError))
+        .collect()
 }
 
 fn proton_revision(revision: &RevisionId) -> Option<ids::RevisionId> {
@@ -181,39 +295,72 @@ impl<'a> ProtonDrive<'a> {
         self.listed.get(link).and_then(ListedNode::folder)
     }
 
-    fn fetch_failure(&self, kind: FailureKind, message: String) -> Fetch {
-        match kind {
-            _ if self.client.is_signed_out() => Fetch::SignedOut,
-            FailureKind::NoAnswer => Fetch::Unreachable(message),
-            FailureKind::Refused => Fetch::Failed(message),
-        }
+    /// Whether the node of the last listing is still where the plan expects it.
+    fn is_at(listed: &ListedNode, place: &RemotePlace) -> bool {
+        let node = listed.node();
+        node.parent.as_ref().map(engine_link).as_ref() == Some(&place.parent)
+            && node
+                .name
+                .as_ref()
+                .is_ok_and(|name| name.as_str() == place.name.as_str())
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a NodeName is only built by NodeName::new, which refuses what NewName::new \
+                  refuses: an empty name, more than 255 bytes, `.` or `..`, `/` and NUL"
+    )]
+    fn new_name(place: &RemotePlace) -> NewName {
+        NewName::new(place.name.as_str().to_owned()).expect("a NodeName is a valid new name")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read nodes by ID: {0}")]
+struct ReadRawError(#[source] proton_drive::ReadNodesError);
+
+impl ProtonDrive<'_> {
     /// Each of `ids` read by ID, decrypted when its parent's key is at hand.
-    fn read_raw(&self, ids: &[ids::LinkId]) -> Result<HashMap<ids::LinkId, NodeRead>, Fetch> {
+    fn read_raw(
+        &self,
+        ids: &[ids::LinkId],
+    ) -> Result<HashMap<ids::LinkId, NodeRead>, ReadRawError> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
         proton_drive::read_nodes(self.client, self.account, self.my_files, ids, &|parent| {
             self.folder_key(parent)
         })
-        .map_err(|error| {
-            self.fetch_failure(
-                read_nodes_failure(&error),
-                format!("cannot read nodes by ID: {error}"),
-            )
-        })
+        .map_err(ReadRawError)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+enum UnlockError {
+    #[error("cannot read nodes by ID: {0}")]
+    Placement(#[source] proton_drive::ReadLinkStatesError),
+    #[error(transparent)]
+    Read(ReadRawError),
+}
+
+impl UnlockError {
+    fn kind(&self) -> FailureKind {
+        match self {
+            Self::Placement(error) => link_states_failure(error),
+            Self::Read(ReadRawError(error)) => read_nodes_failure(error),
+        }
+    }
+}
+
+impl ProtonDrive<'_> {
     /// Makes the key of `folder` available if it is below the synced root: reads its chain of
-    /// parents up to a folder already unlocked, then decrypts it downwards. `false`: not below
-    /// the synced root (or gone, or not a folder whose key opens). `outside` remembers, for one
-    /// read, the folders found not to be below it.
+    /// parents up to a folder already unlocked, then decrypts it downwards. `outside` remembers,
+    /// for one read, the folders found not to be below it.
     fn unlock(
         &mut self,
         folder: &ids::LinkId,
         outside: &mut HashSet<ids::LinkId>,
-    ) -> Result<bool, Fetch> {
+    ) -> Result<Reach, UnlockError> {
         let mut chain: Vec<ids::LinkId> = Vec::new();
         let mut current = folder.clone();
         let mut reached = false;
@@ -228,12 +375,7 @@ impl<'a> ProtonDrive<'a> {
             chain.push(current.clone());
             let placement =
                 read_link_states(self.client, self.my_files, std::slice::from_ref(&current))
-                    .map_err(|error| {
-                        self.fetch_failure(
-                            link_states_failure(&error),
-                            format!("cannot read nodes by ID: {error}"),
-                        )
-                    })?;
+                    .map_err(UnlockError::Placement)?;
             match placement
                 .get(&current)
                 .and_then(|state| state.parent.clone())
@@ -244,27 +386,50 @@ impl<'a> ProtonDrive<'a> {
         }
         if !reached {
             outside.extend(chain);
-            return Ok(false);
+            return Ok(Reach::Outside);
         }
         for link in chain.iter().rev() {
-            let mut read = self.read_raw(std::slice::from_ref(link))?;
+            let mut read = self
+                .read_raw(std::slice::from_ref(link))
+                .map_err(UnlockError::Read)?;
             match read.remove(link) {
                 Some(NodeRead::Decoded(listed)) if listed.folder().is_some() => {
                     self.listed.insert(link.clone(), *listed);
                 }
-                _ => return Ok(false),
+                _ => return Ok(Reach::Outside),
             }
         }
-        Ok(true)
+        Ok(Reach::Inside)
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+enum ReadNodeError {
+    #[error(transparent)]
+    Read(ReadRawError),
+    #[error(transparent)]
+    Unlock(UnlockError),
+}
+
+impl ReadNodeError {
+    fn kind(&self) -> FailureKind {
+        match self {
+            Self::Read(ReadRawError(error)) => read_nodes_failure(error),
+            Self::Unlock(error) => error.kind(),
+        }
+    }
+}
+
+impl ProtonDrive<'_> {
     /// The node `link` as Proton has it now, decrypted; `None` if it is gone or not below the
     /// synced root, or cannot be decrypted.
-    fn read_node(&mut self, link: &LinkId) -> Result<Option<ListedNode>, Fetch> {
+    fn read_node(&mut self, link: &LinkId) -> Result<Option<ListedNode>, ReadNodeError> {
         let Some(id) = proton_link(link) else {
             return Ok(None);
         };
-        let mut read = self.read_raw(std::slice::from_ref(&id))?;
+        let mut read = self
+            .read_raw(std::slice::from_ref(&id))
+            .map_err(ReadNodeError::Read)?;
         let parent = match read.remove(&id) {
             Some(NodeRead::Decoded(listed)) => return Ok(Some(*listed)),
             Some(NodeRead::Locked(locked)) => locked.parent,
@@ -273,73 +438,37 @@ impl<'a> ProtonDrive<'a> {
         let Some(parent) = parent else {
             return Ok(None);
         };
-        if !self.unlock(&parent, &mut HashSet::new())? {
-            return Ok(None);
+        match self
+            .unlock(&parent, &mut HashSet::new())
+            .map_err(ReadNodeError::Unlock)?
+        {
+            Reach::Inside => {}
+            Reach::Outside => return Ok(None),
         }
         Ok(
-            match self.read_raw(std::slice::from_ref(&id))?.remove(&id) {
+            match self
+                .read_raw(std::slice::from_ref(&id))
+                .map_err(ReadNodeError::Read)?
+                .remove(&id)
+            {
                 Some(NodeRead::Decoded(listed)) => Some(*listed),
                 Some(NodeRead::Locked(_)) | None => None,
             },
         )
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct EnsureFolderError(#[from] UnlockError);
+
+impl ProtonDrive<'_> {
     /// The folder `link` (the synced root or below), unlocked now if it is not yet.
-    fn ensure_folder(&mut self, link: &LinkId) -> Result<bool, Fetch> {
+    fn ensure_folder(&mut self, link: &LinkId) -> Result<Reach, EnsureFolderError> {
         let Some(id) = proton_link(link) else {
-            return Ok(false);
+            return Ok(Reach::Outside);
         };
-        self.unlock(&id, &mut HashSet::new())
-    }
-
-    /// Reads `ids`, unlocking the parents of those below the synced root, and keeps every folder
-    /// decrypted.
-    fn read_decoded(
-        &mut self,
-        ids: &[ids::LinkId],
-    ) -> Result<HashMap<ids::LinkId, ReadNode>, Fetch> {
-        let mut reads = self.read_raw(ids)?;
-        let mut outside: HashSet<ids::LinkId> = HashSet::new();
-        let mut again: Vec<ids::LinkId> = Vec::new();
-        let locked: Vec<(ids::LinkId, ids::LinkId)> = reads
-            .iter()
-            .filter_map(|(id, read)| match read {
-                NodeRead::Locked(locked) => {
-                    locked.parent.clone().map(|parent| (id.clone(), parent))
-                }
-                NodeRead::Decoded(_) => None,
-            })
-            .collect();
-        for (id, parent) in locked {
-            if self.unlock(&parent, &mut outside)? {
-                again.push(id);
-            }
-        }
-        reads.extend(self.read_raw(&again)?);
-        let mut answer = HashMap::with_capacity(reads.len());
-        for (id, read) in reads {
-            answer.insert(id.clone(), engine_read(&read));
-            if let NodeRead::Decoded(listed) = read
-                && listed.folder().is_some()
-            {
-                self.listed.insert(id, *listed);
-            }
-        }
-        Ok(answer)
-    }
-
-    /// Whether the node of the last listing is still where the plan expects it.
-    fn is_at(listed: &ListedNode, place: &RemotePlace) -> bool {
-        let node = listed.node();
-        node.parent.as_ref().map(engine_link).as_ref() == Some(&place.parent)
-            && node
-                .name
-                .as_ref()
-                .is_ok_and(|name| name.as_str() == place.name.as_str())
-    }
-
-    fn new_name(place: &RemotePlace) -> Result<NewName, String> {
-        NewName::new(place.name.as_str().to_owned()).map_err(|error| error.to_string())
+        Ok(self.unlock(&id, &mut HashSet::new())?)
     }
 }
 
@@ -467,24 +596,67 @@ impl RemoteDrive for ProtonDrive<'_> {
         &mut self,
         links: &[LinkId],
     ) -> Result<HashMap<LinkId, ReadNode>, ReadNodesError> {
-        // A stored link is always valid (the database checks it); skip one that is not.
-        let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
-        let reads = self.read_decoded(&ids).map_err(|failure| match failure {
-            Fetch::SignedOut => ReadNodesError::SignedOut,
-            Fetch::Unreachable(message) => ReadNodesError::Unreachable(message),
-            Fetch::Failed(message) => ReadNodesError::Failed(message),
+        let ids = proton_links(links).map_err(|error| ReadNodesError::Failed(error.to_string()))?;
+        let failed = |error: &dyn std::fmt::Display, kind: FailureKind, signed_out: bool| match kind
+        {
+            _ if signed_out => ReadNodesError::SignedOut,
+            FailureKind::NoAnswer => ReadNodesError::Unreachable(error.to_string()),
+            FailureKind::Refused => ReadNodesError::Failed(error.to_string()),
+        };
+        // Read once; the parents of those below the synced root unlocked, those read again;
+        // every folder decrypted kept.
+        let mut reads = self.read_raw(&ids).map_err(|error| {
+            failed(
+                &error,
+                read_nodes_failure(&error.0),
+                self.client.is_signed_out(),
+            )
         })?;
-        Ok(reads
-            .into_iter()
-            .map(|(id, read)| (engine_link(&id), read))
-            .collect())
+        let mut outside: HashSet<ids::LinkId> = HashSet::new();
+        let mut again: Vec<ids::LinkId> = Vec::new();
+        let locked: Vec<(ids::LinkId, ids::LinkId)> = reads
+            .iter()
+            .filter_map(|(id, read)| match read {
+                NodeRead::Locked(locked) => {
+                    locked.parent.clone().map(|parent| (id.clone(), parent))
+                }
+                NodeRead::Decoded(_) => None,
+            })
+            .collect();
+        for (id, parent) in locked {
+            match self.unlock(&parent, &mut outside) {
+                Ok(Reach::Inside) => again.push(id),
+                Ok(Reach::Outside) => {}
+                Err(error) => {
+                    return Err(failed(&error, error.kind(), self.client.is_signed_out()));
+                }
+            }
+        }
+        reads.extend(self.read_raw(&again).map_err(|error| {
+            failed(
+                &error,
+                read_nodes_failure(&error.0),
+                self.client.is_signed_out(),
+            )
+        })?);
+        let mut answer = HashMap::with_capacity(reads.len());
+        for (id, read) in reads {
+            answer.insert(engine_link(&id), engine_read(&read));
+            if let NodeRead::Decoded(listed) = read
+                && listed.folder().is_some()
+            {
+                self.listed.insert(id, *listed);
+            }
+        }
+        Ok(answer)
     }
 
     fn read_placements(
         &mut self,
         links: &[LinkId],
     ) -> Result<HashMap<LinkId, Placement>, ReadPlacementsError> {
-        let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
+        let ids =
+            proton_links(links).map_err(|error| ReadPlacementsError::Failed(error.to_string()))?;
         let states = read_link_states(self.client, self.my_files, &ids).map_err(|error| {
             let message = format!("cannot read nodes by ID: {error}");
             match link_states_failure(&error) {
@@ -533,13 +705,16 @@ impl RemoteDrive for ProtonDrive<'_> {
     }
 
     fn create_folder(&mut self, at: &RemotePlace) -> Result<LinkId, CreateFolderError> {
-        let name = Self::new_name(at).map_err(CreateFolderError::Failed)?;
+        let name = Self::new_name(at);
         match self.ensure_folder(&at.parent) {
-            Ok(true) => {}
-            Ok(false) => return Err(CreateFolderError::Changed),
-            Err(Fetch::SignedOut) => return Err(CreateFolderError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(CreateFolderError::Failed(message));
+            Ok(Reach::Inside) => {}
+            Ok(Reach::Outside) => return Err(CreateFolderError::Changed),
+            Err(_) if self.client.is_signed_out() => return Err(CreateFolderError::SignedOut),
+            Err(error) => {
+                return Err(match error.0.kind() {
+                    FailureKind::NoAnswer => CreateFolderError::Unreachable(error.to_string()),
+                    FailureKind::Refused => CreateFolderError::Failed(error.to_string()),
+                });
             }
         }
         let Some(parent) = self.folder(&at.parent) else {
@@ -552,13 +727,18 @@ impl RemoteDrive for ProtonDrive<'_> {
                 Ok(engine_link(&link))
             }
             Err(_) if self.client.is_signed_out() => Err(CreateFolderError::SignedOut),
-            Err(proton_drive::CreateFolderError::AlreadyExists { conflict }) => {
-                Err(CreateFolderError::NameTaken {
-                    conflict: conflict.as_ref().map(engine_link),
-                })
-            }
-            Err(proton_drive::CreateFolderError::ParentNotFound) => Err(CreateFolderError::Changed),
-            Err(error) => Err(CreateFolderError::Failed(error.to_string())),
+            Err(proton_drive::CreateFolderError::Create(
+                proton_drive::CreateFolderInError::AlreadyExists { conflict },
+            )) => Err(CreateFolderError::NameTaken {
+                conflict: conflict.as_ref().map(engine_link),
+            }),
+            Err(proton_drive::CreateFolderError::Create(
+                proton_drive::CreateFolderInError::ParentNotFound,
+            )) => Err(CreateFolderError::Changed),
+            Err(error) => Err(match create_folder_failure(&error) {
+                FailureKind::NoAnswer => CreateFolderError::Unreachable(error.to_string()),
+                FailureKind::Refused => CreateFolderError::Failed(error.to_string()),
+            }),
         }
     }
 
@@ -569,13 +749,16 @@ impl RemoteDrive for ProtonDrive<'_> {
         size: FileSize,
         modified: ModificationTime,
     ) -> Result<UploadedFile, UploadError> {
-        let name = Self::new_name(at).map_err(UploadError::Failed)?;
+        let name = Self::new_name(at);
         match self.ensure_folder(&at.parent) {
-            Ok(true) => {}
-            Ok(false) => return Err(UploadError::Changed),
-            Err(Fetch::SignedOut) => return Err(UploadError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(UploadError::Failed(message));
+            Ok(Reach::Inside) => {}
+            Ok(Reach::Outside) => return Err(UploadError::Changed),
+            Err(_) if self.client.is_signed_out() => return Err(UploadError::SignedOut),
+            Err(error) => {
+                return Err(match error.0.kind() {
+                    FailureKind::NoAnswer => UploadError::Unreachable(error.to_string()),
+                    FailureKind::Refused => UploadError::Failed(error.to_string()),
+                });
             }
         }
         let Some(parent) = self.folder(&at.parent) else {
@@ -607,7 +790,10 @@ impl RemoteDrive for ProtonDrive<'_> {
             Err(error @ proton_drive::UploadError::CommitUnconfirmed { .. }) => {
                 Err(UploadError::Unconfirmed(error.to_string()))
             }
-            Err(error) => Err(UploadError::Failed(error.to_string())),
+            Err(error) => Err(match upload_failure(&error) {
+                FailureKind::NoAnswer => UploadError::Unreachable(error.to_string()),
+                FailureKind::Refused => UploadError::Failed(error.to_string()),
+            }),
         }
     }
 
@@ -629,11 +815,14 @@ impl RemoteDrive for ProtonDrive<'_> {
             return Err(UploadRevisionError::Changed);
         };
         match self.ensure_folder(parent) {
-            Ok(true) => {}
-            Ok(false) => return Err(UploadRevisionError::Changed),
-            Err(Fetch::SignedOut) => return Err(UploadRevisionError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(UploadRevisionError::Failed(message));
+            Ok(Reach::Inside) => {}
+            Ok(Reach::Outside) => return Err(UploadRevisionError::Changed),
+            Err(_) if self.client.is_signed_out() => return Err(UploadRevisionError::SignedOut),
+            Err(error) => {
+                return Err(match error.0.kind() {
+                    FailureKind::NoAnswer => UploadRevisionError::Unreachable(error.to_string()),
+                    FailureKind::Refused => UploadRevisionError::Failed(error.to_string()),
+                });
             }
         }
         let Some(folder) = self.folder(parent) else {
@@ -656,25 +845,28 @@ impl RemoteDrive for ProtonDrive<'_> {
                 sha1: engine_sha1(uploaded.sha1),
             }),
             Err(_) if self.client.is_signed_out() => Err(UploadRevisionError::SignedOut),
-            Err(proton_drive::UploadRevisionError::RevisionChanged { .. }) => {
+            Err(proton_drive::UploadRevisionSeenError::RevisionChanged { .. }) => {
                 Err(UploadRevisionError::RevisionChanged)
             }
             Err(
-                proton_drive::UploadRevisionError::Changed
-                | proton_drive::UploadRevisionError::Vanished,
+                proton_drive::UploadRevisionSeenError::Changed
+                | proton_drive::UploadRevisionSeenError::Vanished,
             ) => Err(UploadRevisionError::Changed),
-            Err(proton_drive::UploadRevisionError::DraftByOtherClient { .. }) => {
+            Err(proton_drive::UploadRevisionSeenError::DraftByOtherClient { .. }) => {
                 Err(UploadRevisionError::Busy)
             }
-            Err(proton_drive::UploadRevisionError::Aborted { cause, .. })
+            Err(proton_drive::UploadRevisionSeenError::Aborted { cause, .. })
                 if source_changed(&cause) =>
             {
                 Err(UploadRevisionError::SourceChanged)
             }
-            Err(error @ proton_drive::UploadRevisionError::CommitUnconfirmed { .. }) => {
+            Err(error @ proton_drive::UploadRevisionSeenError::CommitUnconfirmed { .. }) => {
                 Err(UploadRevisionError::Unconfirmed(error.to_string()))
             }
-            Err(error) => Err(UploadRevisionError::Failed(error.to_string())),
+            Err(error) => Err(match upload_revision_failure(&error) {
+                FailureKind::NoAnswer => UploadRevisionError::Unreachable(error.to_string()),
+                FailureKind::Refused => UploadRevisionError::Failed(error.to_string()),
+            }),
         }
     }
 
@@ -693,11 +885,14 @@ impl RemoteDrive for ProtonDrive<'_> {
             return Err(DownloadError::Changed);
         };
         match self.ensure_folder(parent) {
-            Ok(true) => {}
-            Ok(false) => return Err(DownloadError::Changed),
-            Err(Fetch::SignedOut) => return Err(DownloadError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(DownloadError::Failed(message));
+            Ok(Reach::Inside) => {}
+            Ok(Reach::Outside) => return Err(DownloadError::Changed),
+            Err(_) if self.client.is_signed_out() => return Err(DownloadError::SignedOut),
+            Err(error) => {
+                return Err(match error.0.kind() {
+                    FailureKind::NoAnswer => DownloadError::Unreachable(error.to_string()),
+                    FailureKind::Refused => DownloadError::Failed(error.to_string()),
+                });
             }
         }
         let Some(folder) = self.folder(parent) else {
@@ -714,11 +909,13 @@ impl RemoteDrive for ProtonDrive<'_> {
             }),
             Err(_) if self.client.is_signed_out() => Err(DownloadError::SignedOut),
             Err(
-                proton_drive::DownloadError::Changed
-                | proton_drive::DownloadError::Vanished
-                | proton_drive::DownloadError::Draft,
+                proton_drive::DownloadSeenError::Changed
+                | proton_drive::DownloadSeenError::Vanished,
             ) => Err(DownloadError::Changed),
-            Err(error) => Err(DownloadError::Failed(error.to_string())),
+            Err(error) => Err(match download_failure(&error) {
+                FailureKind::NoAnswer => DownloadError::Unreachable(error.to_string()),
+                FailureKind::Refused => DownloadError::Failed(error.to_string()),
+            }),
         }
     }
 
@@ -728,23 +925,34 @@ impl RemoteDrive for ProtonDrive<'_> {
         from: &RemotePlace,
         to: &RemotePlace,
     ) -> Result<(), MoveError> {
-        let name = Self::new_name(to).map_err(MoveError::Failed)?;
-        let ready = self
-            .ensure_folder(&from.parent)
-            .and_then(|from_ready| Ok(from_ready && self.ensure_folder(&to.parent)?))
-            .and_then(|folders_ready| {
-                if folders_ready {
-                    self.read_node(link)
-                } else {
-                    Ok(None)
+        let name = Self::new_name(to);
+        let failed = |kind: FailureKind, message: String, signed_out: bool| match kind {
+            _ if signed_out => MoveError::SignedOut,
+            FailureKind::NoAnswer => MoveError::Unreachable(message),
+            FailureKind::Refused => MoveError::Failed(message),
+        };
+        for folder in [&from.parent, &to.parent] {
+            match self.ensure_folder(folder) {
+                Ok(Reach::Inside) => {}
+                Ok(Reach::Outside) => return Err(MoveError::Changed),
+                Err(error) => {
+                    return Err(failed(
+                        error.0.kind(),
+                        error.to_string(),
+                        self.client.is_signed_out(),
+                    ));
                 }
-            });
-        let listed = match ready {
+            }
+        }
+        let listed = match self.read_node(link) {
             Ok(Some(listed)) => listed,
             Ok(None) => return Err(MoveError::Changed),
-            Err(Fetch::SignedOut) => return Err(MoveError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(MoveError::Failed(message));
+            Err(error) => {
+                return Err(failed(
+                    error.kind(),
+                    error.to_string(),
+                    self.client.is_signed_out(),
+                ));
             }
         };
         if !Self::is_at(&listed, from) {
@@ -768,7 +976,7 @@ impl RemoteDrive for ProtonDrive<'_> {
                     | proton_drive::RenameError::OutOfSync
                     | proton_drive::RenameError::NotFound
                     | proton_drive::RenameError::WrongParent => MoveError::Changed,
-                    error => MoveError::Failed(error.to_string()),
+                    error => failed(rename_failure(&error), error.to_string(), false),
                 })
         } else {
             self.drive
@@ -785,7 +993,7 @@ impl RemoteDrive for ProtonDrive<'_> {
                     | proton_drive::MoveNodeError::OutOfSync
                     | proton_drive::MoveNodeError::DestinationNotFound
                     | proton_drive::MoveNodeError::WrongParent => MoveError::Changed,
-                    error => MoveError::Failed(error.to_string()),
+                    error => failed(move_failure(&error), error.to_string(), false),
                 })
         }?;
         // A folder as it is now, its key kept for what is written in it later.
@@ -805,9 +1013,12 @@ impl RemoteDrive for ProtonDrive<'_> {
         let listed = match self.read_node(link) {
             Ok(Some(listed)) => listed,
             Ok(None) => return Err(TrashError::Changed),
-            Err(Fetch::SignedOut) => return Err(TrashError::SignedOut),
-            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
-                return Err(TrashError::Failed(message));
+            Err(_) if self.client.is_signed_out() => return Err(TrashError::SignedOut),
+            Err(error) => {
+                return Err(match error.kind() {
+                    FailureKind::NoAnswer => TrashError::Unreachable(error.to_string()),
+                    FailureKind::Refused => TrashError::Failed(error.to_string()),
+                });
             }
         };
         if !Self::is_at(&listed, expected)
@@ -824,7 +1035,12 @@ impl RemoteDrive for ProtonDrive<'_> {
         let outcomes = match self.drive.trash(&[listed.node()]) {
             Ok(outcomes) => outcomes,
             Err(_) if self.client.is_signed_out() => return Err(TrashError::SignedOut),
-            Err(error) => return Err(TrashError::Failed(error.to_string())),
+            Err(error) => {
+                return Err(match trash_failure(&error) {
+                    FailureKind::NoAnswer => TrashError::Unreachable(error.to_string()),
+                    FailureKind::Refused => TrashError::Failed(error.to_string()),
+                });
+            }
         };
         match outcomes.into_iter().next().map(|(_, outcome)| outcome) {
             Some(BatchOutcome::Done) => {
@@ -919,5 +1135,22 @@ fn engine_read(read: &NodeRead) -> ReadNode {
                 },
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Left out, an invalid link would be absent from the answer, which says the node does not
+    /// exist: a deletion seen where there is none.
+    #[test]
+    fn an_invalid_link_fails_the_read_instead_of_being_left_out() {
+        let valid = LinkId("bG9uZy1lbm91Z2gtaWQ=".into());
+        let invalid = LinkId("not an id/".into());
+        let read = proton_links(std::slice::from_ref(&valid)).unwrap();
+        assert_eq!(read.iter().map(engine_link).collect::<Vec<_>>(), [valid]);
+        let both = [engine_link(&read[0]), invalid];
+        assert!(proton_links(&both).is_err());
     }
 }

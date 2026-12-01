@@ -20,10 +20,11 @@ use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
     DriveClient, ListedNode, ModificationTime, MyFiles, NewName, NodeState, Sha1Digest,
-    UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadError, UploadedFile, list_folder, open_my_files,
+    UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadBlockError, UploadError, UploadedFile, list_folder,
+    open_my_files,
 };
 use pdrive_proton::ids::LinkId;
-use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
+use pdrive_proton::sandbox::{PrecheckDestinationRefusal, Sandbox};
 use pdrive_proton::session::AuthenticatedClient;
 use sha1::Digest as _;
 
@@ -381,10 +382,13 @@ fn a_cut_during_a_block_deletes_the_draft_and_leaves_nothing_visible() {
     match &error {
         UploadError::Aborted { cause, draft, .. } => {
             assert!(
-                matches!(**cause, AbortCause::Storage { index: 2, .. }),
+                matches!(
+                    **cause,
+                    AbortCause::Block(UploadBlockError::Storage { index: 2, .. })
+                ),
                 "{cause}"
             );
-            assert_eq!(*draft, DraftCleanup::Deleted);
+            assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -437,7 +441,7 @@ fn a_file_that_changes_while_it_is_read_is_not_committed() {
         match result {
             Err(UploadError::Aborted { cause, draft, .. }) => {
                 assert!(cause.to_string().contains(expected), "{cause}");
-                assert_eq!(draft, DraftCleanup::Deleted);
+                assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
             }
             other => panic!("{other:?}"),
         }
@@ -477,7 +481,8 @@ fn a_lost_commit_answer_is_read_back_and_never_replayed() {
     // The fake commits, then answers after the client has given up.
     opened
         .fake
-        .fault_matching(is_commit, Fault::AnswerLate(Duration::from_secs(3)));
+        .fault_matching(is_commit, Fault::AnswerLate(Duration::from_secs(3)))
+        .unwrap();
     let bytes = content(1_000, 11);
 
     let uploaded = opened.upload("lost-answer.txt", &bytes).unwrap();
@@ -502,13 +507,17 @@ fn a_commit_lost_before_it_happened_is_reported_as_not_committed() {
     // The fake only processes the commit after the client has given up and read back.
     opened
         .fake
-        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)));
+        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)))
+        .unwrap();
 
     let error = opened.upload("late.txt", b"late").unwrap_err();
 
     match &error {
         UploadError::CommitUnconfirmed { read_back, .. } => {
-            assert_eq!(*read_back, CommitReadBack::NotCommitted);
+            assert!(
+                matches!(read_back, CommitReadBack::NotCommitted),
+                "{read_back:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -546,10 +555,13 @@ fn an_expired_storage_url_is_renewed_once() {
     match opened.upload("expiring.bin", b"x") {
         Err(UploadError::Aborted { cause, draft, .. }) => {
             assert!(
-                matches!(*cause, AbortCause::BlockExpired { index: 1 }),
+                matches!(
+                    *cause,
+                    AbortCause::Block(UploadBlockError::BlockExpired { index: 1 })
+                ),
                 "{cause}"
             );
-            assert_eq!(draft, DraftCleanup::Deleted);
+            assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -583,7 +595,7 @@ fn uploads_stay_inside_the_test_folder() {
 
     assert!(matches!(
         upload_with(&sandboxed, opened.root(), "a.txt", b"a"),
-        Err(UploadError::Sandbox(SandboxRefusal::Root))
+        Err(UploadError::Sandbox(PrecheckDestinationRefusal::Root))
     ));
     assert_eq!(
         opened.fake.requests().len(),

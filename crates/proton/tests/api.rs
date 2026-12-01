@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use fake_proton::Fault;
 use pdrive_proton::account::{FetchUserInfoError, fetch_user_info};
-use pdrive_proton::api::{APP_VERSION, ApiCode, Method, NetworkPolicy, Route, SendError, Traffic};
+use pdrive_proton::api::{
+    APP_VERSION, ApiCode, FailureKind, Method, NetworkPolicy, Route, SendError, Traffic,
+};
 use pdrive_proton::session::RequestError;
 
 #[test]
@@ -64,7 +66,8 @@ fn too_many_requests_waits_for_retry_after_then_succeeds() {
     fake.push_fault(Fault::Status {
         status: 429,
         retry_after: Some("1".to_owned()),
-    });
+    })
+    .unwrap();
 
     let started = Instant::now();
     let user = fetch_user_info(&client).unwrap();
@@ -82,7 +85,8 @@ fn the_traffic_counts_every_attempt_and_the_time_waited() {
     fake.push_fault(Fault::Status {
         status: 429,
         retry_after: Some("1".to_owned()),
-    });
+    })
+    .unwrap();
 
     fetch_user_info(&client).unwrap();
     fetch_user_info(&client).unwrap();
@@ -106,7 +110,8 @@ fn repeated_service_unavailable_gives_up_after_the_bounded_attempts() {
         fake.push_fault(Fault::Status {
             status: 503,
             retry_after: None,
-        });
+        })
+        .unwrap();
     }
 
     let error = fetch_user_info(&client).unwrap_err();
@@ -132,12 +137,35 @@ fn server_errors_and_timeouts_are_retried_with_backoff() {
     fake.push_fault(Fault::Status {
         status: 502,
         retry_after: None,
-    });
-    fake.push_fault(Fault::Delay(Duration::from_secs(1)));
+    })
+    .unwrap();
+    fake.push_fault(Fault::Delay(Duration::from_secs(1)))
+        .unwrap();
 
     fetch_user_info(&client).unwrap();
 
     assert_eq!(fake.requests().len(), 3);
+}
+
+#[test]
+fn an_oversized_answer_is_a_refusal_and_is_not_retried() {
+    let fake = common::fake();
+    let (client, _store, _tokens) = common::memory_client(&fake, common::fast_policy());
+    // One byte more than the 16 MiB pdrive reads of an API answer.
+    fake.push_fault(Fault::OversizedBody(16 * 1024 * 1024 + 1))
+        .unwrap();
+
+    let error = fetch_user_info(&client).unwrap_err();
+
+    let FetchUserInfoError::Request(RequestError::Send(send)) = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(
+        matches!(send, SendError::ResponseTooLarge { status: 200, .. }),
+        "{send:?}"
+    );
+    assert_eq!(send.kind(), FailureKind::Refused);
+    assert_eq!(fake.requests().len(), 1);
 }
 
 #[test]
@@ -146,11 +174,12 @@ fn a_write_is_never_replayed() {
     let (client, _store, _tokens) = common::memory_client(&fake, common::fast_policy());
     fake.expire_access_tokens();
     // First answer: the real 401; second: the refresh (a POST) fails with a 503.
-    fake.push_fault(Fault::Delay(Duration::ZERO));
+    fake.push_fault(Fault::Delay(Duration::ZERO)).unwrap();
     fake.push_fault(Fault::Status {
         status: 503,
         retry_after: Some("0".to_owned()),
-    });
+    })
+    .unwrap();
 
     let error = fetch_user_info(&client).unwrap_err();
 
@@ -213,7 +242,8 @@ fn a_bad_request_is_reported_with_its_code_and_not_retried() {
     fake.push_fault(Fault::Status {
         status: 422,
         retry_after: None,
-    });
+    })
+    .unwrap();
 
     let error = fetch_user_info(&client).unwrap_err();
 

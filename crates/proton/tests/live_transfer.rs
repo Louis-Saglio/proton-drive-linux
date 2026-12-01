@@ -52,7 +52,8 @@ use pdrive_proton::drive::{
     AbortCause, BatchOutcome, DeclaredCheck, DraftCleanup, DriveClient, ListFolderError,
     ListedNode, ModificationTime, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError,
     RemoteNode, RevisionState, RevisionSummary, Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder,
-    UploadError, UploadRevisionError, create_test_folder, list_folder, open_my_files,
+    UploadError, UploadRevisionError, UploadRevisionSeenError, create_test_folder, list_folder,
+    open_my_files,
 };
 use pdrive_proton::ids::{LinkId, RevisionId};
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
@@ -784,7 +785,7 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         ByteCount::new(conflict_bytes.len() as u64),
         Some(run.mtime()),
     ) {
-        Err(UploadRevisionError::RevisionChanged { current })
+        Err(UploadRevisionError::Seen(UploadRevisionSeenError::RevisionChanged { current }))
             if current.as_ref() == Some(&second.revision_id) =>
         {
             notes.note("second upload from the same expected revision: refused (RevisionChanged)");
@@ -930,7 +931,11 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
             );
             third
         }
-        Err(error @ UploadRevisionError::DraftByOtherClient { .. }) => {
+        Err(
+            error @ UploadRevisionError::Seen(UploadRevisionSeenError::DraftByOtherClient {
+                ..
+            }),
+        ) => {
             panic!("STOP (upload over our open draft): not recognized as ours: {error}")
         }
         Err(error) => panic!("STOP (upload over our open draft): {error}"),
@@ -998,14 +1003,17 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         ByteCount::new(failing.len() as u64),
         Some(run.mtime()),
     ) {
-        Err(UploadRevisionError::Aborted { cause, draft, .. })
-            if matches!(*cause, AbortCause::Read(_)) =>
-        {
+        Err(UploadRevisionError::Seen(UploadRevisionSeenError::Aborted {
+            cause, draft, ..
+        })) if matches!(*cause, AbortCause::Read(_)) => {
             notes.fact(
                 "revision whose source fails in block 2",
                 format!("aborted, draft: {draft:?}"),
             );
-            assert_eq!(draft, DraftCleanup::Deleted, "STOP (failing revision)");
+            assert!(
+                matches!(draft, DraftCleanup::Deleted),
+                "STOP (failing revision)"
+            );
         }
         other => panic!("STOP (failing revision): {other:?}"),
     }
@@ -1054,7 +1062,10 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
                 "new file whose source fails in block 2",
                 format!("aborted, draft: {draft:?}"),
             );
-            assert_eq!(draft, DraftCleanup::Deleted, "STOP (failing new file)");
+            assert!(
+                matches!(draft, DraftCleanup::Deleted),
+                "STOP (failing new file)"
+            );
             link_id
         }
         other => panic!("STOP (failing new file): {other:?}"),

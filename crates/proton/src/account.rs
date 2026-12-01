@@ -203,7 +203,7 @@ fn key_state(active: i64) -> KeyState {
 }
 
 /// Opaque identifier of an address.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct AddressId(String);
 
 impl AddressId {

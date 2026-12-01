@@ -261,16 +261,13 @@ fn swap_candidate(original: &NodeName, attempt: usize) -> String {
 pub fn is_conflict_copy_name(name: &NodeName) -> bool {
     const MARKER: &str = " (conflicted copy ";
     let text = name.as_str();
-    text.match_indices(MARKER).any(|(start, _)| {
-        let Some(rest) = text.get(start + MARKER.len()..) else {
-            return false;
-        };
-        let Some(close) = rest.find(')') else {
-            return false;
-        };
-        let Some(inside) = rest.get(..close) else {
-            return false;
-        };
+    // Any closing parenthesis after the marker may end it: the device name may hold some.
+    let mut candidates = text.match_indices(MARKER).flat_map(|(start, _)| {
+        let rest = text.get(start + MARKER.len()..).unwrap_or("");
+        rest.match_indices(')')
+            .filter_map(move |(close, _)| rest.get(..close))
+    });
+    candidates.any(|inside| {
         // `<device> <date> <time>[ <number>]`: the device itself may hold spaces, so the stamp
         // is read from the end.
         let mut words: Vec<&str> = inside.rsplit(' ').collect();

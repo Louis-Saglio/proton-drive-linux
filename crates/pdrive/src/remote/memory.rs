@@ -7,8 +7,8 @@
 //! IDs, a cursor the client keeps.
 //!
 //! Hooks stand for what cannot be made to happen on demand: a write that fails
-//! ([`MemoryDrive::fail_next_write`]) or whose answer is lost
-//! ([`MemoryDrive::lose_next_answer`]); a stream that pages ([`MemoryDrive::set_page_size`]),
+//! ([`MemoryDrive::fail_next_write`]), whose answer is lost ([`MemoryDrive::lose_next_answer`]),
+//! or that Proton stops answering ([`MemoryDrive::cut_off_next_write`]); a stream that pages ([`MemoryDrive::set_page_size`]),
 //! forgets cursors (`Refresh`), refuses one (2061), is gone (2501), fails, repeats or reverses
 //! its events, moves on with no event; reads that fail or lag behind the writes; changes made
 //! without their events.
@@ -81,6 +81,9 @@ enum Mishap {
     Fail,
     /// Done, but the answer is lost.
     LoseAnswer,
+    /// Proton stops answering: a write of one request (a folder, a move, a trash) got there and
+    /// was done; an upload stopped during its blocks, before its commit; a download got nothing.
+    CutOff,
 }
 
 /// What the next request for events does instead of answering.
@@ -617,6 +620,11 @@ impl MemoryDrive {
         self.mishap = Some(Mishap::LoseAnswer);
     }
 
+    /// Proton stops answering during the next write (or download): see [`Mishap::CutOff`].
+    pub fn cut_off_next_write(&mut self) {
+        self.mishap = Some(Mishap::CutOff);
+    }
+
     /// What the synced folder holds, by path, through active nodes.
     #[must_use]
     pub fn tree(&self) -> BTreeMap<Vec<String>, RemoteContent> {
@@ -924,7 +932,8 @@ impl RemoteDrive for MemoryDrive {
         };
         match mishap {
             Some(Mishap::LoseAnswer) => Err(CreateFolderError::Failed("answer lost".to_owned())),
-            _ => Ok(link),
+            Some(Mishap::CutOff) => Err(CreateFolderError::Unreachable("no answer".to_owned())),
+            Some(Mishap::Fail) | None => Ok(link),
         }
     }
 
@@ -951,8 +960,10 @@ impl RemoteDrive for MemoryDrive {
             return Err(UploadError::SourceChanged);
         }
         let mishap = self.take_mishap();
-        if mishap == Some(Mishap::Fail) {
-            return Err(UploadError::Failed("injected failure".to_owned()));
+        match mishap {
+            Some(Mishap::Fail) => return Err(UploadError::Failed("injected failure".to_owned())),
+            Some(Mishap::CutOff) => return Err(UploadError::Unreachable("no answer".to_owned())),
+            Some(Mishap::LoseAnswer) | None => {}
         }
         let sha1 = sha1_of(&content);
         let Some(link) = self.write_file_in(&at.parent, at.name.as_str(), &content) else {
@@ -964,7 +975,7 @@ impl RemoteDrive for MemoryDrive {
             .ok_or_else(|| UploadError::Failed("the file vanished".to_owned()))?;
         match mishap {
             Some(Mishap::LoseAnswer) => Err(UploadError::Unconfirmed("answer lost".to_owned())),
-            _ => Ok(UploadedFile {
+            Some(Mishap::Fail | Mishap::CutOff) | None => Ok(UploadedFile {
                 link,
                 revision,
                 sha1,
@@ -999,8 +1010,14 @@ impl RemoteDrive for MemoryDrive {
             return Err(UploadRevisionError::SourceChanged);
         }
         let mishap = self.take_mishap();
-        if mishap == Some(Mishap::Fail) {
-            return Err(UploadRevisionError::Failed("injected failure".to_owned()));
+        match mishap {
+            Some(Mishap::Fail) => {
+                return Err(UploadRevisionError::Failed("injected failure".to_owned()));
+            }
+            Some(Mishap::CutOff) => {
+                return Err(UploadRevisionError::Unreachable("no answer".to_owned()));
+            }
+            Some(Mishap::LoseAnswer) | None => {}
         }
         let revision = self.new_revision();
         let sha1 = sha1_of(&content);
@@ -1016,7 +1033,7 @@ impl RemoteDrive for MemoryDrive {
             Some(Mishap::LoseAnswer) => {
                 Err(UploadRevisionError::Unconfirmed("answer lost".to_owned()))
             }
-            _ => Ok(UploadedRevision { revision, sha1 }),
+            Some(Mishap::Fail | Mishap::CutOff) | None => Ok(UploadedRevision { revision, sha1 }),
         }
     }
 
@@ -1044,8 +1061,12 @@ impl RemoteDrive for MemoryDrive {
             .last()
             .map(|(_, content)| content.clone())
             .unwrap_or_default();
-        if self.take_mishap().is_some() {
-            return Err(DownloadError::Failed("injected failure".to_owned()));
+        match self.take_mishap() {
+            Some(Mishap::CutOff) => return Err(DownloadError::Unreachable("no answer".to_owned())),
+            Some(Mishap::Fail | Mishap::LoseAnswer) => {
+                return Err(DownloadError::Failed("injected failure".to_owned()));
+            }
+            None => {}
         }
         destination
             .write_all(&content)
@@ -1084,7 +1105,8 @@ impl RemoteDrive for MemoryDrive {
         self.move_link(link, &to.parent, to.name.as_str());
         match mishap {
             Some(Mishap::LoseAnswer) => Err(MoveError::Failed("answer lost".to_owned())),
-            _ => Ok(()),
+            Some(Mishap::CutOff) => Err(MoveError::Unreachable("no answer".to_owned())),
+            Some(Mishap::Fail) | None => Ok(()),
         }
     }
 
@@ -1108,7 +1130,8 @@ impl RemoteDrive for MemoryDrive {
         self.trash_link(link);
         match mishap {
             Some(Mishap::LoseAnswer) => Err(TrashError::Unconfirmed("answer lost".to_owned())),
-            _ => Ok(()),
+            Some(Mishap::CutOff) => Err(TrashError::Unreachable("no answer".to_owned())),
+            Some(Mishap::Fail) | None => Ok(()),
         }
     }
 }

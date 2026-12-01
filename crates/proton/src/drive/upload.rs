@@ -32,23 +32,27 @@ use sha1::Digest as _;
 use super::{
     BatchResponse, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError, NodeKind,
     ReadLinksError, RemoteNode, SeenFile, Sha1Digest, UnexpectedLink, UnlockedFolder, api_failure,
-    decode_node_keeping_file_key, present, read_links, share_signer,
+    check_sandbox, decode_node_keeping_file_key, present, read_links, share_signer,
 };
 use crate::account::ByteCount;
 use crate::api::{
-    ApiCode, BlockUrl, BlockUrlRefused, BoundaryUnavailable, ConflictDetails, Method,
-    MultipartBlock, QueryName, Route, RouteRefused, SendError, StorageToken, StorageTokenRefused,
+    ApiCode, ApiFailure, BlockUrl, BlockUrlRefused, BoundaryUnavailable, ConflictDetails, Method,
+    MultipartBlock, QueryName, QueryRefused, Route, RouteRefused, SendError, StorageToken,
+    StorageTokenRefused,
 };
 use crate::crypto::{
-    Compression, ContentKeyPacketError, DecryptContentKeyError, EncryptBlockError,
-    EncryptSignedError, EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose,
-    SignError, decrypt_block, decrypt_content_key, encrypt_block, encrypt_block_signature,
-    encrypt_signed, encrypt_with_detached_signature, generate_content_key, generate_node_key,
-    name_hash, sign_detached,
+    Compression, ContentKeyPacketError, DecryptBlockError, DecryptContentKeyError,
+    EncryptBlockError, EncryptBlockSignatureError, EncryptSignedError,
+    EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose, SignError, decrypt_block,
+    decrypt_content_key, encrypt_block, encrypt_block_signature, encrypt_signed,
+    encrypt_with_detached_signature, generate_content_key, generate_node_key, name_hash,
+    sign_detached,
 };
 use crate::drive::ModificationTime;
 use crate::ids::{LinkId, RevisionId};
-use crate::sandbox::{Reach, SandboxRefusal, precheck_destination, precheck_node};
+use crate::sandbox::{
+    PrecheckDestinationRefusal, PrecheckNodeRefusal, Reach, precheck_destination, precheck_node,
+};
 use crate::session::{ClientUid, RequestError};
 
 /// Plaintext bytes per block: 4 MiB, like every official client (note 03 § 4.1).
@@ -223,8 +227,40 @@ pub struct UploadedRevision {
     pub confirmed: CommitConfirmation,
 }
 
+/// Why a draft pdrive tried to delete is still there.
+#[derive(Debug, thiserror::Error)]
+pub enum KeptReason {
+    #[error("it cannot be read back: {0}")]
+    Unreadable(ReadLinksError),
+    #[error("it cannot be read back: {0}")]
+    RevisionUnreadable(RequestError),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected answer about the draft")]
+    UnexpectedRevision,
+    #[error("the server no longer describes it as a draft")]
+    NotADraft,
+    #[error("{0}")]
+    Route(RouteRefused),
+    #[error("{0}")]
+    Query(QueryRefused),
+    #[error("{0}")]
+    Request(RequestError),
+    #[error("unexpected answer to the deletion")]
+    UnexpectedDeletion,
+    #[error("{0}")]
+    Refused(ApiFailure),
+    #[error("the answer does not mention it")]
+    NotMentioned,
+    #[error("Proton did not say which node it is")]
+    NodeNotNamed,
+    #[error("it holds the name again right after it was deleted")]
+    NameHeldAgain,
+    #[error("it is open again right after it was deleted")]
+    OpenAgain,
+}
+
 /// What became of a draft pdrive tried to delete.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum DraftCleanup {
     /// Deleted: nothing of the upload remains.
     Deleted,
@@ -233,7 +269,7 @@ pub enum DraftCleanup {
     /// Left as it is, for this reason. A draft of a new file holds its name, a draft revision
     /// blocks any other new revision of the file, until it is deleted: the next upload from this
     /// installation recognizes it as its own and deletes it first.
-    Kept(String),
+    Kept(KeptReason),
 }
 
 impl std::fmt::Display for DraftCleanup {
@@ -247,15 +283,6 @@ impl std::fmt::Display for DraftCleanup {
             ),
         }
     }
-}
-
-/// What reading back a file whose commit answer was lost showed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommitReadBack {
-    /// Still a draft: the revision was not committed (the draft is left as it is).
-    NotCommitted,
-    /// The file could not be read back, or is in another state: unknown.
-    Unknown(String),
 }
 
 /// Why an upload stopped after its draft was created.
@@ -291,98 +318,13 @@ pub enum AbortCause {
         read: ByteCount,
     },
     #[error(transparent)]
-    Framing(BoundaryUnavailable),
-    #[error("cannot encrypt block {index}: {error}")]
-    Encrypt {
-        index: u64,
-        error: EncryptBlockError,
-    },
-    #[error("block {index} does not decrypt back to what was read, twice: not sent")]
-    BlockVerification { index: u64 },
-    #[error("cannot get a storage URL for block {index}: {error}")]
-    BlockRequest { index: u64, error: RequestError },
-    #[error("Proton gave no storage URL for block {index}")]
-    MissingUploadLink { index: u64 },
-    #[error("the storage URL of block {index}: {refused}")]
-    BlockUrl {
-        index: u64,
-        refused: BlockUrlRefused,
-    },
-    #[error("the storage token of block {index}: {refused}")]
-    StorageToken {
-        index: u64,
-        refused: StorageTokenRefused,
-    },
-    #[error("block {index} cannot be sent to the storage: {error}")]
-    Storage { index: u64, error: RequestError },
-    #[error("the storage URL of block {index} expired again right after it was renewed")]
-    BlockExpired { index: u64 },
+    Block(UploadBlockError),
     #[error("cannot sign the manifest: {0}")]
     Manifest(SignError),
     #[error("cannot encrypt the extended attributes: {0}")]
     Attributes(EncryptSignedError),
     #[error("Proton refused the commit: {0}")]
     CommitRefused(RequestError),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum UploadError {
-    #[error(transparent)]
-    Sandbox(SandboxRefusal),
-    #[error(transparent)]
-    Ancestry(CheckSandboxError),
-    #[error("nothing can be created in this folder: {0}")]
-    ParentHashKey(HashKeyError),
-    #[error("Proton's clock is unknown (no readable Date header): keys cannot be dated")]
-    NoServerTime,
-    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
-    NoSigningKey,
-    #[error(transparent)]
-    FileKey(GenerateNodeKeyError),
-    #[error("cannot encrypt the new file's passphrase: {0}")]
-    Passphrase(EncryptWithDetachedSignatureError),
-    #[error("cannot encrypt the new file's name: {0}")]
-    Name(EncryptSignedError),
-    #[error(transparent)]
-    ContentKey(ContentKeyPacketError),
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error("a file or folder with this name already exists there")]
-    AlreadyExists { conflict: Option<LinkId> },
-    #[error(
-        "another client is uploading a file with this name there (its unfinished upload holds \
-         the name); try again later"
-    )]
-    DraftByOtherClient { conflict: Option<LinkId> },
-    #[error("an unfinished upload of this installation holds the name: {cleanup}")]
-    OwnDraftNotCleared { cleanup: DraftCleanup },
-    #[error("the folder no longer exists or is not active (in the trash?)")]
-    ParentNotFound,
-    #[error("Proton refused the draft of the file: {0}")]
-    DraftRefused(RequestError),
-    #[error(
-        "the draft of the file may or may not have been created (no answer: {0}); if it was, \
-         the next upload will delete it first"
-    )]
-    DraftUnknown(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from volumes/{{id}}/files (line {line}, column {column})")]
-    UnexpectedDraft { line: usize, column: usize },
-    #[error("the upload stopped: {cause}; {draft}")]
-    Aborted {
-        link_id: LinkId,
-        cause: Box<AbortCause>,
-        draft: DraftCleanup,
-    },
-    #[error(
-        "the answer to the commit was lost and the file is {}; nothing was sent again",
-        describe_read_back(.read_back)
-    )]
-    CommitUnconfirmed {
-        link_id: LinkId,
-        revision_id: RevisionId,
-        read_back: CommitReadBack,
-    },
 }
 
 fn describe_read_back(read_back: &CommitReadBack) -> String {
@@ -399,9 +341,11 @@ fn describe_read_back(read_back: &CommitReadBack) -> String {
 fn certainly_not_done(error: &RequestError) -> bool {
     match error {
         RequestError::Send(SendError::Api { failure, .. }) => failure.status < 500,
-        RequestError::Send(SendError::Transport { .. } | SendError::UnreadableResponse { .. }) => {
-            false
-        }
+        RequestError::Send(
+            SendError::Transport { .. }
+            | SendError::UnreadableResponse { .. }
+            | SendError::ResponseTooLarge { .. },
+        ) => false,
         RequestError::SessionExpired
         | RequestError::AccountUnavailable(_)
         | RequestError::RefreshUnavailable(_)
@@ -468,22 +412,64 @@ fn read_block(source: &mut impl Read, block: &mut Vec<u8>) -> Result<(), std::io
     source.take(limit).read_to_end(block).map(|_| ())
 }
 
-/// What is needed to fill and commit a draft.
-struct Draft<'a> {
-    link_id: &'a LinkId,
-    revision_id: &'a RevisionId,
-    file_key: &'a crate::crypto::UnlockedPrivateKey,
-    content_key: &'a crate::crypto::SessionKey,
-    signer: &'a crate::crypto::UnlockedPrivateKey,
-    signer_email: &'a str,
-}
-
-/// How filling a draft can end before it is committed.
-enum Failure {
-    /// Certainly not committed: the draft is deleted.
-    Abort(AbortCause),
-    /// The commit was sent and its outcome is unknown.
-    CommitLost { sha1: Sha1Digest, blocks: usize },
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    #[error(transparent)]
+    Sandbox(PrecheckDestinationRefusal),
+    #[error(transparent)]
+    Ancestry(CheckSandboxError),
+    #[error("nothing can be created in this folder: {0}")]
+    ParentHashKey(HashKeyError),
+    #[error("Proton's clock is unknown (no readable Date header): keys cannot be dated")]
+    NoServerTime,
+    #[error("the address of \"My files\" has no unlocked primary key to sign with")]
+    NoSigningKey,
+    #[error(transparent)]
+    FileKey(GenerateNodeKeyError),
+    #[error("cannot encrypt the new file's passphrase: {0}")]
+    Passphrase(EncryptWithDetachedSignatureError),
+    #[error("cannot encrypt the new file's name: {0}")]
+    Name(EncryptSignedError),
+    #[error(transparent)]
+    ContentKey(ContentKeyPacketError),
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error("a file or folder with this name already exists there")]
+    AlreadyExists { conflict: Option<LinkId> },
+    #[error(
+        "another client is uploading a file with this name there (its unfinished upload holds \
+         the name); try again later"
+    )]
+    DraftByOtherClient { conflict: Option<LinkId> },
+    #[error("an unfinished upload of this installation holds the name: {cleanup}")]
+    OwnDraftNotCleared { cleanup: DraftCleanup },
+    #[error("the folder no longer exists or is not active (in the trash?)")]
+    ParentNotFound,
+    #[error("Proton refused the draft of the file: {0}")]
+    DraftRefused(RequestError),
+    #[error(
+        "the draft of the file may or may not have been created (no answer: {0}); if it was, \
+         the next upload will delete it first"
+    )]
+    DraftUnknown(RequestError),
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from volumes/{{id}}/files (line {line}, column {column})")]
+    UnexpectedDraft { line: usize, column: usize },
+    #[error("the upload stopped: {cause}; {draft}")]
+    Aborted {
+        link_id: LinkId,
+        cause: Box<AbortCause>,
+        draft: DraftCleanup,
+    },
+    #[error(
+        "the answer to the commit was lost and the file is {}; nothing was sent again",
+        describe_read_back(.read_back)
+    )]
+    CommitUnconfirmed {
+        link_id: LinkId,
+        revision_id: RevisionId,
+        read_back: CommitReadBack,
+    },
 }
 
 impl DriveClient<'_> {
@@ -516,8 +502,14 @@ impl DriveClient<'_> {
             .hash_key
             .as_ref()
             .map_err(|error| UploadError::ParentHashKey(error.clone()))?;
-        self.check(&HashMap::new(), &[(&parent.link_id, Reach::BelowOrSelf)])
-            .map_err(UploadError::Ancestry)?;
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &HashMap::new(),
+            &[(&parent.link_id, Reach::BelowOrSelf)],
+        )
+        .map_err(UploadError::Ancestry)?;
         let now = self
             .client
             .api()
@@ -601,9 +593,9 @@ impl DriveClient<'_> {
                     }
                     (Some(DraftHolder::Ours(_)), _) => Err(UploadError::OwnDraftNotCleared {
                         cleanup: DraftCleanup::Kept(if cleared {
-                            "it holds the name again right after it was deleted".to_owned()
+                            KeptReason::NameHeldAgain
                         } else {
-                            "Proton did not say which node it is".to_owned()
+                            KeptReason::NodeNotNamed
                         }),
                     }),
                     (Some(DraftHolder::Other(_)), link_id) => {
@@ -674,7 +666,27 @@ impl DriveClient<'_> {
             }
         }
     }
+}
 
+/// What is needed to fill and commit a draft.
+struct Draft<'a> {
+    link_id: &'a LinkId,
+    revision_id: &'a RevisionId,
+    file_key: &'a crate::crypto::UnlockedPrivateKey,
+    content_key: &'a crate::crypto::SessionKey,
+    signer: &'a crate::crypto::UnlockedPrivateKey,
+    signer_email: &'a str,
+}
+
+/// How filling a draft can end before it is committed.
+enum Failure {
+    /// Certainly not committed: the draft is deleted.
+    Abort(AbortCause),
+    /// The commit was sent and its outcome is unknown.
+    CommitLost { sha1: Sha1Digest, blocks: usize },
+}
+
+impl DriveClient<'_> {
     /// Everything after the draft: verification data, blocks, manifest, attributes, commit.
     /// Returns the SHA-1 of what was read and the number of blocks.
     fn fill_and_commit(
@@ -747,7 +759,7 @@ impl DriveClient<'_> {
             index += 1;
             let hash = self
                 .upload_block(draft, &code, &server_key, index, &plaintext, now)
-                .map_err(Failure::Abort)?;
+                .map_err(|error| Failure::Abort(AbortCause::Block(error)))?;
             manifest.extend_from_slice(&hash);
             block_sizes.push(length);
         }
@@ -811,7 +823,46 @@ impl DriveClient<'_> {
             Err(_) => Err(Failure::CommitLost { sha1, blocks }),
         }
     }
+}
 
+/// Why a block, encrypted, did not pass the check against the server's content key.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockCheck {
+    #[error("it does not decrypt: {0}")]
+    Undecryptable(DecryptBlockError),
+    #[error("it decrypts to other bytes than were read")]
+    Different,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadBlockError {
+    #[error(transparent)]
+    Framing(BoundaryUnavailable),
+    #[error("cannot encrypt block {index}: {error}")]
+    Encrypt {
+        index: u64,
+        error: EncryptBlockError,
+    },
+    #[error("cannot encrypt block {index}: {error}")]
+    EncryptSignature {
+        index: u64,
+        error: EncryptBlockSignatureError,
+    },
+    #[error("block {index} does not decrypt back to what was read, twice: not sent")]
+    BlockVerification {
+        index: u64,
+        #[source]
+        last: BlockCheck,
+    },
+    #[error(transparent)]
+    Link(UploadLinkError),
+    #[error("block {index} cannot be sent to the storage: {error}")]
+    Storage { index: u64, error: RequestError },
+    #[error("the storage URL of block {index} expired again right after it was renewed")]
+    BlockExpired { index: u64 },
+}
+
+impl DriveClient<'_> {
     /// One block: encrypted, checked (re-encrypted once if the check fails, like both SDKs,
     /// note 03 § 4.4), announced with its verification token, sent. Returns the SHA-256 of the
     /// encrypted block, which the manifest signs.
@@ -823,10 +874,10 @@ impl DriveClient<'_> {
         index: u64,
         plaintext: &[u8],
         now: crate::api::ServerTime,
-    ) -> Result<[u8; 32], AbortCause> {
+    ) -> Result<[u8; 32], UploadBlockError> {
         // OpenPGP adds a few hundred bytes to a block (packet header, AEAD tags).
         let mut framed = MultipartBlock::new(plaintext.len().saturating_add(4096))
-            .map_err(AbortCause::Framing)?;
+            .map_err(UploadBlockError::Framing)?;
         let mut retried = false;
         let signature = loop {
             framed.clear_data();
@@ -837,14 +888,17 @@ impl DriveClient<'_> {
                 now,
                 framed.data_buffer(),
             )
-            .map_err(|error| AbortCause::Encrypt { index, error })?;
-            let verified = decrypt_block(framed.data(), server_key)
-                .is_ok_and(|decrypted| decrypted == plaintext);
-            if verified {
+            .map_err(|error| UploadBlockError::Encrypt { index, error })?;
+            let check = match decrypt_block(framed.data(), server_key) {
+                Ok(decrypted) if decrypted == plaintext => None,
+                Ok(_) => Some(BlockCheck::Different),
+                Err(error) => Some(BlockCheck::Undecryptable(error)),
+            };
+            let Some(last) = check else {
                 break signature;
-            }
+            };
             if retried {
-                return Err(AbortCause::BlockVerification { index });
+                return Err(UploadBlockError::BlockVerification { index, last });
             }
             retried = true;
         };
@@ -852,9 +906,9 @@ impl DriveClient<'_> {
         let token = verification_token(code, framed.data());
         let encrypted_signature =
             encrypt_block_signature(&signature, draft.file_key.public_key(), now)
-                .map_err(|error| AbortCause::Encrypt { index, error })?;
+                .map_err(|error| UploadBlockError::EncryptSignature { index, error })?;
         let request = serde_json::json!({
-            "AddressID": self.my_files.share_address_id,
+            "AddressID": self.my_files.share_address_id.as_str(),
             "VolumeID": self.my_files.volume.as_str(),
             "LinkID": draft.link_id.as_str(),
             "RevisionID": draft.revision_id.as_str(),
@@ -867,7 +921,9 @@ impl DriveClient<'_> {
         })
         .to_string();
         let framed = framed.finish();
-        let (mut url, mut storage_token) = self.upload_link(&request, index)?;
+        let (mut url, mut storage_token) = self
+            .upload_link(&request, index)
+            .map_err(UploadBlockError::Link)?;
         let mut renewed = false;
         loop {
             match self.client.upload_block(&url, &storage_token, &framed) {
@@ -878,30 +934,56 @@ impl DriveClient<'_> {
                     if failure.status == 404 =>
                 {
                     if renewed {
-                        return Err(AbortCause::BlockExpired { index });
+                        return Err(UploadBlockError::BlockExpired { index });
                     }
                     renewed = true;
-                    (url, storage_token) = self.upload_link(&request, index)?;
+                    (url, storage_token) = self
+                        .upload_link(&request, index)
+                        .map_err(UploadBlockError::Link)?;
                 }
-                Err(error) => return Err(AbortCause::Storage { index, error }),
+                Err(error) => return Err(UploadBlockError::Storage { index, error }),
             }
         }
     }
+}
 
+#[derive(Debug, thiserror::Error)]
+pub enum UploadLinkError {
+    #[error(transparent)]
+    Route(RouteRefused),
+    #[error("cannot get a storage URL for block {index}: {error}")]
+    BlockRequest { index: u64, error: RequestError },
+    // Deliberately without the parser's message: it may quote values of the response.
+    #[error("unexpected response from drive/blocks (line {line}, column {column})")]
+    Unexpected { line: usize, column: usize },
+    #[error("Proton gave no storage URL for block {index}")]
+    MissingUploadLink { index: u64 },
+    #[error("the storage URL of block {index}: {refused}")]
+    BlockUrl {
+        index: u64,
+        refused: BlockUrlRefused,
+    },
+    #[error("the storage token of block {index}: {refused}")]
+    StorageToken {
+        index: u64,
+        refused: StorageTokenRefused,
+    },
+}
+
+impl DriveClient<'_> {
     /// `POST drive/blocks` for one block (note 03 § 4.5): its storage URL and token, checked.
     fn upload_link(
         &self,
         request: &str,
         index: u64,
-    ) -> Result<(BlockUrl, StorageToken), AbortCause> {
-        let route = Route::new(Method::Post, "drive/blocks").map_err(AbortCause::Route)?;
+    ) -> Result<(BlockUrl, StorageToken), UploadLinkError> {
+        let route = Route::new(Method::Post, "drive/blocks").map_err(UploadLinkError::Route)?;
         let response = self
             .client
             .request(&route, Some(request.as_bytes()))
-            .map_err(|error| AbortCause::BlockRequest { index, error })?;
+            .map_err(|error| UploadLinkError::BlockRequest { index, error })?;
         let links: UploadLinks =
-            serde_json::from_slice(&response).map_err(|error| AbortCause::Unexpected {
-                route: "drive/blocks",
+            serde_json::from_slice(&response).map_err(|error| UploadLinkError::Unexpected {
                 line: error.line(),
                 column: error.column(),
             })?;
@@ -909,12 +991,12 @@ impl DriveClient<'_> {
             .upload_links
             .into_iter()
             .find(|link| link.index == index)
-            .ok_or(AbortCause::MissingUploadLink { index })?;
+            .ok_or(UploadLinkError::MissingUploadLink { index })?;
         Ok((
             BlockUrl::parse(&link.bare_url, self.client.api().base())
-                .map_err(|refused| AbortCause::BlockUrl { index, refused })?,
+                .map_err(|refused| UploadLinkError::BlockUrl { index, refused })?,
             StorageToken::new(link.token)
-                .map_err(|refused| AbortCause::StorageToken { index, refused })?,
+                .map_err(|refused| UploadLinkError::StorageToken { index, refused })?,
         ))
     }
 
@@ -931,7 +1013,7 @@ impl DriveClient<'_> {
             std::slice::from_ref(link_id),
         ) {
             Ok(fresh) => fresh,
-            Err(error) => return DraftCleanup::Kept(format!("it cannot be read back: {error}")),
+            Err(error) => return DraftCleanup::Kept(KeptReason::Unreadable(error)),
         };
         let Some(current) = fresh.get(link_id) else {
             return DraftCleanup::AlreadyGone;
@@ -944,7 +1026,7 @@ impl DriveClient<'_> {
                 .as_ref()
                 .is_some_and(|file| file.active_revision.is_none());
         if !is_draft {
-            return DraftCleanup::Kept("the server no longer describes it as a draft".to_owned());
+            return DraftCleanup::Kept(KeptReason::NotADraft);
         }
         let route = Route::delete_own_drafts(&self.my_files.volume);
         let body = serde_json::json!({ "LinkIDs": [link_id.as_str()] });
@@ -953,10 +1035,10 @@ impl DriveClient<'_> {
             .request(&route, Some(body.to_string().as_bytes()))
         {
             Ok(response) => response,
-            Err(error) => return DraftCleanup::Kept(error.to_string()),
+            Err(error) => return DraftCleanup::Kept(KeptReason::Request(error)),
         };
         let Ok(response) = serde_json::from_slice::<BatchResponse>(&response) else {
-            return DraftCleanup::Kept("unexpected answer to the deletion".to_owned());
+            return DraftCleanup::Kept(KeptReason::UnexpectedDeletion);
         };
         match response
             .responses
@@ -968,8 +1050,8 @@ impl DriveClient<'_> {
             Some(Err(failure)) if failure.code == Some(ApiCode::NotExists) => {
                 DraftCleanup::AlreadyGone
             }
-            Some(Err(failure)) => DraftCleanup::Kept(failure.to_string()),
-            None => DraftCleanup::Kept("the answer does not mention it".to_owned()),
+            Some(Err(failure)) => DraftCleanup::Kept(KeptReason::Refused(failure)),
+            None => DraftCleanup::Kept(KeptReason::NotMentioned),
         }
     }
 
@@ -988,12 +1070,12 @@ impl DriveClient<'_> {
             Method::Get,
             &format!("drive/v2/volumes/{volume}/files/{link_id}/revisions/{revision_id}"),
         )
-        .map_err(|error| error.to_string())
+        .map_err(KeptReason::Route)
         .and_then(|route| {
             // One block at most: only the state matters.
             route
                 .with_query(QueryName::PageSize, "1")
-                .map_err(|error| error.to_string())
+                .map_err(KeptReason::Query)
         }) {
             Ok(route) => route,
             Err(reason) => return DraftCleanup::Kept(reason),
@@ -1001,9 +1083,7 @@ impl DriveClient<'_> {
         let state = match self.client.request(&route, None) {
             Ok(body) => match serde_json::from_slice::<RevisionState>(&body) {
                 Ok(read) if read.revision.id == *revision_id => read.revision.state,
-                _ => {
-                    return DraftCleanup::Kept("unexpected answer about the draft".to_owned());
-                }
+                _ => return DraftCleanup::Kept(KeptReason::UnexpectedRevision),
             },
             Err(error)
                 if api_failure(&error).and_then(|failure| failure.code)
@@ -1011,10 +1091,10 @@ impl DriveClient<'_> {
             {
                 return DraftCleanup::AlreadyGone;
             }
-            Err(error) => return DraftCleanup::Kept(format!("it cannot be read back: {error}")),
+            Err(error) => return DraftCleanup::Kept(KeptReason::RevisionUnreadable(error)),
         };
         if state != 0 {
-            return DraftCleanup::Kept("the server no longer describes it as a draft".to_owned());
+            return DraftCleanup::Kept(KeptReason::NotADraft);
         }
         let route = Route::delete_own_revision_draft(volume, link_id, revision_id);
         match self.client.request(&route, None) {
@@ -1025,10 +1105,33 @@ impl DriveClient<'_> {
             {
                 DraftCleanup::AlreadyGone
             }
-            Err(error) => DraftCleanup::Kept(error.to_string()),
+            Err(error) => DraftCleanup::Kept(KeptReason::Request(error)),
         }
     }
+}
 
+/// Why the state of a file whose commit answer was lost is unknown.
+#[derive(Debug, thiserror::Error)]
+pub enum UnknownCommit {
+    // Boxed: it would make every upload error larger for a rare case.
+    #[error("it cannot be read back: {0}")]
+    Unreadable(Box<ReadLinksError>),
+    #[error("it no longer exists")]
+    Gone,
+    #[error("it has another state or revision")]
+    OtherState,
+}
+
+/// What reading back a file whose commit answer was lost showed, when it is not committed.
+#[derive(Debug)]
+pub enum CommitReadBack {
+    /// Still a draft: the revision was not committed (the draft is left as it is).
+    NotCommitted,
+    /// The file could not be read back, or is in another state: unknown.
+    Unknown(UnknownCommit),
+}
+
+impl DriveClient<'_> {
     /// After a lost commit answer: committed if the file is active with this revision as its
     /// active one (`upload/manager.ts:405-427`); not committed if it is as before the upload
     /// (a draft file for a new file, `previous` still active for a new revision).
@@ -1043,10 +1146,10 @@ impl DriveClient<'_> {
             &self.my_files.volume,
             std::slice::from_ref(link_id),
         )
-        .map_err(|error| CommitReadBack::Unknown(format!("it cannot be read back: {error}")))?;
+        .map_err(|error| CommitReadBack::Unknown(UnknownCommit::Unreadable(Box::new(error))))?;
         let current = fresh
             .get(link_id)
-            .ok_or_else(|| CommitReadBack::Unknown("it no longer exists".to_owned()))?;
+            .ok_or(CommitReadBack::Unknown(UnknownCommit::Gone))?;
         let active = current
             .file
             .as_ref()
@@ -1058,9 +1161,7 @@ impl DriveClient<'_> {
             (1, Some(active), Some(previous)) if active == previous => {
                 Err(CommitReadBack::NotCommitted)
             }
-            _ => Err(CommitReadBack::Unknown(
-                "it has another state or revision".to_owned(),
-            )),
+            _ => Err(CommitReadBack::Unknown(UnknownCommit::OtherState)),
         }
     }
 }
@@ -1096,7 +1197,72 @@ struct CreatedRevisionId {
 #[derive(Debug, thiserror::Error)]
 pub enum UploadRevisionError {
     #[error(transparent)]
-    Sandbox(SandboxRefusal),
+    Sandbox(PrecheckNodeRefusal),
+    #[error("only a file can get a new revision")]
+    NotAFile,
+    #[error("the folder given is not the one the file was listed in")]
+    WrongParent,
+    #[error(transparent)]
+    Seen(#[from] UploadRevisionSeenError),
+}
+
+impl DriveClient<'_> {
+    /// Uploads a new revision of `file` (listed in `parent`), reading its `size` bytes from
+    /// `source`, on top of `expected`: the revision the caller last synced, which must still be
+    /// the active one. Never forced: if another revision was committed meanwhile (another
+    /// device), nothing is uploaded and the answer is
+    /// [`UploadRevisionSeenError::RevisionChanged`], for the caller to treat as a conflict.
+    ///
+    /// In order: the sandbox guard on `file` (in test mode, below the test folder), a fresh read
+    /// of the file (same parent, active, `expected` still active), its key and content key —
+    /// the same for every revision, so the blocks keep the format of the first one —, the draft
+    /// revision (`POST …/files/{l}/revisions` with `CurrentRevisionID`, which the server checks
+    /// again), then the blocks and the commit exactly as for a new file.
+    ///
+    /// Only one draft revision may be open on a file. One of this installation's (same
+    /// `ClientUID`: an earlier run that stopped halfway) is deleted, once, and the draft opened
+    /// again, like the C# SDK (`NewRevisionDraftProvider.cs:83-111`); another client's is left
+    /// alone: [`UploadRevisionSeenError::DraftByOtherClient`], to try again later.
+    pub fn upload_revision(
+        &self,
+        file: &RemoteNode,
+        parent: &UnlockedFolder,
+        expected: &RevisionId,
+        source: &mut impl Read,
+        size: ByteCount,
+        modification_time: Option<ModificationTime>,
+    ) -> Result<UploadedRevision, UploadRevisionError> {
+        precheck_node(
+            &self.sandbox,
+            &self.my_files.root.link_id,
+            &file.link_id,
+            file.parent.as_ref(),
+        )
+        .map_err(UploadRevisionError::Sandbox)?;
+        if file.kind != NodeKind::File {
+            return Err(UploadRevisionError::NotAFile);
+        }
+        let Some(file_parent) = file.parent.as_ref() else {
+            return Err(UploadRevisionError::WrongParent);
+        };
+        Ok(self.upload_revision_seen(
+            &SeenFile {
+                link_id: &file.link_id,
+                parent: file_parent,
+                revision: expected,
+            },
+            parent,
+            source,
+            size,
+            modification_time,
+        )?)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadRevisionSeenError {
+    #[error(transparent)]
+    Sandbox(PrecheckNodeRefusal),
     #[error(transparent)]
     Ancestry(CheckSandboxError),
     #[error("only a file can get a new revision")]
@@ -1140,8 +1306,13 @@ pub enum UploadRevisionError {
     DraftByOtherClient { draft: Option<RevisionId> },
     #[error("an unfinished upload of this installation is open on the file: {cleanup}")]
     OwnDraftNotCleared { cleanup: DraftCleanup },
-    #[error("Proton refused the new revision: {0}")]
-    DraftRefused(RequestError),
+    /// The `reread` is the failure of the read that would have said why, if it failed too;
+    /// boxed, as it would make every upload error larger for a rare case.
+    #[error("Proton refused the new revision: {error}")]
+    DraftRefused {
+        error: RequestError,
+        reread: Option<Box<ReadLinksError>>,
+    },
     #[error(
         "the new revision may or may not have been opened (no answer: {0}); if it was, the next \
          upload will delete it first"
@@ -1167,57 +1338,6 @@ pub enum UploadRevisionError {
 }
 
 impl DriveClient<'_> {
-    /// Uploads a new revision of `file` (listed in `parent`), reading its `size` bytes from
-    /// `source`, on top of `expected`: the revision the caller last synced, which must still be
-    /// the active one. Never forced: if another revision was committed meanwhile (another
-    /// device), nothing is uploaded and the answer is [`UploadRevisionError::RevisionChanged`],
-    /// for the caller to treat as a conflict.
-    ///
-    /// In order: the sandbox guard on `file` (in test mode, below the test folder), a fresh read
-    /// of the file (same parent, active, `expected` still active), its key and content key —
-    /// the same for every revision, so the blocks keep the format of the first one —, the draft
-    /// revision (`POST …/files/{l}/revisions` with `CurrentRevisionID`, which the server checks
-    /// again), then the blocks and the commit exactly as for a new file.
-    ///
-    /// Only one draft revision may be open on a file. One of this installation's (same
-    /// `ClientUID`: an earlier run that stopped halfway) is deleted, once, and the draft opened
-    /// again, like the C# SDK (`NewRevisionDraftProvider.cs:83-111`); another client's is left
-    /// alone: [`UploadRevisionError::DraftByOtherClient`], to try again later.
-    pub fn upload_revision(
-        &self,
-        file: &RemoteNode,
-        parent: &UnlockedFolder,
-        expected: &RevisionId,
-        source: &mut impl Read,
-        size: ByteCount,
-        modification_time: Option<ModificationTime>,
-    ) -> Result<UploadedRevision, UploadRevisionError> {
-        precheck_node(
-            &self.sandbox,
-            &self.my_files.root.link_id,
-            &file.link_id,
-            file.parent.as_ref(),
-        )
-        .map_err(UploadRevisionError::Sandbox)?;
-        if file.kind != NodeKind::File {
-            return Err(UploadRevisionError::NotAFile);
-        }
-        let Some(file_parent) = file.parent.as_ref() else {
-            return Err(UploadRevisionError::WrongParent);
-        };
-        self.upload_revision_seen(
-            &SeenFile {
-                link_id: &file.link_id,
-                parent: file_parent,
-                revision: expected,
-            },
-            parent,
-            source,
-            size,
-            modification_time,
-        )
-    }
-
     /// [`DriveClient::upload_revision`] on a file the caller knows only by where it saw it and
     /// which revision it synced (`file.revision`, the expected one), without its decrypted node:
     /// the fresh read checks both, and decrypts what the upload needs.
@@ -1228,16 +1348,16 @@ impl DriveClient<'_> {
         source: &mut impl Read,
         size: ByteCount,
         modification_time: Option<ModificationTime>,
-    ) -> Result<UploadedRevision, UploadRevisionError> {
+    ) -> Result<UploadedRevision, UploadRevisionSeenError> {
         precheck_node(
             &self.sandbox,
             &self.my_files.root.link_id,
             file.link_id,
             Some(file.parent),
         )
-        .map_err(UploadRevisionError::Sandbox)?;
+        .map_err(UploadRevisionSeenError::Sandbox)?;
         if *file.parent != parent.link_id {
-            return Err(UploadRevisionError::WrongParent);
+            return Err(UploadRevisionSeenError::WrongParent);
         }
         let expected = file.revision;
         let link_id = file.link_id;
@@ -1246,14 +1366,16 @@ impl DriveClient<'_> {
             &self.my_files.volume,
             std::slice::from_ref(link_id),
         )
-        .map_err(UploadRevisionError::Read)?;
-        let current = fresh.get(link_id).ok_or(UploadRevisionError::Vanished)?;
+        .map_err(UploadRevisionSeenError::Read)?;
+        let current = fresh
+            .get(link_id)
+            .ok_or(UploadRevisionSeenError::Vanished)?;
         // A rename does not matter; a move does (the file's key is unlocked with its parent's).
         if current.link.kind != 2
             || current.link.state != 1
             || current.link.parent_link_id.as_ref() != Some(&parent.link_id)
         {
-            return Err(UploadRevisionError::Changed);
+            return Err(UploadRevisionSeenError::Changed);
         }
         let active = current
             .file
@@ -1261,37 +1383,43 @@ impl DriveClient<'_> {
             .and_then(|raw| raw.active_revision.as_ref())
             .map(|raw| raw.revision_id.clone());
         if active.as_ref() != Some(expected) {
-            return Err(UploadRevisionError::RevisionChanged { current: active });
+            return Err(UploadRevisionSeenError::RevisionChanged { current: active });
         }
-        self.check(&fresh, &[(link_id, Reach::Below)])
-            .map_err(UploadRevisionError::Ancestry)?;
+        check_sandbox(
+            self.client,
+            self.my_files,
+            &self.sandbox,
+            &fresh,
+            &[(link_id, Reach::Below)],
+        )
+        .map_err(UploadRevisionSeenError::Ancestry)?;
         let now = self
             .client
             .api()
             .server_time()
-            .ok_or(UploadRevisionError::NoServerTime)?;
-        let signer =
-            share_signer(self.account, self.my_files).ok_or(UploadRevisionError::NoSigningKey)?;
+            .ok_or(UploadRevisionSeenError::NoServerTime)?;
+        let signer = share_signer(self.account, self.my_files)
+            .ok_or(UploadRevisionSeenError::NoSigningKey)?;
         let key_packet = current
             .file
             .as_ref()
             .and_then(|raw| present(raw.content_key_packet.clone()))
-            .ok_or(UploadRevisionError::NoContentKey)?;
+            .ok_or(UploadRevisionSeenError::NoContentKey)?;
         let (listed, file_key) =
             decode_node_keeping_file_key(current.clone(), &parent.key, self.account, now)
-                .map_err(UploadRevisionError::Link)?;
+                .map_err(UploadRevisionSeenError::Link)?;
         let file_key = match (file_key, listed.node.node_key) {
             (Some(key), _) => key,
-            (None, Err(error)) => return Err(UploadRevisionError::FileKey(error)),
-            (None, Ok(())) => return Err(UploadRevisionError::NotAFile),
+            (None, Err(error)) => return Err(UploadRevisionSeenError::FileKey(error)),
+            (None, Ok(())) => return Err(UploadRevisionSeenError::NotAFile),
         };
         let key_packet = STANDARD
             .decode(key_packet.as_bytes())
-            .map_err(|_| UploadRevisionError::ContentKeyNotBase64)?;
+            .map_err(|_| UploadRevisionSeenError::ContentKeyNotBase64)?;
         // The file's own content key: its session key says `SEIPDv1` or `SEIPDv2`, and the
         // blocks follow (the server refuses a revision in another format, note 08 § 5.1 l. 26).
-        let content_key =
-            decrypt_content_key(&key_packet, &file_key).map_err(UploadRevisionError::ContentKey)?;
+        let content_key = decrypt_content_key(&key_packet, &file_key)
+            .map_err(UploadRevisionSeenError::ContentKey)?;
 
         let client_uid = self.client.client_uid();
         let body = serde_json::json!({
@@ -1307,7 +1435,7 @@ impl DriveClient<'_> {
                 self.my_files.volume
             ),
         )
-        .map_err(UploadRevisionError::Route)?;
+        .map_err(UploadRevisionSeenError::Route)?;
         // At most two attempts: the second only after deleting a draft of our own.
         let mut cleared = false;
         let response = loop {
@@ -1327,27 +1455,25 @@ impl DriveClient<'_> {
                             continue;
                         }
                         cleanup @ DraftCleanup::Kept(_) => {
-                            return Err(UploadRevisionError::OwnDraftNotCleared { cleanup });
+                            return Err(UploadRevisionSeenError::OwnDraftNotCleared { cleanup });
                         }
                     }
                 }
                 Some(DraftHolder::Ours(_)) => {
-                    return Err(UploadRevisionError::OwnDraftNotCleared {
-                        cleanup: DraftCleanup::Kept(
-                            "it is open again right after it was deleted".to_owned(),
-                        ),
+                    return Err(UploadRevisionSeenError::OwnDraftNotCleared {
+                        cleanup: DraftCleanup::Kept(KeptReason::OpenAgain),
                     });
                 }
                 Some(DraftHolder::Other(draft)) => {
-                    return Err(UploadRevisionError::DraftByOtherClient { draft: Some(draft) });
+                    return Err(UploadRevisionSeenError::DraftByOtherClient { draft: Some(draft) });
                 }
                 None => {}
             }
             if failure.and_then(|failure| failure.code) == Some(ApiCode::NotExists) {
-                return Err(UploadRevisionError::Vanished);
+                return Err(UploadRevisionSeenError::Vanished);
             }
             if !certainly_not_done(&error) {
-                return Err(UploadRevisionError::DraftUnknown(error));
+                return Err(UploadRevisionSeenError::DraftUnknown(error));
             }
             // A refusal without a draft named: the code of a stale `CurrentRevisionID` is not
             // documented (409, note 03 § 7.2), so the file says what happened.
@@ -1356,27 +1482,36 @@ impl DriveClient<'_> {
                 &self.my_files.volume,
                 std::slice::from_ref(link_id),
             );
-            let now_active = reread.as_ref().ok().map(|fresh| {
-                fresh
+            let now_active = match reread {
+                Ok(fresh) => fresh
                     .get(link_id)
                     .and_then(|raw| raw.file.as_ref())
                     .and_then(|raw| raw.active_revision.as_ref())
-                    .map(|raw| raw.revision_id.clone())
-            });
+                    .map(|raw| raw.revision_id.clone()),
+                Err(reread) => {
+                    return Err(UploadRevisionSeenError::DraftRefused {
+                        error,
+                        reread: Some(Box::new(reread)),
+                    });
+                }
+            };
             return Err(match now_active {
-                Some(active) if active.as_ref() != Some(expected) => {
-                    UploadRevisionError::RevisionChanged { current: active }
+                active if active.as_ref() != Some(expected) => {
+                    UploadRevisionSeenError::RevisionChanged { current: active }
                 }
                 // Same revision, refused as a conflict: a draft is open that the server did not
                 // describe; whose, it does not say.
-                Some(_) if failure.is_some_and(|failure| failure.status == 409) => {
-                    UploadRevisionError::DraftByOtherClient { draft: None }
+                _ if failure.is_some_and(|failure| failure.status == 409) => {
+                    UploadRevisionSeenError::DraftByOtherClient { draft: None }
                 }
-                _ => UploadRevisionError::DraftRefused(error),
+                _ => UploadRevisionSeenError::DraftRefused {
+                    error,
+                    reread: None,
+                },
             });
         };
         let created: CreatedRevision = serde_json::from_slice(&response).map_err(|error| {
-            UploadRevisionError::UnexpectedDraft {
+            UploadRevisionSeenError::UnexpectedDraft {
                 line: error.line(),
                 column: error.column(),
             }
@@ -1400,7 +1535,7 @@ impl DriveClient<'_> {
             }),
             Err(Failure::Abort(cause)) => {
                 let draft = self.delete_own_revision_draft(link_id, &revision_id);
-                Err(UploadRevisionError::Aborted {
+                Err(UploadRevisionSeenError::Aborted {
                     revision_id,
                     cause: Box::new(cause),
                     draft,
@@ -1415,7 +1550,7 @@ impl DriveClient<'_> {
                         blocks,
                         confirmed: CommitConfirmation::ReadBack,
                     }),
-                    Err(read_back) => Err(UploadRevisionError::CommitUnconfirmed {
+                    Err(read_back) => Err(UploadRevisionSeenError::CommitUnconfirmed {
                         revision_id,
                         read_back,
                     }),

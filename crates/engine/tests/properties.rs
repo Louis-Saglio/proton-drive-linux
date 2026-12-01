@@ -1537,7 +1537,7 @@ impl Run {
         let paired_link = |id: SyncedId| {
             pairing
                 .remote_index(id)
-                .and_then(|index| remote_observation.nodes().get(index))
+                .and_then(|index| remote_observation.nodes().get(index.0))
                 .map(|node| node.link.0.to_string())
         };
         let mut local: BTreeSet<Vec<String>> = BTreeSet::new();

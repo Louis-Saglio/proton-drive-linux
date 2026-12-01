@@ -15,9 +15,18 @@ pub enum NotifyError {
     Send(#[source] std::io::Error),
 }
 
-/// Sends `state` (`READY=1`, `STOPPING=1`) to systemd's `socket` (a path, or `@name` in the
-/// abstract namespace). Outside systemd there is no socket, and nothing to do.
-pub fn notify(socket: Option<&OsStr>, state: &str) -> Result<(), NotifyError> {
+/// What the daemon tells systemd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyState {
+    /// `READY=1`: up.
+    Ready,
+    /// `STOPPING=1`: stopping.
+    Stopping,
+}
+
+/// Sends `state` to systemd's `socket` (a path, or `@name` in the abstract namespace). Outside
+/// systemd there is no socket, and nothing to do.
+pub fn notify(socket: Option<&OsStr>, state: NotifyState) -> Result<(), NotifyError> {
     let Some(socket) = socket.filter(|socket| !socket.is_empty()) else {
         return Ok(());
     };
@@ -26,9 +35,13 @@ pub fn notify(socket: Option<&OsStr>, state: &str) -> Result<(), NotifyError> {
         None => SocketAddr::from_pathname(socket),
     }
     .map_err(NotifyError::Address)?;
+    let line: &[u8] = match state {
+        NotifyState::Ready => b"READY=1",
+        NotifyState::Stopping => b"STOPPING=1",
+    };
     let sender = UnixDatagram::unbound().map_err(NotifyError::Send)?;
     sender
-        .send_to_addr(state.as_bytes(), &address)
+        .send_to_addr(line, &address)
         .map(|_| ())
         .map_err(NotifyError::Send)
 }
@@ -42,12 +55,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("notify");
         let receiver = UnixDatagram::bind(&path).unwrap();
-        notify(Some(path.as_os_str()), "READY=1").unwrap();
+        notify(Some(path.as_os_str()), NotifyState::Ready).unwrap();
         let mut buffer = [0_u8; 64];
         let read = receiver.recv(&mut buffer).unwrap();
         assert_eq!(&buffer[..read], b"READY=1");
-        notify(None, "READY=1").unwrap();
-        notify(Some(OsStr::new("")), "READY=1").unwrap();
-        assert!(notify(Some(folder.path().join("absent").as_os_str()), "READY=1").is_err());
+        notify(None, NotifyState::Ready).unwrap();
+        notify(Some(OsStr::new("")), NotifyState::Ready).unwrap();
+        assert!(
+            notify(
+                Some(folder.path().join("absent").as_os_str()),
+                NotifyState::Ready
+            )
+            .is_err()
+        );
     }
 }

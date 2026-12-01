@@ -125,18 +125,6 @@ pub struct NotSynced {
     pub pending: Pending,
 }
 
-/// Why a folder cannot be excluded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NotExcludable {
-    /// Neither synced nor in Proton Drive.
-    NotFound,
-    NotAFolder,
-    /// The folder is excluded already, or is inside an excluded folder.
-    AlreadyExcluded,
-    /// Excluding it now would take off the disk what Proton Drive does not have.
-    NotSynced(NotSynced),
-}
-
 /// What excluding a folder takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Excludable {
@@ -211,6 +199,18 @@ fn subtree(synced: &SyncedTree, top: SyncedId) -> Vec<SyncedId> {
     rows
 }
 
+/// Why a synced folder cannot leave the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncedNotExcludable {
+    /// Its row is not in the pairing, or its local entry not in the observation.
+    NotFound,
+    NotAFolder,
+    /// Another client moved it into an excluded folder.
+    AlreadyExcluded,
+    /// Excluding it now would take off the disk what Proton Drive does not have.
+    NotSynced(NotSynced),
+}
+
 /// Whether a synced folder can leave the disk: everything below it, here, is what was synced,
 /// unchanged; and the folder is where it was in Proton Drive.
 fn check_synced(
@@ -219,20 +219,22 @@ fn check_synced(
     remote: &RemoteObservation,
     pairing: &Pairing,
     row: &SyncedNode,
-) -> Result<Excludable, NotExcludable> {
+) -> Result<Excludable, SyncedNotExcludable> {
     let not_synced = |path: Option<LocalPath>, pending| {
-        Err(NotExcludable::NotSynced(NotSynced { path, pending }))
+        Err(SyncedNotExcludable::NotSynced(NotSynced { path, pending }))
     };
     let path = synced_path(synced, row.id);
     if row.node_kind() != NodeKind::Folder {
-        return Err(NotExcludable::NotAFolder);
+        return Err(SyncedNotExcludable::NotAFolder);
     }
     let Some((local_delta, remote_delta)) = pairing.deltas(row.id) else {
-        return Err(NotExcludable::NotFound);
+        return Err(SyncedNotExcludable::NotFound);
     };
     match remote_delta {
         Delta::Unchanged => {}
-        Delta::Deleted(DeletionProof::Excluded) => return Err(NotExcludable::AlreadyExcluded),
+        Delta::Deleted(DeletionProof::Excluded) => {
+            return Err(SyncedNotExcludable::AlreadyExcluded);
+        }
         _ => return not_synced(path, Pending::ChangedInProtonDrive),
     }
     let folder = match (local_delta, pairing.local_entry(row.id)) {
@@ -241,7 +243,7 @@ fn check_synced(
         _ => return not_synced(path, Pending::ChangedHere),
     };
     let Some(entry) = local.get(folder) else {
-        return Err(NotExcludable::NotFound);
+        return Err(SyncedNotExcludable::NotFound);
     };
     // Where it was synced, on both sides: a folder above it moved and not synced yet is a
     // change still to carry out.
@@ -328,6 +330,29 @@ fn check_synced(
     })
 }
 
+/// Why a folder cannot be excluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotExcludable {
+    /// Neither synced nor in Proton Drive.
+    NotFound,
+    NotAFolder,
+    /// The folder is excluded already, or is inside an excluded folder.
+    AlreadyExcluded,
+    /// Excluding it now would take off the disk what Proton Drive does not have.
+    NotSynced(NotSynced),
+}
+
+impl From<SyncedNotExcludable> for NotExcludable {
+    fn from(refusal: SyncedNotExcludable) -> Self {
+        match refusal {
+            SyncedNotExcludable::NotFound => Self::NotFound,
+            SyncedNotExcludable::NotAFolder => Self::NotAFolder,
+            SyncedNotExcludable::AlreadyExcluded => Self::AlreadyExcluded,
+            SyncedNotExcludable::NotSynced(not_synced) => Self::NotSynced(not_synced),
+        }
+    }
+}
+
 /// What `pdrive exclude add <target>` may do. `target` is a path below the local root, as the
 /// user sees it: a synced folder (it must be entirely synced, here as in Proton Drive), or a
 /// folder only in Proton Drive (nothing with its path here).
@@ -351,7 +376,7 @@ pub fn excludable(
         row = Some(*node);
     }
     if let Some(row) = row {
-        return check_synced(synced, local, remote, &pairing, row);
+        return check_synced(synced, local, remote, &pairing, row).map_err(NotExcludable::from);
     }
 
     // Not synced: a folder of the mirror, not downloaded yet.
@@ -452,7 +477,7 @@ pub enum Removal {
     /// No longer on the disk where it was (trashed before the stop): these rows forgotten.
     Gone { rows: Vec<SyncedId> },
     /// It changed meanwhile: the exclusion is given up, nothing is removed.
-    GiveUp(NotExcludable),
+    GiveUp(SyncedNotExcludable),
 }
 
 /// After a stop between the two steps of `pdrive exclude add`: whether the folder (by its link)
@@ -482,7 +507,7 @@ pub fn removal(
                 path,
                 rows,
             },
-            None => Removal::GiveUp(NotExcludable::NotFound),
+            None => Removal::GiveUp(SyncedNotExcludable::NotFound),
         },
         Ok(Excludable::RemoteOnly { .. }) => Removal::Gone { rows: Vec::new() },
         Err(refusal) => {

@@ -22,24 +22,25 @@ pub(crate) fn is_opaque_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is not a Proton identifier (URL-safe base64 expected)")]
-pub struct InvalidId(String);
-
 macro_rules! opaque_id {
-    ($(#[$meta:meta])* $name:ident) => {
+    ($(#[$meta:meta])* $name:ident, $error:ident) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
         #[serde(try_from = "String")]
         pub struct $name(String);
 
+        #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+        #[error("`{0}` is not a Proton identifier (URL-safe base64 expected)")]
+        pub struct $error(String);
+
         impl $name {
-            pub fn new(value: String) -> Result<Self, InvalidId> {
+            pub fn new(value: String) -> Result<Self, $error> {
                 if is_opaque_id(&value) {
                     Ok(Self(value))
                 } else {
-                    // Bounded: an invalid value may be arbitrarily long.
-                    Err(InvalidId(value.chars().take(MAX_ID_LENGTH).collect()))
+                    // Bounded, as an invalid value may be arbitrarily long; and filtered, as it
+                    // may come from the server and end up in a terminal.
+                    Err($error(crate::api::displayable(&value, MAX_ID_LENGTH)))
                 }
             }
 
@@ -50,7 +51,7 @@ macro_rules! opaque_id {
         }
 
         impl TryFrom<String> for $name {
-            type Error = InvalidId;
+            type Error = $error;
 
             fn try_from(value: String) -> Result<Self, Self::Error> {
                 Self::new(value)
@@ -67,24 +68,29 @@ macro_rules! opaque_id {
 
 opaque_id!(
     /// A Drive volume: the storage of one account ("My files" lives in the main one).
-    VolumeId
+    VolumeId,
+    InvalidVolumeId
 );
 opaque_id!(
     /// A share: the cryptographic entry point of a subtree (here, the root of "My files").
-    ShareId
+    ShareId,
+    InvalidShareId
 );
 opaque_id!(
     /// A node (file or folder) of a volume.
-    LinkId
+    LinkId,
+    InvalidLinkId
 );
 opaque_id!(
     /// One revision of a file's content.
-    RevisionId
+    RevisionId,
+    InvalidRevisionId
 );
 opaque_id!(
     /// A position in a volume's event stream. Opaque and unordered (note 10 § 1.2): two event IDs
     /// are never compared for anything but equality.
-    EventId
+    EventId,
+    InvalidEventId
 );
 
 #[cfg(test)]
@@ -110,6 +116,17 @@ mod tests {
             assert!(LinkId::new(value.to_owned()).is_err(), "{value:?}");
         }
         assert!(LinkId::new("a".repeat(MAX_ID_LENGTH + 1)).is_err());
+    }
+
+    #[test]
+    fn a_refused_identifier_is_shown_without_control_or_bidi_characters() {
+        let error = LinkId::new("x\u{1b}[31m\u{202e}y\n".to_owned()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`x[31my` is not a Proton identifier (URL-safe base64 expected)"
+        );
+        let long = EventId::new("é".repeat(2 * MAX_ID_LENGTH)).unwrap_err();
+        assert_eq!(long.0.chars().count(), MAX_ID_LENGTH);
     }
 
     #[test]

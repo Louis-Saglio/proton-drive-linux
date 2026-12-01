@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 
 use pdrive_engine::remote_decision::{
-    ABSENCE_INTERVAL_SECONDS, Ancestry, Attribution, Decision, DirtyLine, DirtyReason, EventKind,
-    Generation, LISTING_PENDING, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
-    PATIENCE_SECONDS, Placement, PlacementState, ReadNode, ReadState, RemoteEvent, ScanDepth,
-    Scope, Trust, UnixSeconds, ancestry, decide, descendants, examine, ingest, mark,
+    ABSENCE_INTERVAL_SECONDS, Ancestry, Attribution, Decision, DelaySeconds, DirtyLine,
+    DirtyReason, EventKind, Generation, LISTING_PENDING, MirrorFile, MirrorKind, MirrorName,
+    MirrorNode, MirrorPresence, PATIENCE_SECONDS, Placement, PlacementState, ReadNode, ReadState,
+    RemoteEvent, ScanDepth, Scope, Trust, UnixSeconds, ancestry, decide, descendants, examine,
+    ingest, mark,
 };
 use pdrive_engine::{Completeness, LinkId, RemoteGone, RevisionId, Sha1Digest, UnknownReason};
 
@@ -94,14 +95,18 @@ fn an_unknown_node_announced_but_absent_is_read_again_then_given_up() {
         let mut line = line("n", reason);
         assert_eq!(
             run(&line, None, None, &Scope::Unsettled),
-            Decision::Retry { at: NOW.plus(30) }
+            Decision::Retry {
+                at: NOW.plus(DelaySeconds(30))
+            }
         );
         line.attempts = 2;
         assert_eq!(
             run(&line, None, None, &Scope::Unsettled),
-            Decision::Retry { at: NOW.plus(120) }
+            Decision::Retry {
+                at: NOW.plus(DelaySeconds(120))
+            }
         );
-        line.first_seen = UnixSeconds(NOW.0 - PATIENCE_SECONDS);
+        line.first_seen = UnixSeconds(NOW.0 - PATIENCE_SECONDS.0);
         assert_eq!(run(&line, None, None, &Scope::Unsettled), Decision::GiveUp);
     }
 }
@@ -149,7 +154,7 @@ fn a_known_node_is_gone_only_after_two_absences_at_least_thirty_seconds_apart() 
                 at: UnixSeconds(NOW.0 + 20)
             }
         );
-        line.absent_since = Some(UnixSeconds(NOW.0 - ABSENCE_INTERVAL_SECONDS));
+        line.absent_since = Some(UnixSeconds(NOW.0 - ABSENCE_INTERVAL_SECONDS.0));
         assert_eq!(
             run(&line, Some(&node), None, &Scope::Unsettled),
             Decision::Gone(RemoteGone::ConfirmedAbsent)
@@ -169,7 +174,9 @@ fn a_draft_is_a_read_that_lags_behind_the_commit() {
             Some(&draft("root")),
             &Scope::Unsettled
         ),
-        Decision::Retry { at: NOW.plus(30) }
+        Decision::Retry {
+            at: NOW.plus(DelaySeconds(30))
+        }
     );
     assert_eq!(
         run(
@@ -178,7 +185,9 @@ fn a_draft_is_a_read_that_lags_behind_the_commit() {
             Some(&draft("root")),
             &Scope::Unsettled
         ),
-        Decision::Retry { at: NOW.plus(30) }
+        Decision::Retry {
+            at: NOW.plus(DelaySeconds(30))
+        }
     );
     assert_eq!(
         run(
@@ -267,12 +276,14 @@ fn a_node_below_folders_the_mirror_lacks_waits_for_them() {
         run(&line, None, Some(&read), &scope),
         Decision::AwaitAncestors {
             ancestors: vec![link("new-dir")],
-            at: NOW.plus(30)
+            at: NOW.plus(DelaySeconds(30))
         }
     );
     assert_eq!(
         run(&line, None, Some(&read), &Scope::Unsettled),
-        Decision::Retry { at: NOW.plus(240) }
+        Decision::Retry {
+            at: NOW.plus(DelaySeconds(240))
+        }
     );
 }
 
@@ -423,9 +434,11 @@ fn a_read_that_gives_back_the_previous_revision_is_stale_until_patience_runs_out
     let mut line = line("a", DirtyReason::Updated);
     assert_eq!(
         run(&line, Some(&node), Some(&stale), &Scope::Inside),
-        Decision::Retry { at: NOW.plus(30) }
+        Decision::Retry {
+            at: NOW.plus(DelaySeconds(30))
+        }
     );
-    line.first_seen = UnixSeconds(NOW.0 - PATIENCE_SECONDS);
+    line.first_seen = UnixSeconds(NOW.0 - PATIENCE_SECONDS.0);
     assert!(matches!(
         run(&line, Some(&node), Some(&stale), &Scope::Inside),
         Decision::Upsert { .. }
@@ -517,7 +530,7 @@ fn a_page_becomes_one_mark_per_link_and_a_change_without_a_link_loses_the_attrib
 fn marking_again_keeps_the_first_absence_the_strongest_reason_and_the_read_delay() {
     let mut first = line("a", DirtyReason::Verify);
     first.absent_since = Some(UnixSeconds(NOW.0 - 5));
-    first.not_before = NOW.plus(25);
+    first.not_before = NOW.plus(DelaySeconds(25));
     first.attempts = 1;
     let later = UnixSeconds(NOW.0 + 3);
     // An event: its read waits for the read delay, the backoff starts again.
@@ -526,14 +539,14 @@ fn marking_again_keeps_the_first_absence_the_strongest_reason_and_the_read_delay
         &link("a"),
         DirtyReason::Created,
         later,
-        later.plus(3),
+        later.plus(DelaySeconds(3)),
     );
     assert_eq!(merged.reason, DirtyReason::Created);
     assert_eq!(merged.absent_since, first.absent_since);
     assert_eq!(merged.first_seen, first.first_seen);
     assert_eq!(merged.not_before, later);
-    assert_eq!(merged.read_after, later.plus(3));
-    assert_eq!(merged.due_at(), later.plus(3));
+    assert_eq!(merged.read_after, later.plus(DelaySeconds(3)));
+    assert_eq!(merged.due_at(), later.plus(DelaySeconds(3)));
     assert_eq!(merged.attempts, 0);
     assert_eq!(
         mark(
@@ -541,16 +554,16 @@ fn marking_again_keeps_the_first_absence_the_strongest_reason_and_the_read_delay
             &link("a"),
             DirtyReason::Created,
             later,
-            later.plus(3)
+            later.plus(DelaySeconds(3))
         ),
         merged
     );
     // A verification brings a backoff forward, never the read delay of an event.
     let verified = mark(Some(&merged), &link("a"), DirtyReason::Verify, later, later);
     assert_eq!(verified.reason, DirtyReason::Created);
-    assert_eq!(verified.due_at(), later.plus(3));
+    assert_eq!(verified.due_at(), later.plus(DelaySeconds(3)));
     let mut waiting = line("b", DirtyReason::Created);
-    waiting.not_before = NOW.plus(600);
+    waiting.not_before = NOW.plus(DelaySeconds(600));
     waiting.attempts = 4;
     let found = mark(
         Some(&waiting),
@@ -561,6 +574,19 @@ fn marking_again_keeps_the_first_absence_the_strongest_reason_and_the_read_delay
     );
     assert_eq!(found.due_at(), later);
     assert_eq!(found.attempts, 4);
+}
+
+/// The line of another link is no line of this one: the mark starts afresh, for this link.
+#[test]
+fn marking_with_the_line_of_another_link_starts_afresh() {
+    let mut other = line("a", DirtyReason::Updated);
+    other.absent_since = Some(NOW);
+    other.attempts = 2;
+    let later = UnixSeconds(NOW.0 + 3);
+    assert_eq!(
+        mark(Some(&other), &link("b"), DirtyReason::Verify, later, later),
+        mark(None, &link("b"), DirtyReason::Verify, later, later)
+    );
 }
 
 // ----- Ancestry -----

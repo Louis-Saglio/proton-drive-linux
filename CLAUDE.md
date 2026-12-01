@@ -14,8 +14,11 @@
 
 ## Commandes
 
-- `./gate.sh` : formatage, clippy (`-D warnings`, lints du workspace), build, tests. Doit être vert
-  avant tout commit. Ne jamais affaiblir un test ni une règle de lint pour le faire passer.
+- `./gate.sh` : formatage, `./conformity.sh` (compteurs du skill `rust-developer`, tous à zéro :
+  `Result<…, String>`, `unwrap`/`expect` sans `#[expect]`, `pub fn` qui prend un `bool`), clippy
+  (`-D warnings`, lints du workspace), build, tests. Doit être vert avant tout commit. Ne jamais
+  affaiblir un test, une règle de lint ni un compteur pour le faire passer.
+- Exceptions à « une erreur par fonction » : seulement celles d'ARCHITECTURE § 16.
 - Essais réels (hors gate, jamais en parallèle, une seule fois par ticket, règles du BRIEF) :
   `cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' test -p <crate> --test live_<nom> -- --ignored --test-threads=1`
 

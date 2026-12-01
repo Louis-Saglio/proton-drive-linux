@@ -19,11 +19,12 @@ use fake_proton::{
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    CheckSandboxError, DeclaredCheck, DownloadError, DownloadReport, DriveClient, ListedNode,
-    MyFiles, NodeState, Sha1Digest, UnlockedFolder, list_folder, open_my_files,
+    CheckSandboxError, DeclaredCheck, DownloadError, DownloadReport, DownloadSeenError,
+    DriveClient, ListedNode, MyFiles, NodeState, Sha1Digest, UnlockedFolder, list_folder,
+    open_my_files,
 };
 use pdrive_proton::ids::LinkId;
-use pdrive_proton::sandbox::{Sandbox, SandboxRefusal};
+use pdrive_proton::sandbox::{AncestryRefusal, PrecheckNodeRefusal, Sandbox};
 use pdrive_proton::session::AuthenticatedClient;
 use sha1::Digest as _;
 
@@ -331,14 +332,14 @@ fn content_that_contradicts_its_declared_size_or_sha1_is_refused() {
     });
 
     match opened.download(&ids[0]) {
-        Err(DownloadError::SizeMismatch { declared, actual }) => {
+        Err(DownloadError::Seen(DownloadSeenError::SizeMismatch { declared, actual })) => {
             assert_eq!(declared, ByteCount::new(3_001));
             assert_eq!(actual, ByteCount::new(3_000));
         }
         other => panic!("{other:?}"),
     }
     match opened.download(&ids[1]) {
-        Err(DownloadError::Sha1Mismatch { declared, actual }) => {
+        Err(DownloadError::Seen(DownloadSeenError::Sha1Mismatch { declared, actual })) => {
             assert_eq!(declared, sha1_of(b"other bytes"));
             assert_eq!(actual, sha1_of(&bytes));
         }
@@ -371,12 +372,15 @@ fn a_manifest_that_does_not_verify_stops_everything_before_any_block() {
     // The server swaps a block for another one of its own, with its hash: everything matches
     // but the author's signature.
     let swapped = ids[2].clone();
-    opened.fake.change_drive(|drive| {
-        let revision = revision_of(drive, &swapped);
-        let other = revision.blocks[0].clone();
-        revision.blocks[1].data = other.data;
-        revision.blocks[1].hash = other.hash;
-    });
+    opened
+        .fake
+        .change_drive(|drive| {
+            let revision = revision_of(drive, &swapped);
+            let other = revision.blocks[0].clone();
+            revision.blocks[1].data = other.data;
+            revision.blocks[1].hash = other.hash;
+        })
+        .unwrap();
 
     for (link_id, expected) in ids.iter().zip([
         VerificationResult::NoKey,
@@ -384,7 +388,9 @@ fn a_manifest_that_does_not_verify_stops_everything_before_any_block() {
         VerificationResult::Invalid,
     ]) {
         match opened.download(link_id) {
-            Err(DownloadError::Manifest(result)) => assert_eq!(result, expected),
+            Err(DownloadError::Seen(DownloadSeenError::Manifest(result))) => {
+                assert_eq!(result, expected);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -409,21 +415,27 @@ fn an_altered_or_truncated_block_is_fetched_twice_then_refused() {
         }
     });
     let (altered, truncated) = (ids[0].clone(), ids[1].clone());
-    opened.fake.change_drive(|drive| {
-        // The listed hash stays the one computed at upload, as on the real server.
-        let block = std::sync::Arc::make_mut(&mut revision_of(drive, &altered).blocks[1].data);
-        let middle = block.len() / 2;
-        block[middle] ^= 0x01;
-        let block = std::sync::Arc::make_mut(&mut revision_of(drive, &truncated).blocks[2].data);
-        let half = block.len() / 2;
-        block.truncate(half);
-    });
+    opened
+        .fake
+        .change_drive(|drive| {
+            // The listed hash stays the one computed at upload, as on the real server.
+            let block = std::sync::Arc::make_mut(&mut revision_of(drive, &altered).blocks[1].data);
+            let middle = block.len() / 2;
+            block[middle] ^= 0x01;
+            let block =
+                std::sync::Arc::make_mut(&mut revision_of(drive, &truncated).blocks[2].data);
+            let half = block.len() / 2;
+            block.truncate(half);
+        })
+        .unwrap();
 
     for (link_id, index) in [(&altered, 2), (&truncated, 3)] {
         let fetches_before = opened.count(is_block_fetch);
 
         match opened.download(link_id) {
-            Err(DownloadError::BlockHash { index: failed }) => assert_eq!(failed, index),
+            Err(DownloadError::Seen(DownloadSeenError::BlockHash { index: failed })) => {
+                assert_eq!(failed, index);
+            }
             other => panic!("{other:?}"),
         }
         // The blocks before it once each, the bad one twice, none after it.
@@ -484,7 +496,7 @@ fn a_url_that_expires_again_right_after_renewal_is_an_error() {
     opened.fake.fail_matching(is_block_fetch, 404);
 
     match opened.download(&id) {
-        Err(DownloadError::BlockExpired { index: 1 }) => {}
+        Err(DownloadError::Seen(DownloadSeenError::BlockExpired { index: 1 })) => {}
         other => panic!("{other:?}"),
     }
     assert_eq!(opened.count(is_revision_listing), 2);
@@ -507,10 +519,13 @@ fn a_renewed_listing_with_other_hashes_means_the_revision_changed() {
     // After the manifest was checked and the first block served, the listing changes, and the
     // second block's URL has expired: the renewed listing is not the one that was verified.
     let changed = id.clone();
-    opened.fake.change_drive_at_fetch(2, move |drive| {
-        let revision = revision_of(drive, &changed);
-        revision.blocks[1].hash = revision.blocks[0].hash.clone();
-    });
+    opened
+        .fake
+        .change_drive_at_fetch(2, move |drive| {
+            let revision = revision_of(drive, &changed);
+            revision.blocks[1].hash = revision.blocks[0].hash.clone();
+        })
+        .unwrap();
     opened.fake.expire_block_urls_at_fetch(2);
     let mut written = Vec::new();
 
@@ -518,9 +533,54 @@ fn a_renewed_listing_with_other_hashes_means_the_revision_changed() {
         .drive()
         .download(file.node(), opened.root(), &mut written)
     {
-        Err(DownloadError::BlockRelisted { index: 2 }) => {}
+        Err(DownloadError::Seen(DownloadSeenError::BlockRelisted { index: 2 })) => {}
         other => panic!("{other:?}"),
     }
+    assert_eq!(opened.count(is_revision_listing), 2);
+}
+
+#[test]
+fn a_revision_made_obsolete_during_the_download_is_still_read() {
+    let mut id = String::new();
+    let bytes = content(2_000, 1);
+    let opened = open(|builder| {
+        let root = builder.root();
+        let options = ContentOptions {
+            block_size: 1_000,
+            ..ContentOptions::current()
+        };
+        id = builder
+            .file_with_content(&root, "a", &bytes, &options)
+            .unwrap();
+    });
+    let file = opened.child(opened.root(), &id);
+    // Another client commits a new revision after the first block was served, and the second
+    // block's URL has expired: Proton still lists and serves the revision being read, now
+    // obsolete, with the same hashes.
+    let changed = id.clone();
+    opened
+        .fake
+        .change_drive_at_fetch(2, move |drive| {
+            let file = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == changed)
+                .and_then(|link| link.file.as_mut())
+                .unwrap();
+            let mut newer = file.active_revision.clone().unwrap();
+            newer.revision_id = format!("{}-newer", newer.revision_id);
+            let older = file.active_revision.replace(newer).unwrap();
+            file.obsolete_revisions.push(older);
+        })
+        .unwrap();
+    opened.fake.expire_block_urls_at_fetch(2);
+    let mut written = Vec::new();
+
+    opened
+        .drive()
+        .download(file.node(), opened.root(), &mut written)
+        .unwrap();
+    assert_same(&written, &bytes);
     assert_eq!(opened.count(is_revision_listing), 2);
 }
 
@@ -550,7 +610,7 @@ fn a_transient_storage_failure_is_retried_and_a_lasting_one_is_reported() {
 
     opened.fake.fail_matching(is_block_fetch, 503);
     match opened.download(&ids[1]) {
-        Err(DownloadError::Storage { index: 1, .. }) => {}
+        Err(DownloadError::Seen(DownloadSeenError::Storage { index: 1, .. })) => {}
         other => panic!("{other:?}"),
     }
 }
@@ -625,7 +685,7 @@ fn a_file_signed_by_another_user_verifies_with_their_public_keys_fetched_once() 
     assert_eq!(opened.count(is_key_lookup), 1);
     for link_id in &ids[2..] {
         match opened.download_with(&drive, opened.root(), link_id) {
-            Err(DownloadError::Manifest(VerificationResult::NoKey)) => {}
+            Err(DownloadError::Seen(DownloadSeenError::Manifest(VerificationResult::NoKey))) => {}
             other => panic!("{other:?}"),
         }
     }
@@ -655,22 +715,25 @@ fn a_content_key_signature_problem_is_reported_not_blocking() {
         }
     });
     let (first, second) = (ids[0].clone(), ids[1].clone());
-    opened.fake.change_drive(|drive| {
-        let signature = drive
-            .links
-            .iter()
-            .find(|link| link.link_id == second)
-            .and_then(|link| link.file.as_ref())
-            .map(|file| file.content_key_packet_signature.clone())
-            .unwrap();
-        let file = drive
-            .links
-            .iter_mut()
-            .find(|link| link.link_id == first)
-            .and_then(|link| link.file.as_mut())
-            .unwrap();
-        file.content_key_packet_signature = signature;
-    });
+    opened
+        .fake
+        .change_drive(|drive| {
+            let signature = drive
+                .links
+                .iter()
+                .find(|link| link.link_id == second)
+                .and_then(|link| link.file.as_ref())
+                .map(|file| file.content_key_packet_signature.clone())
+                .unwrap();
+            let file = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == first)
+                .and_then(|link| link.file.as_mut())
+                .unwrap();
+            file.content_key_packet_signature = signature;
+        })
+        .unwrap();
 
     let (written, report) = opened.download(&first).unwrap();
 
@@ -696,18 +759,21 @@ fn a_file_that_changed_since_it_was_listed_is_not_downloaded() {
         .map(|id| opened.child(opened.root(), id))
         .collect();
     let changed = ids.clone();
-    opened.fake.change_drive(|drive| {
-        revision_of(drive, &changed[0]).revision_id = fake_proton::realistic_id("new-revision");
-        for link in &mut drive.links {
-            if link.link_id == changed[1] {
-                link.state = 2;
+    opened
+        .fake
+        .change_drive(|drive| {
+            revision_of(drive, &changed[0]).revision_id = fake_proton::realistic_id("new-revision");
+            for link in &mut drive.links {
+                if link.link_id == changed[1] {
+                    link.state = 2;
+                }
+                if link.link_id == changed[3] {
+                    link.name_hash = Some("0".repeat(64));
+                }
             }
-            if link.link_id == changed[3] {
-                link.name_hash = Some("0".repeat(64));
-            }
-        }
-        drive.links.retain(|link| link.link_id != changed[2]);
-    });
+            drive.links.retain(|link| link.link_id != changed[2]);
+        })
+        .unwrap();
     let drive = opened.drive();
     let mut written = Vec::new();
 
@@ -717,8 +783,8 @@ fn a_file_that_changed_since_it_was_listed_is_not_downloaded() {
     {
         let result = drive.download(file.node(), opened.root(), &mut written);
         match (expected, result) {
-            ("changed", Err(DownloadError::Changed))
-            | ("vanished", Err(DownloadError::Vanished))
+            ("changed", Err(DownloadError::Seen(DownloadSeenError::Changed)))
+            | ("vanished", Err(DownloadError::Seen(DownloadSeenError::Vanished)))
             | ("fine", Ok(_)) => {}
             (expected, other) => panic!("{expected}: {other:?}"),
         }
@@ -754,7 +820,7 @@ fn only_files_with_content_from_their_own_folder_are_downloaded() {
     let listed_file = opened.child(docs_folder, &file);
     assert!(matches!(
         drive.download(listed_file.node(), opened.root(), &mut written),
-        Err(DownloadError::WrongParent)
+        Err(DownloadError::Seen(DownloadSeenError::WrongParent))
     ));
     assert!(written.is_empty());
     drive
@@ -811,11 +877,13 @@ fn in_test_mode_only_files_below_the_test_folder_are_downloaded() {
     let listings = opened.count(is_revision_listing);
 
     match opened.download_with(&drive, opened.root(), &at_root) {
-        Err(DownloadError::Sandbox(SandboxRefusal::Outside(_))) => {}
+        Err(DownloadError::Sandbox(PrecheckNodeRefusal::Outside(_))) => {}
         other => panic!("{other:?}"),
     }
     match opened.download_with(&drive, private, &elsewhere) {
-        Err(DownloadError::Ancestry(CheckSandboxError::Refused(SandboxRefusal::Outside(_)))) => {}
+        Err(DownloadError::Seen(DownloadSeenError::Ancestry(CheckSandboxError::Refused(
+            AncestryRefusal::Outside(_),
+        )))) => {}
         other => panic!("{other:?}"),
     }
     // Nothing of their content was asked for.

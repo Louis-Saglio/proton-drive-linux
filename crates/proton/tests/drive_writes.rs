@@ -15,13 +15,15 @@ use pdrive_proton::account::{AccountKeys, fetch_user_info, unlock_account_keys};
 use pdrive_proton::api::{ApiCode, Method, Route, SendError};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, ChangeTrashStateError, CheckDownloadError, CreateFolderError, DriveClient,
-    ListedNode, MAX_NODES_PER_BATCH, MoveNodeError, MyFiles, NewName, NodeKind, NodeState,
-    RemoteNode, RenameError, TrashError, UnlockedFolder, create_test_folder, list_folder,
-    open_my_files,
+    BatchOutcome, ChangeTrashStateError, CheckDownloadError, CreateFolderError,
+    CreateFolderInError, CreateTestFolderError, DriveClient, ListedNode, MAX_NODES_PER_BATCH,
+    MoveNodeError, MyFiles, NewName, NodeKind, NodeState, RemoteNode, RenameError, TrashError,
+    UnlockedFolder, create_test_folder, list_folder, open_my_files,
 };
 use pdrive_proton::ids::LinkId;
-use pdrive_proton::sandbox::{Sandbox, SandboxRefusal, TEST_FOLDER_NAME};
+use pdrive_proton::sandbox::{
+    AncestryRefusal, PrecheckDestinationRefusal, PrecheckNodeRefusal, Sandbox, TEST_FOLDER_NAME,
+};
 use pdrive_proton::session::{AuthenticatedClient, RequestError};
 
 struct Opened {
@@ -272,7 +274,7 @@ fn a_name_already_taken_is_refused_with_the_node_that_holds_it() {
         .create_folder(opened.root(), &name("Documents"));
 
     match result {
-        Err(CreateFolderError::AlreadyExists { conflict }) => {
+        Err(CreateFolderError::Create(CreateFolderInError::AlreadyExists { conflict })) => {
             assert_eq!(conflict.unwrap().as_str(), documents);
         }
         other => panic!("{other:?}"),
@@ -299,7 +301,12 @@ fn nothing_is_created_in_a_folder_that_went_to_the_trash() {
     let result = drive.create_folder(folder.folder().unwrap(), &name("child"));
 
     assert!(
-        matches!(result, Err(CreateFolderError::ParentNotFound)),
+        matches!(
+            result,
+            Err(CreateFolderError::Create(
+                CreateFolderInError::ParentNotFound
+            ))
+        ),
         "{result:?}"
     );
 }
@@ -702,24 +709,26 @@ fn the_guard_refuses_outside_the_test_folder_without_a_single_request() {
     // Renaming a node of the root.
     assert!(matches!(
         drive.rename(secret.node(), opened.root(), &name("x")),
-        Err(RenameError::Sandbox(SandboxRefusal::Outside(_)))
+        Err(RenameError::Sandbox(PrecheckNodeRefusal::Outside(_)))
     ));
     // Moving a node of the test folder to the root.
     assert!(matches!(
         drive.move_node(a.node(), run.folder().unwrap(), opened.root(), &name("a")),
-        Err(MoveNodeError::Sandbox(SandboxRefusal::Root))
+        Err(MoveNodeError::DestinationSandbox(
+            PrecheckDestinationRefusal::Root
+        ))
     ));
     // Trashing the root, or the test folder itself.
     assert!(matches!(
         drive.trash(&[root_node]),
         Err(TrashError(ChangeTrashStateError::Sandbox(
-            SandboxRefusal::Root
+            PrecheckNodeRefusal::Root
         )))
     ));
     assert!(matches!(
         drive.trash(&[tests.node()]),
         Err(TrashError(ChangeTrashStateError::Sandbox(
-            SandboxRefusal::TestFolderItself
+            PrecheckNodeRefusal::TestFolderItself
         )))
     ));
     // A batch with one node outside sends nothing at all.
@@ -727,16 +736,16 @@ fn the_guard_refuses_outside_the_test_folder_without_a_single_request() {
     // Downloading outside.
     assert!(matches!(
         drive.check_download(secret.node()),
-        Err(CheckDownloadError::Sandbox(SandboxRefusal::Outside(_)))
+        Err(CheckDownloadError::Sandbox(PrecheckNodeRefusal::Outside(_)))
     ));
     // Creating at the root, renaming or moving the test folder.
     assert!(matches!(
         drive.create_folder(opened.root(), &name("x")),
-        Err(CreateFolderError::Sandbox(SandboxRefusal::Root))
+        Err(CreateFolderError::Sandbox(PrecheckDestinationRefusal::Root))
     ));
     assert!(matches!(
         drive.rename(tests.node(), opened.root(), &name("x")),
-        Err(RenameError::Sandbox(SandboxRefusal::TestFolderItself))
+        Err(RenameError::Sandbox(PrecheckNodeRefusal::TestFolderItself))
     ));
 
     assert_eq!(
@@ -760,7 +769,7 @@ fn the_guard_follows_the_real_ancestors_not_the_caller_s_word() {
     assert!(matches!(
         drive.rename(inner.node(), documents.folder().unwrap(), &name("x")),
         Err(RenameError::Ancestry(
-            pdrive_proton::drive::CheckSandboxError::Refused(SandboxRefusal::Outside(_))
+            pdrive_proton::drive::CheckSandboxError::Refused(AncestryRefusal::Outside(_))
         ))
     ));
     assert!(matches!(
@@ -848,7 +857,7 @@ fn a_sandbox_on_a_folder_that_is_not_right_under_the_root_allows_nothing() {
             result,
             Err(CreateFolderError::Ancestry(
                 pdrive_proton::drive::CheckSandboxError::Refused(
-                    SandboxRefusal::TestFolderMisplaced(_)
+                    AncestryRefusal::TestFolderMisplaced(_)
                 )
             ))
         ),
@@ -881,7 +890,9 @@ fn the_test_folder_is_the_one_thing_created_at_the_root_in_test_mode() {
     readable_and_signed(run.node());
     assert!(matches!(
         create_test_folder(&opened.client, &opened.account, &opened.my_files),
-        Err(CreateFolderError::AlreadyExists { .. })
+        Err(CreateTestFolderError(
+            CreateFolderInError::AlreadyExists { .. }
+        ))
     ));
 }
 

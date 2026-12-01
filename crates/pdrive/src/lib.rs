@@ -7,6 +7,7 @@
 //! See `ARCHITECTURE.md` at the repository root.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -15,18 +16,21 @@ use pdrive_proton::account::{
     AccountKeys, ByteCount, FetchUserInfoError, KeyUnlockFailure, UnlockAccountKeysError,
     UnlockKeyChainError, fetch_user_info, unlock_account_keys,
 };
-use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
+use pdrive_proton::api::{ApiBase, ApiClient, LoopbackBaseError, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, CheckSandboxError, CreateFolderError, DeclaredCheck, DisplayPath, DownloadError,
-    DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime, MyFiles,
-    NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode, ResolvePathError,
-    Resolved, SignedPart, UploadError, UploadRevisionError, create_test_folder, list_folder,
+    BatchOutcome, ChangeTrashStateError, CheckSandboxError, CreateFolderError, CreateFolderInError,
+    CreateTestFolderError, DeclaredCheck, DisplayPath, DownloadError, DownloadSeenError,
+    DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime, MoveNodeError,
+    MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode,
+    RenameError, ResolvePathError, Resolved, RevisionPageError, SignedPart, TrashError,
+    UploadError, UploadRevisionError, UploadRevisionSeenError, create_test_folder, list_folder,
     open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{
-    AuthenticatedClient, FileSessionStore, OpenSessionFileError, RequestError, SessionStore,
+    AuthenticatedClient, FileSessionStore, NewClientError, OpenSessionFileError, RequestError,
+    SessionStore,
 };
 
 mod cli;
@@ -46,11 +50,14 @@ use local::fs::{DiskFs, OpenDiskFsError};
 use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootProblem};
 use pdrive_engine::{ConflictTime, DeviceName};
 use secret_store::{
-    AcquireSessionLockError, OpenSecretServiceStoreError, Prompting, SecretServiceAccess,
-    SecretServiceError, SecretServiceStore, SessionLock,
+    AcquireSessionLockError, ConnectKeyringError, FindSessionError, OpenSecretServiceStoreError,
+    Prompting, SecretServiceAccess, SecretServiceStore, SessionLock,
 };
-use state::{Settings, StateDb, UnixSeconds};
-use sync::{Clock, Now, Outcome, Report, SyncError, SyncOptions, Uninterrupted};
+use state::{
+    BeginError, CommitError, ForgetSyncError, NoStateDirectory, OpenStateError, SaveSettingsError,
+    Settings, StateDb, UnixSeconds,
+};
+use sync::{Clock, Now, Outcome, RecoverError, Report, SyncError, SyncOptions, Uninterrupted};
 
 /// What the process should report to its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,7 +399,18 @@ pub fn run(
             long,
             session_file,
             path,
-        } => ls(long, session_file, &path, environment, stdout, stderr),
+        } => ls(
+            if long {
+                ListingFormat::Long
+            } else {
+                ListingFormat::Short
+            },
+            session_file,
+            &path,
+            environment,
+            stdout,
+            stderr,
+        ),
         Command::Mkdir { session_file, path } => {
             mkdir(session_file, &path, environment, stdout, stderr)
         }
@@ -484,35 +502,39 @@ pub fn run(
                 cli::status(rendering, environment, stdout, stderr)
             }
         }
-        Command::Filestatus { json, paths } => {
-            cli::filestatus(json, &paths, environment, stdout, stderr)
-        }
+        Command::Filestatus { json, paths } => cli::filestatus(
+            if json {
+                cli::Rendering::Json
+            } else {
+                cli::Rendering::Text
+            },
+            &paths,
+            environment,
+            stdout,
+            stderr,
+        ),
         Command::Pause => cli::pause(environment, stdout, stderr),
-        Command::Resume { allow_deletions } => {
-            cli::resume(allow_deletions, environment, stdout, stderr)
-        }
+        Command::Resume { allow_deletions } => cli::resume(
+            if allow_deletions {
+                DeletionAllowance::Confirmed
+            } else {
+                DeletionAllowance::AskFirst
+            },
+            environment,
+            stdout,
+            stderr,
+        ),
         Command::Start => cli::start(environment, stdout, stderr),
         Command::Stop => cli::stop(environment, stdout, stderr),
         Command::Reset => cli::reset(environment, stdout, stderr),
-        Command::Exclude { action } => match action.unwrap_or(ExcludeAction::List) {
-            ExcludeAction::List => {
-                cli::exclude(cli::ExcludeCommand::List, &[], environment, stdout, stderr)
-            }
-            ExcludeAction::Add { paths } => cli::exclude(
-                cli::ExcludeCommand::Add,
-                &paths,
-                environment,
-                stdout,
-                stderr,
-            ),
-            ExcludeAction::Remove { paths } => cli::exclude(
-                cli::ExcludeCommand::Remove,
-                &paths,
-                environment,
-                stdout,
-                stderr,
-            ),
-        },
+        Command::Exclude { action } => {
+            let command = match action.unwrap_or(ExcludeAction::List) {
+                ExcludeAction::List => cli::ExcludeCommand::List,
+                ExcludeAction::Add { paths } => cli::ExcludeCommand::Add(paths),
+                ExcludeAction::Remove { paths } => cli::ExcludeCommand::Remove(paths),
+            };
+            cli::exclude(&command, environment, stdout, stderr)
+        }
         Command::Sync {
             session_file,
             once,
@@ -591,107 +613,164 @@ enum ConnectFailure {
     Failed,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ApiBaseError {
+    #[error("the API base override must be http://127.0.0.1:<port>/")]
+    NotUtf8,
+    #[error(transparent)]
+    NotLoopback(LoopbackBaseError),
+}
+
 /// The API base and its pace: production, or a fake server on the loopback.
-fn api_base(environment: &Environment) -> Result<(ApiBase, NetworkPolicy), String> {
+fn api_base(environment: &Environment) -> Result<(ApiBase, NetworkPolicy), ApiBaseError> {
     match &environment.api_url {
         None => Ok((ApiBase::production(), NetworkPolicy::PRODUCTION)),
-        Some(url) => match url.to_str().map(ApiBase::loopback) {
+        Some(url) => {
+            let url = url.to_str().ok_or(ApiBaseError::NotUtf8)?;
+            let base = ApiBase::loopback(url).map_err(ApiBaseError::NotLoopback)?;
             // The pace protects Proton's servers; a fake server on the loopback needs no sparing,
             // and a sync test sends hundreds of requests.
-            Some(Ok(base)) => Ok((
+            Ok((
                 base,
                 NetworkPolicy {
                     requests_per_second: LOOPBACK_PACE,
                     burst: LOOPBACK_PACE,
                     ..NetworkPolicy::PRODUCTION
                 },
-            )),
-            Some(Err(error)) => Err(format!("Error: {error}")),
-            None => Err("Error: the API base override must be http://127.0.0.1:<port>/".to_owned()),
-        },
+            ))
+        }
     }
 }
 
-/// Opens the session against the API. `Err` is the message for the user.
-fn connect(session_file: Option<PathBuf>, environment: &Environment) -> Result<Connected, String> {
-    connect_with(
-        &SessionSource::of(session_file, environment),
-        environment,
-        Prompting::Allowed,
-        &|policy| policy,
-    )
-    .map_err(|(_, message)| message)
+#[derive(Debug, thiserror::Error)]
+enum ConnectWithError {
+    #[error(transparent)]
+    ApiBase(ApiBaseError),
+    #[error(transparent)]
+    StateFolder(StateFolderError),
+    #[error(transparent)]
+    SessionFile(OpenSessionFileError),
+    #[error(transparent)]
+    SessionLock(AcquireSessionLockError),
+    #[error(transparent)]
+    Keyring(OpenSecretServiceStoreError),
+    #[error(transparent)]
+    Client(NewClientError),
 }
 
-/// [`connect`] from `source`, the keyring allowed to prompt or not, the network policy adjusted
-/// by `tune` (the daemon's tests).
+impl ConnectWithError {
+    /// What can be done about it.
+    fn failure(&self) -> ConnectFailure {
+        match self {
+            // A file that is missing or unusable is waited out until it changes, like a session
+            // that expired.
+            Self::SessionFile(OpenSessionFileError::AlreadyLocked { .. })
+            | Self::SessionLock(AcquireSessionLockError::Busy)
+            | Self::Keyring(
+                OpenSecretServiceStoreError::Connect(ConnectKeyringError::Unreachable(_))
+                | OpenSecretServiceStoreError::Find(FindSessionError::Keyring(_)),
+            ) => ConnectFailure::TryLater,
+            Self::SessionFile(_)
+            | Self::Keyring(
+                OpenSecretServiceStoreError::NotSignedIn
+                | OpenSecretServiceStoreError::Find(
+                    FindSessionError::Unreadable(_) | FindSessionError::Ambiguous,
+                ),
+            ) => ConnectFailure::SignedOut,
+            Self::ApiBase(_)
+            | Self::StateFolder(_)
+            | Self::SessionLock(AcquireSessionLockError::Io { .. })
+            | Self::Keyring(OpenSecretServiceStoreError::Connect(ConnectKeyringError::Refused))
+            | Self::Client(_) => ConnectFailure::Failed,
+        }
+    }
+
+    /// What a command prints.
+    fn message(&self) -> String {
+        match self {
+            // Already a sentence of its own, with what to do.
+            Self::Keyring(OpenSecretServiceStoreError::NotSignedIn) => self.to_string(),
+            _ => format!("Error: {self}"),
+        }
+    }
+}
+
+/// Opens the session of `source` against the API, the keyring allowed to prompt or not, the
+/// network policy adjusted by `tune` (the daemon's tests).
 fn connect_with(
     source: &SessionSource,
     environment: &Environment,
     prompting: Prompting,
     tune: &dyn Fn(NetworkPolicy) -> NetworkPolicy,
-) -> Result<Connected, (ConnectFailure, String)> {
-    let (base, policy) =
-        api_base(environment).map_err(|message| (ConnectFailure::Failed, message))?;
+) -> Result<Connected, ConnectWithError> {
+    let (base, policy) = api_base(environment).map_err(ConnectWithError::ApiBase)?;
     let (store, origin): (Box<dyn SessionStore>, Origin) = match source {
         SessionSource::Imported(path) => (
-            Box::new(FileSessionStore::open(path).map_err(|error| {
-                // A file that is missing or unusable is waited out until it changes, like a
-                // session that expired.
-                let failure = match error {
-                    OpenSessionFileError::AlreadyLocked { .. } => ConnectFailure::TryLater,
-                    _ => ConnectFailure::SignedOut,
-                };
-                (failure, format!("Error: {error}"))
-            })?),
+            Box::new(FileSessionStore::open(path).map_err(ConnectWithError::SessionFile)?),
             Origin::Imported,
         ),
         SessionSource::Keyring => {
-            let folder =
-                state_folder(environment).map_err(|message| (ConnectFailure::Failed, message))?;
-            let lock = SessionLock::acquire(&folder).map_err(|error| {
-                let failure = match error {
-                    AcquireSessionLockError::Busy => ConnectFailure::TryLater,
-                    AcquireSessionLockError::Io { .. } => ConnectFailure::Failed,
-                };
-                (failure, format!("Error: {error}"))
-            })?;
+            let folder = state_folder(environment).map_err(ConnectWithError::StateFolder)?;
+            let lock = SessionLock::acquire(&folder).map_err(ConnectWithError::SessionLock)?;
             let store = SecretServiceStore::open(lock, environment.secret_service, prompting)
-                .map_err(|error| match error {
-                    OpenSecretServiceStoreError::NotSignedIn => {
-                        (ConnectFailure::SignedOut, error.to_string())
-                    }
-                    OpenSecretServiceStoreError::Keyring(
-                        SecretServiceError::Unreadable(_) | SecretServiceError::Ambiguous,
-                    ) => (ConnectFailure::SignedOut, format!("Error: {error}")),
-                    OpenSecretServiceStoreError::Keyring(SecretServiceError::Refused) => {
-                        (ConnectFailure::Failed, format!("Error: {error}"))
-                    }
-                    OpenSecretServiceStoreError::Keyring(_) => {
-                        (ConnectFailure::TryLater, format!("Error: {error}"))
-                    }
-                })?;
+                .map_err(ConnectWithError::Keyring)?;
             (Box::new(store), Origin::Keyring)
         }
     };
     let client = AuthenticatedClient::new(ApiClient::new(base, tune(policy)), store)
-        .map_err(|error| (ConnectFailure::Failed, format!("Error: {error}")))?;
+        .map_err(ConnectWithError::Client)?;
     Ok(Connected { client, origin })
 }
 
-/// The account's keys, or the message for the user.
-fn account_keys(client: &AuthenticatedClient) -> Result<AccountKeys, String> {
-    let user = match fetch_user_info(client) {
-        Ok(user) => user,
-        Err(FetchUserInfoError::Request(RequestError::SessionExpired)) => {
-            return Err(SIGNED_OUT.to_owned());
-        }
-        Err(error) => return Err(format!("Error: {error}")),
+/// A one-shot command with the session: connected (the keyring may prompt), `command` run, then
+/// the session made safe. A refresh whose save failed left the only copy of the session in the
+/// client, its previous refresh token consumed: the save is tried once more, and the user told
+/// if it still fails, instead of the session being dropped without a word.
+fn with_session<O: Write, E: Write>(
+    session_file: Option<PathBuf>,
+    environment: &Environment,
+    stdout: &mut O,
+    stderr: &mut E,
+    command: impl FnOnce(&Connected, &mut O, &mut E) -> Result<Exit, RunError>,
+) -> Result<Exit, RunError> {
+    let connected = match connect_with(
+        &SessionSource::of(session_file, environment),
+        environment,
+        Prompting::Allowed,
+        &|policy| policy,
+    ) {
+        Ok(connected) => connected,
+        Err(error) => return fail(stderr, &error.message()),
     };
-    unlock_account_keys(client, &user.keys).map_err(unlock_error_message)
+    let exit = command(&connected, stdout, stderr);
+    if connected.client.has_unsaved_session()
+        && let Err(error) = connected.client.save_pending()
+    {
+        writeln!(
+            stderr,
+            "Warning: the refreshed session could not be saved ({error}); sign in again with \
+             `pdrive login`"
+        )
+        .map_err(RunError::Output)?;
+    }
+    exit
 }
 
-fn unlock_error_message(error: UnlockAccountKeysError) -> String {
+#[derive(Debug, thiserror::Error)]
+enum AccountKeysError {
+    #[error(transparent)]
+    Fetch(FetchUserInfoError),
+    #[error(transparent)]
+    Unlock(UnlockAccountKeysError),
+}
+
+/// The account's keys, unlocked.
+fn account_keys(client: &AuthenticatedClient) -> Result<AccountKeys, AccountKeysError> {
+    let user = fetch_user_info(client).map_err(AccountKeysError::Fetch)?;
+    unlock_account_keys(client, &user.keys).map_err(AccountKeysError::Unlock)
+}
+
+fn unlock_error_message(error: &UnlockAccountKeysError) -> String {
     match error {
         UnlockAccountKeysError::Request(RequestError::SessionExpired) => SIGNED_OUT.to_owned(),
         UnlockAccountKeysError::KeyChain(UnlockKeyChainError::WrongKeyPassphrase) => {
@@ -703,8 +782,17 @@ fn unlock_error_message(error: UnlockAccountKeysError) -> String {
     }
 }
 
+/// How `pdrive ls` prints a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingFormat {
+    /// One name per line.
+    Short,
+    /// `--long`: a table, and what is not in the folder for the user.
+    Long,
+}
+
 fn ls(
-    long: bool,
+    format: ListingFormat,
     session_file: Option<PathBuf>,
     path: &str,
     environment: &Environment,
@@ -718,91 +806,241 @@ fn ls(
             return Ok(Exit::Usage);
         }
     };
-    let Remote {
-        client,
-        account,
-        my_files,
-        ..
-    } = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let resolved = match resolve_path(&client, &account, &my_files, &path) {
-        Ok(resolved) => resolved,
-        Err(ResolvePathError::List(ListFolderError::Request(RequestError::SessionExpired))) => {
-            return fail(stderr, SIGNED_OUT);
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let entries: Vec<RemoteNode> = match resolved.folder() {
-        Some(folder) => match list_folder(&client, &account, &my_files, folder) {
-            Ok(children) => children.into_iter().map(ListedNode::into_node).collect(),
-            Err(ListFolderError::Request(RequestError::SessionExpired)) => {
-                return fail(stderr, SIGNED_OUT);
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let Remote {
+                client,
+                account,
+                my_files,
+                ..
+            } = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let resolved = match resolve_path(client, &account, &my_files, &path) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            let entries: Vec<RemoteNode> = match resolved.folder() {
+                Some(folder) => match list_folder(client, &account, &my_files, folder) {
+                    Ok(children) => children.into_iter().map(ListedNode::into_node).collect(),
+                    Err(error) => {
+                        return fail(
+                            stderr,
+                            &proton_message(&ProtonFailure::List(&error), None, ""),
+                        );
+                    }
+                },
+                None if resolved.node().kind == NodeKind::Folder => {
+                    return fail(
+                        stderr,
+                        &format!(
+                            "Error: {path}: its key cannot be unlocked, its content is unreadable"
+                        ),
+                    );
+                }
+                // `ls` of a file shows that file, like ls(1).
+                None => vec![resolved.node().clone()],
+            };
+            let rendered = render_listing(entries, format);
+            for line in &rendered.lines {
+                writeln!(stdout, "{line}").map_err(RunError::Output)?;
             }
-            Err(error) => return fail(stderr, &format!("Error: {error}")),
+            for warning in &rendered.warnings {
+                writeln!(stderr, "Warning: {warning}").map_err(RunError::Output)?;
+            }
+            Ok(Exit::Success)
         },
-        None if resolved.node().kind == NodeKind::Folder => {
-            return fail(
-                stderr,
-                &format!("Error: {path}: its key cannot be unlocked, its content is unreadable"),
-            );
-        }
-        // `ls` of a file shows that file, like ls(1).
-        None => vec![resolved.node().clone()],
+    )
+}
+
+/// A failed operation on Proton Drive, as the one-shot commands show it ([`proton_message`]).
+enum ProtonFailure<'a> {
+    Resolve(&'a ResolvePathError),
+    List(&'a ListFolderError),
+    CreateFolder(&'a CreateFolderError),
+    Rename(&'a RenameError),
+    Move(&'a MoveNodeError),
+    Trash(&'a TrashError),
+    Download(&'a DownloadError),
+    Upload(&'a UploadError),
+    Revision(&'a UploadRevisionError),
+}
+
+/// What the user reads of `failure`: `Error: <context>: <failure><after>`. A session that expired
+/// meanwhile reads the same whatever operation it cut ([`SIGNED_OUT`]).
+fn proton_message(
+    failure: &ProtonFailure<'_>,
+    context: Option<&dyn fmt::Display>,
+    after: &str,
+) -> String {
+    let expired = |error: &RequestError| matches!(error, RequestError::SessionExpired);
+    let read =
+        |error: &ReadLinksError| matches!(error, ReadLinksError::Request(error) if expired(error));
+    let ancestry =
+        |error: &CheckSandboxError| matches!(error, CheckSandboxError::Read(error) if read(error));
+    let listing = |error: &ListFolderError| matches!(error, ListFolderError::Request(error) if expired(error));
+    let (lost, shown): (bool, &dyn fmt::Display) = match failure {
+        ProtonFailure::Resolve(error) => (
+            matches!(error, ResolvePathError::List(error) if listing(error)),
+            error,
+        ),
+        ProtonFailure::List(error) => (listing(error), error),
+        ProtonFailure::CreateFolder(error) => (
+            match error {
+                CreateFolderError::Ancestry(error) => ancestry(error),
+                CreateFolderError::Create(CreateFolderInError::Request(error)) => expired(error),
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Rename(error) => (
+            match error {
+                RenameError::Ancestry(error) => ancestry(error),
+                RenameError::Read(error) => read(error),
+                RenameError::Request(error) => expired(error),
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Move(error) => (
+            match error {
+                MoveNodeError::Ancestry(error) => ancestry(error),
+                MoveNodeError::Read(error) => read(error),
+                MoveNodeError::Request(error) => expired(error),
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Trash(error) => (
+            match &error.0 {
+                ChangeTrashStateError::Ancestry(error) => ancestry(error),
+                ChangeTrashStateError::Read(error) => read(error),
+                ChangeTrashStateError::Request(error) => expired(error),
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Download(error) => (
+            match error {
+                DownloadError::Seen(DownloadSeenError::Ancestry(error)) => ancestry(error),
+                DownloadError::Seen(DownloadSeenError::Read(error)) => read(error),
+                DownloadError::Seen(DownloadSeenError::Page(RevisionPageError::Request(error))) => {
+                    expired(error)
+                }
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Upload(error) => (
+            match error {
+                UploadError::DraftRefused(error) => expired(error),
+                UploadError::Ancestry(error) => ancestry(error),
+                _ => false,
+            },
+            error,
+        ),
+        ProtonFailure::Revision(error) => (
+            match error {
+                UploadRevisionError::Seen(UploadRevisionSeenError::DraftRefused {
+                    error, ..
+                }) => expired(error),
+                UploadRevisionError::Seen(UploadRevisionSeenError::Read(error)) => read(error),
+                UploadRevisionError::Seen(UploadRevisionSeenError::Ancestry(error)) => {
+                    ancestry(error)
+                }
+                _ => false,
+            },
+            error,
+        ),
     };
-    let rendered = render_listing(entries, long);
-    for line in &rendered.lines {
-        writeln!(stdout, "{line}").map_err(RunError::Output)?;
+    match (lost, context) {
+        (true, _) => SIGNED_OUT.to_owned(),
+        (false, Some(context)) => format!("Error: {context}: {shown}{after}"),
+        (false, None) => format!("Error: {shown}{after}"),
     }
-    for warning in &rendered.warnings {
-        writeln!(stderr, "Warning: {warning}").map_err(RunError::Output)?;
-    }
-    Ok(Exit::Success)
 }
 
 /// An opened "My files": the session, the account's keys, the share.
-struct Remote {
-    client: AuthenticatedClient,
+struct Remote<'a> {
+    client: &'a AuthenticatedClient,
     account: AccountKeys,
     my_files: MyFiles,
     origin: Origin,
 }
 
-/// Connects and opens "My files". `Err` is the message for the user.
-fn open_remote(session_file: Option<PathBuf>, environment: &Environment) -> Result<Remote, String> {
-    let Connected { client, origin } = connect(session_file, environment)?;
-    let account = account_keys(&client)?;
-    let my_files = match open_my_files(&client, &account) {
-        Ok(my_files) => my_files,
-        Err(OpenMyFilesError::Request(RequestError::SessionExpired)) => {
-            return Err(SIGNED_OUT.to_owned());
+#[derive(Debug, thiserror::Error)]
+enum OpenRemoteError {
+    #[error(transparent)]
+    AccountKeys(AccountKeysError),
+    #[error(transparent)]
+    MyFiles(OpenMyFilesError),
+}
+
+impl OpenRemoteError {
+    /// What a command prints.
+    fn message(&self) -> String {
+        match self {
+            Self::AccountKeys(AccountKeysError::Fetch(FetchUserInfoError::Request(
+                RequestError::SessionExpired,
+            )))
+            | Self::MyFiles(OpenMyFilesError::Request(RequestError::SessionExpired)) => {
+                SIGNED_OUT.to_owned()
+            }
+            Self::AccountKeys(AccountKeysError::Unlock(error)) => unlock_error_message(error),
+            _ => format!("Error: {self}"),
         }
-        Err(error) => return Err(format!("Error: {error}")),
-    };
+    }
+}
+
+/// Opens "My files" with the session of `connected`.
+fn open_remote(connected: &Connected) -> Result<Remote<'_>, OpenRemoteError> {
+    let client = &connected.client;
+    let account = account_keys(client).map_err(OpenRemoteError::AccountKeys)?;
+    let my_files = open_my_files(client, &account).map_err(OpenRemoteError::MyFiles)?;
     Ok(Remote {
         client,
         account,
         my_files,
-        origin,
+        origin: connected.origin,
     })
 }
 
-const NO_TEST_FOLDER: &str = "Error: /proton-drive-linux-tests does not exist. With an imported \
-                              session, pdrive only writes in that folder: create it first with \
-                              `pdrive mkdir /proton-drive-linux-tests`.";
+/// The test folder is missing; the commands say why it matters to them.
+const NO_TEST_FOLDER: &str = "/proton-drive-linux-tests does not exist. With an imported session, \
+                              pdrive only writes in that folder: create it first with `pdrive \
+                              mkdir /proton-drive-linux-tests`.";
+
+#[derive(Debug, thiserror::Error)]
+enum FindTestFolderError {
+    #[error(transparent)]
+    List(ListFolderError),
+    #[error("/{TEST_FOLDER_NAME} is not a folder that pdrive can open")]
+    NotAFolder,
+    #[error("several entries are named /{TEST_FOLDER_NAME}; pdrive will not choose")]
+    Ambiguous,
+}
 
 /// The test folder, by its exact name among the active children of the root: the one time
 /// pdrive goes by name. From then on the sandbox knows it by ID and checks every write against
 /// the ancestors the server reports (`pdrive_proton::sandbox`).
-fn find_test_folder(remote: &Remote) -> Result<Option<ListedNode>, String> {
+fn find_test_folder(remote: &Remote<'_>) -> Result<Option<ListedNode>, FindTestFolderError> {
     let children = list_folder(
-        &remote.client,
+        remote.client,
         &remote.account,
         &remote.my_files,
         remote.my_files.root(),
     )
-    .map_err(|error| format!("Error: {error}"))?;
+    .map_err(FindTestFolderError::List)?;
     let mut named: Vec<ListedNode> = children
         .into_iter()
         .filter(|child| {
@@ -817,12 +1055,8 @@ fn find_test_folder(remote: &Remote) -> Result<Option<ListedNode>, String> {
     match (named.pop(), named.is_empty()) {
         (None, _) => Ok(None),
         (Some(folder), true) if folder.folder().is_some() => Ok(Some(folder)),
-        (Some(_), true) => Err(format!(
-            "Error: /{TEST_FOLDER_NAME} is not a folder that pdrive can open"
-        )),
-        (Some(_), false) => Err(format!(
-            "Error: several entries are named /{TEST_FOLDER_NAME}; pdrive will not choose"
-        )),
+        (Some(_), true) => Err(FindTestFolderError::NotAFolder),
+        (Some(_), false) => Err(FindTestFolderError::Ambiguous),
     }
 }
 
@@ -835,22 +1069,43 @@ enum Reach {
     TestFolder(Box<ListedNode>),
 }
 
-/// The reach of `remote`'s session; `missing` is the message when an imported session's test
-/// folder does not exist.
-fn reach(remote: &Remote, missing: &str) -> Result<Reach, String> {
+#[derive(Debug, thiserror::Error)]
+enum ReachError {
+    #[error("{NO_TEST_FOLDER}")]
+    TestFolderMissing,
+    #[error(transparent)]
+    Find(FindTestFolderError),
+}
+
+impl ReachError {
+    /// What a command prints; `missing` says what the missing test folder stops (writing,
+    /// downloading).
+    fn message(&self, missing: &str) -> String {
+        match self {
+            Self::TestFolderMissing => format!("Error: {missing}"),
+            Self::Find(FindTestFolderError::List(error)) => {
+                proton_message(&ProtonFailure::List(error), None, "")
+            }
+            Self::Find(error) => format!("Error: {error}"),
+        }
+    }
+}
+
+/// The reach of `remote`'s session.
+fn reach(remote: &Remote<'_>) -> Result<Reach, ReachError> {
     match remote.origin {
         Origin::Keyring => Ok(Reach::Everywhere),
-        Origin::Imported => match find_test_folder(remote)? {
+        Origin::Imported => match find_test_folder(remote).map_err(ReachError::Find)? {
             Some(folder) => Ok(Reach::TestFolder(Box::new(folder))),
-            None => Err(missing.to_owned()),
+            None => Err(ReachError::TestFolderMissing),
         },
     }
 }
 
 /// Every write goes through the sandbox of the session's reach.
-fn drive<'a>(remote: &'a Remote, reach: &Reach) -> DriveClient<'a> {
+fn drive<'a>(remote: &'a Remote<'_>, reach: &Reach) -> DriveClient<'a> {
     DriveClient::new(
-        &remote.client,
+        remote.client,
         &remote.account,
         &remote.my_files,
         match reach {
@@ -860,16 +1115,37 @@ fn drive<'a>(remote: &'a Remote, reach: &Reach) -> DriveClient<'a> {
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+enum FolderAtError {
+    #[error(transparent)]
+    Resolve(ResolvePathError),
+    #[error("{0}: its key cannot be unlocked, its content is unreadable")]
+    Unreadable(DisplayPath),
+    #[error("{0}: not a folder")]
+    NotAFolder(DisplayPath),
+}
+
+impl FolderAtError {
+    /// What a command prints.
+    fn message(&self) -> String {
+        match self {
+            Self::Resolve(error) => proton_message(&ProtonFailure::Resolve(error), None, ""),
+            Self::Unreadable(_) | Self::NotAFolder(_) => format!("Error: {self}"),
+        }
+    }
+}
+
 /// The folder at `path`, ready to receive nodes.
-fn folder_at<'a>(remote: &'a Remote, path: &DisplayPath) -> Result<Resolved<'a>, String> {
-    let resolved = resolve_path(&remote.client, &remote.account, &remote.my_files, path)
-        .map_err(|error| format!("Error: {error}"))?;
+fn folder_at<'a>(
+    remote: &'a Remote<'_>,
+    path: &DisplayPath,
+) -> Result<Resolved<'a>, FolderAtError> {
+    let resolved = resolve_path(remote.client, &remote.account, &remote.my_files, path)
+        .map_err(FolderAtError::Resolve)?;
     match (resolved.folder(), resolved.node().kind) {
         (Some(_), _) => Ok(resolved),
-        (None, NodeKind::Folder) => Err(format!(
-            "Error: {path}: its key cannot be unlocked, its content is unreadable"
-        )),
-        (None, NodeKind::File) => Err(format!("Error: {path}: not a folder")),
+        (None, NodeKind::Folder) => Err(FolderAtError::Unreadable(path.clone())),
+        (None, NodeKind::File) => Err(FolderAtError::NotAFolder(path.clone())),
     }
 }
 
@@ -904,44 +1180,62 @@ fn mkdir(
             return Ok(Exit::Usage);
         }
     };
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let created = if remote.origin == Origin::Imported
-        && parent_path.is_root()
-        && name.as_str() == TEST_FOLDER_NAME
-    {
-        // The one write outside the sandbox of an imported session: the sandbox itself.
-        match find_test_folder(&remote) {
-            Ok(Some(_)) => return fail(stderr, &format!("Error: {path} already exists")),
-            Ok(None) => create_test_folder(&remote.client, &remote.account, &remote.my_files),
-            Err(message) => return fail(stderr, &message),
-        }
-    } else {
-        let reach = match reach(&remote, NO_TEST_FOLDER) {
-            Ok(reach) => reach,
-            Err(message) => return fail(stderr, &message),
-        };
-        let parent = match folder_at(&remote, &parent_path) {
-            Ok(parent) => parent,
-            Err(message) => return fail(stderr, &message),
-        };
-        let Some(folder) = parent.folder() else {
-            return fail(stderr, &format!("Error: {parent_path}: not a folder"));
-        };
-        drive(&remote, &reach).create_folder(folder, &name)
-    };
-    match created {
-        Ok(_) => {
-            writeln!(stdout, "Created folder {path}").map_err(RunError::Output)?;
-            Ok(Exit::Success)
-        }
-        Err(CreateFolderError::AlreadyExists { .. }) => {
-            fail(stderr, &format!("Error: {path} already exists"))
-        }
-        Err(error) => fail(stderr, &format!("Error: {path}: {error}")),
-    }
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let created = if remote.origin == Origin::Imported
+                && parent_path.is_root()
+                && name.as_str() == TEST_FOLDER_NAME
+            {
+                // The one write outside the sandbox of an imported session: the sandbox itself.
+                match find_test_folder(&remote) {
+                    Ok(Some(_)) => return fail(stderr, &format!("Error: {path} already exists")),
+                    Ok(None) => {
+                        create_test_folder(remote.client, &remote.account, &remote.my_files)
+                            .map_err(|CreateTestFolderError(error)| {
+                                CreateFolderError::Create(error)
+                            })
+                    }
+                    Err(error) => {
+                        return fail(stderr, &ReachError::Find(error).message(NO_TEST_FOLDER));
+                    }
+                }
+            } else {
+                let reach = match reach(&remote) {
+                    Ok(reach) => reach,
+                    Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+                };
+                let parent = match folder_at(&remote, &parent_path) {
+                    Ok(parent) => parent,
+                    Err(error) => return fail(stderr, &error.message()),
+                };
+                let Some(folder) = parent.folder() else {
+                    return fail(stderr, &format!("Error: {parent_path}: not a folder"));
+                };
+                drive(&remote, &reach).create_folder(folder, &name)
+            };
+            match created {
+                Ok(_) => {
+                    writeln!(stdout, "Created folder {path}").map_err(RunError::Output)?;
+                    Ok(Exit::Success)
+                }
+                Err(CreateFolderError::Create(CreateFolderInError::AlreadyExists { .. })) => {
+                    fail(stderr, &format!("Error: {path} already exists"))
+                }
+                Err(error) => fail(
+                    stderr,
+                    &proton_message(&ProtonFailure::CreateFolder(&error), Some(&path), ""),
+                ),
+            }
+        },
+    )
 }
 
 fn mv(
@@ -963,85 +1257,105 @@ fn mv(
             .map_err(RunError::Output)?;
         return Ok(Exit::Usage);
     };
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let reach = match reach(&remote, NO_TEST_FOLDER) {
-        Ok(reach) => reach,
-        Err(message) => return fail(stderr, &message),
-    };
-    let source_parent = match folder_at(&remote, &source_parent_path) {
-        Ok(parent) => parent,
-        Err(message) => return fail(stderr, &message),
-    };
-    let node = match resolve_path(&remote.client, &remote.account, &remote.my_files, &source) {
-        Ok(resolved) => resolved.node().clone(),
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    // Like mv(1): into a folder that exists, keeping the name; otherwise to the new name.
-    let (target_parent, target_name, target_path) = match resolve_path(
-        &remote.client,
-        &remote.account,
-        &remote.my_files,
-        &destination,
-    ) {
-        Ok(resolved) if resolved.folder().is_some() => {
-            let shown = if destination.is_root() {
-                format!("/{source_name}")
-            } else {
-                format!("{destination}/{source_name}")
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
             };
-            (resolved, source_name.to_owned(), shown)
-        }
-        Ok(_) => return fail(stderr, &format!("Error: {destination} already exists")),
-        Err(ResolvePathError::NotFound { .. }) => {
-            let Some((parent_path, last)) = destination.split_last() else {
-                return fail(stderr, &format!("Error: {destination}: no such folder"));
+            let reach = match reach(&remote) {
+                Ok(reach) => reach,
+                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
             };
-            match folder_at(&remote, &parent_path) {
-                Ok(parent) => (parent, last.to_owned(), destination.to_string()),
-                Err(message) => return fail(stderr, &message),
+            let source_parent = match folder_at(&remote, &source_parent_path) {
+                Ok(parent) => parent,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let node = match resolve_path(remote.client, &remote.account, &remote.my_files, &source)
+            {
+                Ok(resolved) => resolved.node().clone(),
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            // Like mv(1): into a folder that exists, keeping the name; otherwise to the new name.
+            let (target_parent, target_name, target_path) = match resolve_path(
+                remote.client,
+                &remote.account,
+                &remote.my_files,
+                &destination,
+            ) {
+                Ok(resolved) if resolved.folder().is_some() => {
+                    let shown = if destination.is_root() {
+                        format!("/{source_name}")
+                    } else {
+                        format!("{destination}/{source_name}")
+                    };
+                    (resolved, source_name.to_owned(), shown)
+                }
+                Ok(_) => return fail(stderr, &format!("Error: {destination} already exists")),
+                Err(ResolvePathError::NotFound { .. }) => {
+                    let Some((parent_path, last)) = destination.split_last() else {
+                        return fail(stderr, &format!("Error: {destination}: no such folder"));
+                    };
+                    match folder_at(&remote, &parent_path) {
+                        Ok(parent) => (parent, last.to_owned(), destination.to_string()),
+                        Err(error) => return fail(stderr, &error.message()),
+                    }
+                }
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            let name = match NewName::new(target_name) {
+                Ok(name) => name,
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
+            let (Some(from), Some(to)) = (source_parent.folder(), target_parent.folder()) else {
+                return fail(stderr, "Error: a folder on the way cannot be opened");
+            };
+            let drive = drive(&remote, &reach);
+            let failed =
+                if from.link_id() == to.link_id() {
+                    if node
+                        .name
+                        .as_ref()
+                        .is_ok_and(|current| current.as_str() == name.as_str())
+                    {
+                        return fail(stderr, "Error: source and destination are the same");
+                    }
+                    drive.rename(&node, from, &name).err().map(|error| {
+                        proton_message(&ProtonFailure::Rename(&error), Some(&source), "")
+                    })
+                } else {
+                    drive.move_node(&node, from, to, &name).err().map(|error| {
+                        proton_message(&ProtonFailure::Move(&error), Some(&source), "")
+                    })
+                };
+            match failed {
+                None => {
+                    writeln!(stdout, "Moved {source} to {target_path}")
+                        .map_err(RunError::Output)?;
+                    Ok(Exit::Success)
+                }
+                Some(message) => fail(stderr, &message),
             }
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let name = match NewName::new(target_name) {
-        Ok(name) => name,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let (Some(from), Some(to)) = (source_parent.folder(), target_parent.folder()) else {
-        return fail(stderr, "Error: a folder on the way cannot be opened");
-    };
-    let drive = drive(&remote, &reach);
-    let result = if from.link_id() == to.link_id() {
-        if node
-            .name
-            .as_ref()
-            .is_ok_and(|current| current.as_str() == name.as_str())
-        {
-            return fail(stderr, "Error: source and destination are the same");
-        }
-        drive
-            .rename(&node, from, &name)
-            .map_err(|error| error.to_string())
-    } else {
-        drive
-            .move_node(&node, from, to, &name)
-            .map_err(|error| error.to_string())
-    };
-    match result {
-        Ok(_) => {
-            writeln!(stdout, "Moved {source} to {target_path}").map_err(RunError::Output)?;
-            Ok(Exit::Success)
-        }
-        Err(message) => fail(stderr, &format!("Error: {source}: {message}")),
-    }
+        },
+    )
 }
 
-const NO_TEST_FOLDER_TO_READ: &str = "Error: /proton-drive-linux-tests does not exist. With an \
-                                      imported session, pdrive only downloads files from that \
-                                      folder.";
+const NO_TEST_FOLDER_TO_READ: &str = "/proton-drive-linux-tests does not exist. With an imported \
+                                      session, pdrive only downloads files from that folder.";
 
 fn get(
     session_file: Option<PathBuf>,
@@ -1072,94 +1386,120 @@ fn get(
             &format!("Error: {} already exists", target.display()),
         );
     }
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let reach = match reach(&remote, NO_TEST_FOLDER_TO_READ) {
-        Ok(reach) => reach,
-        Err(message) => return fail(stderr, &message),
-    };
-    let parent = match folder_at(&remote, &parent_path) {
-        Ok(parent) => parent,
-        Err(message) => return fail(stderr, &message),
-    };
-    let file = match resolve_path(&remote.client, &remote.account, &remote.my_files, &source) {
-        Ok(resolved) if resolved.node().kind == NodeKind::Folder => {
-            return fail(stderr, &format!("Error: {source} is a folder"));
-        }
-        Ok(resolved) => resolved.node().clone(),
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let Some(folder) = parent.folder() else {
-        return fail(stderr, &format!("Error: {parent_path}: not a folder"));
-    };
-    let mut part = match PartFile::create(&target) {
-        Ok(part) => part,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let report = match drive(&remote, &reach).download(&file, folder, part.writer()) {
-        Ok(report) => report,
-        Err(error) => {
-            part.discard();
-            let message = match error {
-                DownloadError::Request(RequestError::SessionExpired) => SIGNED_OUT.to_owned(),
-                error => format!("Error: {source}: {error}; nothing was written"),
-            };
-            return fail(stderr, &message);
-        }
-    };
-    if let Err(error) = part.publish() {
-        return fail(stderr, &format!("Error: {error}"));
-    }
-    writeln!(
+    with_session(
+        session_file,
+        environment,
         stdout,
-        "Downloaded {source} to {} ({})",
-        target.display(),
-        format_bytes(report.size.get())
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let reach = match reach(&remote) {
+                Ok(reach) => reach,
+                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER_TO_READ)),
+            };
+            let parent = match folder_at(&remote, &parent_path) {
+                Ok(parent) => parent,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let file = match resolve_path(remote.client, &remote.account, &remote.my_files, &source)
+            {
+                Ok(resolved) if resolved.node().kind == NodeKind::Folder => {
+                    return fail(stderr, &format!("Error: {source} is a folder"));
+                }
+                Ok(resolved) => resolved.node().clone(),
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            let Some(folder) = parent.folder() else {
+                return fail(stderr, &format!("Error: {parent_path}: not a folder"));
+            };
+            let mut part = match PartFile::create(&target) {
+                Ok(part) => part,
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
+            let report = match drive(&remote, &reach).download(&file, folder, part.writer()) {
+                Ok(report) => report,
+                Err(error) => {
+                    part.discard();
+                    return fail(
+                        stderr,
+                        &proton_message(
+                            &ProtonFailure::Download(&error),
+                            Some(&source),
+                            "; nothing was written",
+                        ),
+                    );
+                }
+            };
+            if let Err(error) = part.publish() {
+                return fail(stderr, &format!("Error: {error}"));
+            }
+            writeln!(
+                stdout,
+                "Downloaded {source} to {} ({})",
+                target.display(),
+                format_bytes(report.size.get())
+            )
+            .map_err(RunError::Output)?;
+            if report.declared_size != DeclaredCheck::Matched
+                || report.declared_sha1 != DeclaredCheck::Matched
+            {
+                writeln!(
+                    stderr,
+                    "Warning: Proton has no size or SHA-1 for this file; it was checked against \
+                     its signed block list only"
+                )
+                .map_err(RunError::Output)?;
+            }
+            if report.content_key_signature != VerificationResult::Valid {
+                let state = match report.content_key_signature {
+                    VerificationResult::Valid | VerificationResult::Invalid => "invalid",
+                    VerificationResult::NotSigned => "missing",
+                    VerificationResult::NoKey => "by an unknown key",
+                };
+                writeln!(
+                    stderr,
+                    "Warning: the signature of the file's content key is {state}"
+                )
+                .map_err(RunError::Output)?;
+            }
+            Ok(Exit::Success)
+        },
     )
-    .map_err(RunError::Output)?;
-    if report.declared_size != DeclaredCheck::Matched
-        || report.declared_sha1 != DeclaredCheck::Matched
-    {
-        writeln!(
-            stderr,
-            "Warning: Proton has no size or SHA-1 for this file; it was checked against its \
-             signed block list only"
-        )
-        .map_err(RunError::Output)?;
-    }
-    if report.content_key_signature != VerificationResult::Valid {
-        let state = match report.content_key_signature {
-            VerificationResult::Valid | VerificationResult::Invalid => "invalid",
-            VerificationResult::NotSigned => "missing",
-            VerificationResult::NoKey => "by an unknown key",
-        };
-        writeln!(
-            stderr,
-            "Warning: the signature of the file's content key is {state}"
-        )
-        .map_err(RunError::Output)?;
-    }
-    Ok(Exit::Success)
 }
 
-const NO_TEST_FOLDER_TO_WRITE: &str = "Error: /proton-drive-linux-tests does not exist. With an \
+const NO_TEST_FOLDER_TO_WRITE: &str = "/proton-drive-linux-tests does not exist. With an \
                                        imported session, pdrive only uploads into that folder: \
                                        create it first with `pdrive mkdir \
                                        /proton-drive-linux-tests`.";
 
 /// What says that a local file changed: if any of it differs after an upload, what was read may
 /// mix two versions (ARCHITECTURE § 7.1).
-fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64, i64, i64) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    size: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+}
+
+fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt as _;
-    (
-        metadata.len(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-    )
+    FileIdentity {
+        size: metadata.len(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
+    }
 }
 
 /// What `put` does when the destination is an existing file.
@@ -1211,162 +1551,180 @@ fn put(
     let modification_time = u32::try_from(before.mtime_nsec())
         .ok()
         .and_then(|nanoseconds| ModificationTime::from_unix(before.mtime(), nanoseconds));
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let reach = match reach(&remote, NO_TEST_FOLDER_TO_WRITE) {
-        Ok(reach) => reach,
-        Err(message) => return fail(stderr, &message),
-    };
-    // Like cp(1): into a folder that exists, under the file's own name; otherwise to that name.
-    let (parent_path, name, listed) = match resolve_path(
-        &remote.client,
-        &remote.account,
-        &remote.my_files,
-        &destination,
-    ) {
-        Ok(resolved) if resolved.folder().is_some() => {
-            (destination.clone(), local_name.to_owned(), None)
-        }
-        Ok(resolved) => match destination.split_last() {
-            Some((parent_path, last)) => {
-                (parent_path, last.to_owned(), Some(resolved.node().clone()))
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let reach = match reach(&remote) {
+                Ok(reach) => reach,
+                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER_TO_WRITE)),
+            };
+            // Like cp(1): into a folder that exists, under the file's own name; otherwise to that
+            // name.
+            let (parent_path, name, listed) = match resolve_path(
+                remote.client,
+                &remote.account,
+                &remote.my_files,
+                &destination,
+            ) {
+                Ok(resolved) if resolved.folder().is_some() => {
+                    (destination.clone(), local_name.to_owned(), None)
+                }
+                Ok(resolved) => match destination.split_last() {
+                    Some((parent_path, last)) => {
+                        (parent_path, last.to_owned(), Some(resolved.node().clone()))
+                    }
+                    None => return fail(stderr, &format!("Error: {destination} already exists")),
+                },
+                Err(ResolvePathError::NotFound { .. }) => match destination.split_last() {
+                    Some((parent_path, last)) => (parent_path, last.to_owned(), None),
+                    None => {
+                        return fail(stderr, &format!("Error: {destination}: no such folder"));
+                    }
+                },
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            let target = if parent_path.is_root() {
+                format!("/{name}")
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            let already_exists = format!(
+                "Error: {target} already exists (pass --replace to upload a new version of a file)"
+            );
+            if listed.is_some() && existing == Existing::Refuse {
+                return fail(stderr, &already_exists);
             }
-            None => return fail(stderr, &format!("Error: {destination} already exists")),
-        },
-        Err(ResolvePathError::NotFound { .. }) => match destination.split_last() {
-            Some((parent_path, last)) => (parent_path, last.to_owned(), None),
-            None => return fail(stderr, &format!("Error: {destination}: no such folder")),
-        },
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let target = if parent_path.is_root() {
-        format!("/{name}")
-    } else {
-        format!("{parent_path}/{name}")
-    };
-    let already_exists = format!(
-        "Error: {target} already exists (pass --replace to upload a new version of a file)"
-    );
-    if listed.is_some() && existing == Existing::Refuse {
-        return fail(stderr, &already_exists);
-    }
-    let parent = match folder_at(&remote, &parent_path) {
-        Ok(parent) => parent,
-        Err(message) => return fail(stderr, &message),
-    };
-    let Some(folder) = parent.folder() else {
-        return fail(stderr, "Error: the destination folder cannot be opened");
-    };
-    let name = match NewName::new(name) {
-        Ok(name) => name,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let drive = drive(&remote, &reach);
-    let size = ByteCount::new(before.len());
-    let uploaded_size = 'upload: {
-        // As for a new name, the server's refusal says the name is taken, like the SDKs: no
-        // lookup first.
-        let present = match listed {
-            Some(node) => node,
-            None => match drive.upload_new(folder, &name, &mut file, size, modification_time) {
-                Ok(uploaded) => break 'upload uploaded.size,
-                Err(UploadError::AlreadyExists {
-                    conflict: Some(conflict),
-                }) if existing == Existing::Replace => {
-                    match list_folder(&remote.client, &remote.account, &remote.my_files, folder) {
-                        Ok(children) => match children
-                            .into_iter()
-                            .map(ListedNode::into_node)
-                            .find(|child| child.link_id == conflict)
-                        {
-                            Some(node) => node,
-                            None => return fail(stderr, &already_exists),
-                        },
-                        Err(ListFolderError::Request(RequestError::SessionExpired)) => {
-                            return fail(stderr, SIGNED_OUT);
+            let parent = match folder_at(&remote, &parent_path) {
+                Ok(parent) => parent,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let Some(folder) = parent.folder() else {
+                return fail(stderr, "Error: the destination folder cannot be opened");
+            };
+            let name = match NewName::new(name) {
+                Ok(name) => name,
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
+            let drive = drive(&remote, &reach);
+            let size = ByteCount::new(before.len());
+            let uploaded_size = 'upload: {
+                // As for a new name, the server's refusal says the name is taken, like the SDKs:
+                // no lookup first.
+                let present = match listed {
+                    Some(node) => node,
+                    None => {
+                        match drive.upload_new(folder, &name, &mut file, size, modification_time) {
+                            Ok(uploaded) => break 'upload uploaded.size,
+                            Err(UploadError::AlreadyExists {
+                                conflict: Some(conflict),
+                            }) if existing == Existing::Replace => {
+                                match list_folder(
+                                    remote.client,
+                                    &remote.account,
+                                    &remote.my_files,
+                                    folder,
+                                ) {
+                                    Ok(children) => match children
+                                        .into_iter()
+                                        .map(ListedNode::into_node)
+                                        .find(|child| child.link_id == conflict)
+                                    {
+                                        Some(node) => node,
+                                        None => return fail(stderr, &already_exists),
+                                    },
+                                    Err(error) => {
+                                        return fail(
+                                            stderr,
+                                            &proton_message(&ProtonFailure::List(&error), None, ""),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(UploadError::AlreadyExists { .. }) => {
+                                return fail(stderr, &already_exists);
+                            }
+                            Err(error) => {
+                                return fail(
+                                    stderr,
+                                    &proton_message(
+                                        &ProtonFailure::Upload(&error),
+                                        Some(&target),
+                                        "",
+                                    ),
+                                );
+                            }
                         }
-                        Err(error) => return fail(stderr, &format!("Error: {error}")),
+                    }
+                };
+                let revision = match (&present.kind, &present.state, &present.revision) {
+                    (NodeKind::File, NodeState::Active, Some(revision)) => revision.clone(),
+                    (NodeKind::Folder, ..) => {
+                        return fail(
+                            stderr,
+                            &format!("Error: {target} is a folder; only a file can be replaced"),
+                        );
+                    }
+                    _ => {
+                        return fail(
+                            stderr,
+                            &format!("Error: {target} has no committed content to replace"),
+                        );
+                    }
+                };
+                // A refused draft read nothing; start from the first byte whatever happened.
+                if let Err(error) = std::io::Seek::rewind(&mut file) {
+                    return fail(stderr, &format!("Error: {}: {error}", source.display()));
+                }
+                match drive.upload_revision(
+                    &present,
+                    folder,
+                    &revision,
+                    &mut file,
+                    size,
+                    modification_time,
+                ) {
+                    Ok(uploaded) => uploaded.size,
+                    Err(error) => {
+                        return fail(
+                            stderr,
+                            &proton_message(&ProtonFailure::Revision(&error), Some(&target), ""),
+                        );
                     }
                 }
-                Err(UploadError::AlreadyExists { .. }) => return fail(stderr, &already_exists),
-                Err(error) if upload_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
-                Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
-            },
-        };
-        let revision = match (&present.kind, &present.state, &present.revision) {
-            (NodeKind::File, NodeState::Active, Some(revision)) => revision.clone(),
-            (NodeKind::Folder, ..) => {
-                return fail(
+            };
+            writeln!(
+                stdout,
+                "Uploaded {} to {target} ({})",
+                source.display(),
+                format_bytes(uploaded_size.get())
+            )
+            .map_err(RunError::Output)?;
+            let changed = file.metadata().map_or(true, |after| {
+                file_identity(&after) != file_identity(&before)
+            });
+            if changed {
+                writeln!(
                     stderr,
-                    &format!("Error: {target} is a folder; only a file can be replaced"),
-                );
+                    "Warning: {} changed while it was uploaded; the copy in Proton Drive may mix \
+                     its old and new content",
+                    source.display()
+                )
+                .map_err(RunError::Output)?;
             }
-            _ => {
-                return fail(
-                    stderr,
-                    &format!("Error: {target} has no committed content to replace"),
-                );
-            }
-        };
-        // A refused draft read nothing; start from the first byte whatever happened.
-        if let Err(error) = std::io::Seek::rewind(&mut file) {
-            return fail(stderr, &format!("Error: {}: {error}", source.display()));
-        }
-        match drive.upload_revision(
-            &present,
-            folder,
-            &revision,
-            &mut file,
-            size,
-            modification_time,
-        ) {
-            Ok(uploaded) => uploaded.size,
-            Err(error) if revision_lost_the_session(&error) => return fail(stderr, SIGNED_OUT),
-            Err(error) => return fail(stderr, &format!("Error: {target}: {error}")),
-        }
-    };
-    writeln!(
-        stdout,
-        "Uploaded {} to {target} ({})",
-        source.display(),
-        format_bytes(uploaded_size.get())
-    )
-    .map_err(RunError::Output)?;
-    let changed = file.metadata().map_or(true, |after| {
-        file_identity(&after) != file_identity(&before)
-    });
-    if changed {
-        writeln!(
-            stderr,
-            "Warning: {} changed while it was uploaded; the copy in Proton Drive may mix its old \
-             and new content",
-            source.display()
-        )
-        .map_err(RunError::Output)?;
-    }
-    Ok(Exit::Success)
-}
-
-fn upload_lost_the_session(error: &UploadError) -> bool {
-    matches!(
-        error,
-        UploadError::DraftRefused(RequestError::SessionExpired)
-            | UploadError::Ancestry(CheckSandboxError::Read(ReadLinksError::Request(
-                RequestError::SessionExpired
-            )))
-    )
-}
-
-fn revision_lost_the_session(error: &UploadRevisionError) -> bool {
-    matches!(
-        error,
-        UploadRevisionError::DraftRefused(RequestError::SessionExpired)
-            | UploadRevisionError::Read(ReadLinksError::Request(RequestError::SessionExpired))
-            | UploadRevisionError::Ancestry(CheckSandboxError::Read(ReadLinksError::Request(
-                RequestError::SessionExpired
-            )))
+            Ok(Exit::Success)
+        },
     )
 }
 
@@ -1397,51 +1755,71 @@ fn rm(
         .map_err(RunError::Output)?;
         return Ok(Exit::Usage);
     }
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let reach = match reach(&remote, NO_TEST_FOLDER) {
-        Ok(reach) => reach,
-        Err(message) => return fail(stderr, &message),
-    };
-    // Every path is found before anything is trashed: one that is missing stops them all.
-    let mut nodes: Vec<(DisplayPath, RemoteNode)> = Vec::with_capacity(parsed.len());
-    for path in parsed {
-        match resolve_path(&remote.client, &remote.account, &remote.my_files, &path) {
-            Ok(resolved) => {
-                let node = resolved.node().clone();
-                nodes.push((path, node));
-            }
-            Err(error) => return fail(stderr, &format!("Error: {error}")),
-        }
-    }
-    let targets: Vec<&RemoteNode> = nodes.iter().map(|(_, node)| node).collect();
-    let outcomes = match drive(&remote, &reach).trash(&targets) {
-        Ok(outcomes) => outcomes,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let mut exit = Exit::Success;
-    for ((path, _), (_, outcome)) in nodes.iter().zip(&outcomes) {
-        match outcome {
-            BatchOutcome::Done => {
-                writeln!(stdout, "Moved to trash: {path}").map_err(RunError::Output)?;
-            }
-            other => {
-                exit = Exit::Failure;
-                let reason = match other {
-                    BatchOutcome::Vanished => "it no longer exists".to_owned(),
-                    BatchOutcome::Changed => "it changed meanwhile; nothing done".to_owned(),
-                    BatchOutcome::Refused(failure) => format!("Proton refused: {failure}"),
-                    BatchOutcome::Done | BatchOutcome::Unknown => {
-                        "no answer for it; check with `pdrive ls`".to_owned()
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let reach = match reach(&remote) {
+                Ok(reach) => reach,
+                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+            };
+            // Every path is found before anything is trashed: one that is missing stops them all.
+            let mut nodes: Vec<(DisplayPath, RemoteNode)> = Vec::with_capacity(parsed.len());
+            for path in parsed {
+                match resolve_path(remote.client, &remote.account, &remote.my_files, &path) {
+                    Ok(resolved) => {
+                        let node = resolved.node().clone();
+                        nodes.push((path, node));
                     }
-                };
-                writeln!(stderr, "Error: {path}: {reason}").map_err(RunError::Output)?;
+                    Err(error) => {
+                        return fail(
+                            stderr,
+                            &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                        );
+                    }
+                }
             }
-        }
-    }
-    Ok(exit)
+            let targets: Vec<&RemoteNode> = nodes.iter().map(|(_, node)| node).collect();
+            let outcomes = match drive(&remote, &reach).trash(&targets) {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Trash(&error), None, ""),
+                    );
+                }
+            };
+            let mut exit = Exit::Success;
+            for ((path, _), (_, outcome)) in nodes.iter().zip(&outcomes) {
+                match outcome {
+                    BatchOutcome::Done => {
+                        writeln!(stdout, "Moved to trash: {path}").map_err(RunError::Output)?;
+                    }
+                    other => {
+                        exit = Exit::Failure;
+                        let reason = match other {
+                            BatchOutcome::Vanished => "it no longer exists".to_owned(),
+                            BatchOutcome::Changed => {
+                                "it changed meanwhile; nothing done".to_owned()
+                            }
+                            BatchOutcome::Refused(failure) => format!("Proton refused: {failure}"),
+                            BatchOutcome::Done | BatchOutcome::Unknown => {
+                                "no answer for it; check with `pdrive ls`".to_owned()
+                            }
+                        };
+                        writeln!(stderr, "Error: {path}: {reason}").map_err(RunError::Output)?;
+                    }
+                }
+            }
+            Ok(exit)
+        },
+    )
 }
 
 // =============================================================================================
@@ -1481,19 +1859,55 @@ fn fallback_device() -> DeviceName {
     DeviceName::new("linux".to_owned()).expect("a valid device name")
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct StateFolderError(#[from] NoStateDirectory);
+
 /// The state folder of this user, from the environment.
-fn state_folder(environment: &Environment) -> Result<PathBuf, String> {
-    state::state_directory(
+fn state_folder(environment: &Environment) -> Result<PathBuf, StateFolderError> {
+    Ok(state::state_directory(
         environment.state_home.as_deref(),
         environment.home.as_deref(),
-    )
-    .map_err(|error| format!("Error: {error}"))
+    )?)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum OpenStateDbError {
+    #[error(transparent)]
+    Folder(StateFolderError),
+    #[error(transparent)]
+    Open(OpenStateError),
 }
 
 /// The state database; its errors say what to do (another pdrive running, `pdrive reset`).
-fn open_state(environment: &Environment) -> Result<StateDb, String> {
-    let folder = state_folder(environment)?;
-    StateDb::open(&folder).map_err(|error| format!("Error: {error}"))
+fn open_state(environment: &Environment) -> Result<StateDb, OpenStateDbError> {
+    let folder = state_folder(environment).map_err(OpenStateDbError::Folder)?;
+    StateDb::open(&folder).map_err(OpenStateDbError::Open)
+}
+
+/// The machine's time zone, from its zone file; UTC when it cannot be read or understood (only
+/// the hour of the names is then off).
+fn system_zone() -> local_time::Zone {
+    std::fs::read(local_time::SYSTEM_ZONE_FILE)
+        .ok()
+        .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
+        .unwrap_or_else(local_time::Zone::utc)
+}
+
+/// Seconds since the epoch, by the machine's clock (0 before 1970, the largest after 2^63 s).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The process's peak memory now (`/proc/self/status`); `None` when it cannot be read.
+fn peak_now() -> Option<PeakResident> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| peak_resident(&status))
 }
 
 /// What `pdrive reset` says once done.
@@ -1501,41 +1915,70 @@ const RESET_DONE: &str = "pdrive forgot what was synced: the next sync merges bo
                           is deleted; files that differ on the two sides are kept as conflicted \
                           copies).";
 
+#[derive(Debug, thiserror::Error)]
+enum ResetStateError {
+    #[error("{}: {source} (the synced folder must be there)", .root.display())]
+    Identity {
+        root: PathBuf,
+        #[source]
+        source: local::scan::RootIdentityError,
+    },
+    #[error("{}: {source}", .root.display())]
+    Marker {
+        root: PathBuf,
+        #[source]
+        source: local::scan::RootMarkerError,
+    },
+    #[error(transparent)]
+    CreateMarker(local::scan::CreateRootMarkerError),
+    #[error(transparent)]
+    Begin(BeginError),
+    #[error(transparent)]
+    Forget(ForgetSyncError),
+    #[error(transparent)]
+    Save(SaveSettingsError),
+    #[error(transparent)]
+    Commit(CommitError),
+}
+
 /// `pdrive reset` on an open database: the synced state forgotten (ARCHITECTURE § 11), and the
 /// folder found at the synced path recorded again as the synced folder (its identity, its marker,
 /// written if it has none), so that the root guards of a replaced folder are lifted too. Returns
 /// the new settings. The remote folder stays the one recorded: a remote root that changed is
 /// not reset's to resolve.
-fn reset_state(db: &mut StateDb, settings: &Settings) -> Result<Settings, String> {
+fn reset_state(db: &mut StateDb, settings: &Settings) -> Result<Settings, ResetStateError> {
     let root = &settings.local_root;
-    let identity = local::scan::root_identity(root).map_err(|error| {
-        format!(
-            "{}: {error} (the synced folder must be there)",
-            root.display()
-        )
-    })?;
+    let identity =
+        local::scan::root_identity(root).map_err(|source| ResetStateError::Identity {
+            root: root.clone(),
+            source,
+        })?;
     let marker = match local::scan::root_marker(root) {
         Ok(Some(marker)) => marker,
-        Ok(None) => local::scan::create_root_marker(root).map_err(|error| error.to_string())?,
-        Err(error) => return Err(format!("{}: {error}", root.display())),
+        Ok(None) => local::scan::create_root_marker(root).map_err(ResetStateError::CreateMarker)?,
+        Err(source) => {
+            return Err(ResetStateError::Marker {
+                root: root.clone(),
+                source,
+            });
+        }
     };
     let settings = Settings {
         local_root_record: LocalRootRecord { identity, marker },
         ..settings.clone()
     };
-    let transaction = db.begin().map_err(|error| error.to_string())?;
-    transaction
-        .forget_sync()
-        .map_err(|error| error.to_string())?;
+    let transaction = db.begin().map_err(ResetStateError::Begin)?;
+    transaction.forget_sync().map_err(ResetStateError::Forget)?;
     transaction
         .save_settings(&settings)
-        .map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())?;
+        .map_err(ResetStateError::Save)?;
+    transaction.commit().map_err(ResetStateError::Commit)?;
     Ok(settings)
 }
 
-/// What the user can do about a root guard that stopped the sync.
-fn root_problem_message(problem: RootProblem, settings: &Settings) -> String {
+/// What stopped the sync and what the user can do about it, without the `Error: ` the command
+/// line puts before it (the daemon's status has none).
+fn root_problem(problem: RootProblem, settings: &Settings) -> String {
     let local = settings.local_root.display();
     let remote = &settings.remote_display_path;
     let hint = match problem {
@@ -1556,7 +1999,7 @@ fn root_problem_message(problem: RootProblem, settings: &Settings) -> String {
         }
         RootProblem::RemoteRootTrashed => format!("restore {remote} from Proton Drive's trash"),
     };
-    format!("Error: {problem}; nothing was done ({hint})")
+    format!("{problem}; nothing was done ({hint})")
 }
 
 fn init(
@@ -1578,7 +2021,7 @@ fn init(
     };
     let mut db = match open_state(environment) {
         Ok(db) => db,
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     match db.load_settings() {
         Ok(None) => {}
@@ -1594,92 +2037,113 @@ fn init(
         }
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     }
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    // An imported session only ever writes in the test folder: it only syncs below it.
-    if remote.origin == Origin::Imported
-        && remote_path.segments().first().map(String::as_str) != Some(TEST_FOLDER_NAME)
-    {
-        writeln!(
-            stderr,
-            "Error: with an imported session, pdrive only syncs /{TEST_FOLDER_NAME} or a folder \
-             inside it"
-        )
-        .map_err(RunError::Output)?;
-        return Ok(Exit::Usage);
-    }
-    if let Err(message) = reach(&remote, NO_TEST_FOLDER) {
-        return fail(stderr, &message);
-    }
-    let folder = match folder_at(&remote, &remote_path) {
-        Ok(folder) => folder,
-        Err(message) => return fail(stderr, &message),
-    };
-    if let Err(error) = std::fs::create_dir_all(&local) {
-        return fail(stderr, &format!("Error: {}: {error}", local.display()));
-    }
-    let marker = match local::scan::create_root_marker(&local) {
-        Ok(marker) => marker,
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let identity = match local::scan::root_identity(&local) {
-        Ok(identity) => identity,
-        Err(error) => return fail(stderr, &format!("Error: {}: {error}", local.display())),
-    };
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let settings = Settings {
-        local_root: local.clone(),
-        local_root_record: LocalRootRecord { identity, marker },
-        remote_root: RemoteRootRecord {
-            volume: pdrive_engine::VolumeId(remote.my_files.volume().as_str().to_owned()),
-            link: pdrive_engine::LinkId(folder.node().link_id.as_str().into()),
-        },
-        share: remote.my_files.share().clone(),
-        remote_display_path: remote_path.clone(),
-        device: device_name(&hostname),
-    };
-    let saved = db
-        .begin()
-        .map_err(|error| error.to_string())
-        .and_then(|transaction| {
-            transaction
-                .save_settings(&settings)
-                .map_err(|error| error.to_string())?;
-            transaction.commit().map_err(|error| error.to_string())
-        });
-    if let Err(error) = saved {
-        return fail(
-            stderr,
-            &format!(
-                "Error: {error}; remove {}/.pdrive/root-id before trying again",
-                local.display()
-            ),
-        );
-    }
-    writeln!(
+    with_session(
+        session_file,
+        environment,
         stdout,
-        "pdrive will sync {} with {remote_path} in Proton Drive.\nRun `pdrive sync --once` to \
-         sync now.",
-        local.display()
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            // An imported session only ever writes in the test folder: it only syncs below it.
+            if remote.origin == Origin::Imported
+                && remote_path.segments().first().map(String::as_str) != Some(TEST_FOLDER_NAME)
+            {
+                writeln!(
+                    stderr,
+                    "Error: with an imported session, pdrive only syncs /{TEST_FOLDER_NAME} or a \
+                     folder inside it"
+                )
+                .map_err(RunError::Output)?;
+                return Ok(Exit::Usage);
+            }
+            if let Err(error) = reach(&remote) {
+                return fail(stderr, &error.message(NO_TEST_FOLDER));
+            }
+            let folder = match folder_at(&remote, &remote_path) {
+                Ok(folder) => folder,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            if let Err(error) = std::fs::create_dir_all(&local) {
+                return fail(stderr, &format!("Error: {}: {error}", local.display()));
+            }
+            // Read before the marker is written: a marker left by a failed `init` would refuse
+            // the next one.
+            let identity = match local::scan::root_identity(&local) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return fail(stderr, &format!("Error: {}: {error}", local.display()));
+                }
+            };
+            let marker = match local::scan::create_root_marker(&local) {
+                Ok(marker) => marker,
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
+            // A host name that cannot be read is no reason to refuse: the device is then named
+            // `linux` in the names of conflict copies (`device_name`).
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            let settings = Settings {
+                local_root: local.clone(),
+                local_root_record: LocalRootRecord { identity, marker },
+                remote_root: RemoteRootRecord {
+                    volume: pdrive_engine::VolumeId(remote.my_files.volume().as_str().to_owned()),
+                    link: pdrive_engine::LinkId(folder.node().link_id.as_str().into()),
+                },
+                share: remote.my_files.share().clone(),
+                remote_display_path: remote_path.clone(),
+                device: device_name(&hostname),
+            };
+            if let Err(error) = record_settings(&mut db, &settings) {
+                return fail(
+                    stderr,
+                    &format!(
+                        "Error: {error}; remove {}/.pdrive/root-id before trying again",
+                        local.display()
+                    ),
+                );
+            }
+            writeln!(
+                stdout,
+                "pdrive will sync {} with {remote_path} in Proton Drive.\nRun `pdrive sync \
+                 --once` to sync now.",
+                local.display()
+            )
+            .map_err(RunError::Output)?;
+            if stats == Stats::Print {
+                let line = stats_line(
+                    remote.client.api().traffic(),
+                    remote::proton::EventsRead::default(),
+                    remote.client.refreshes(),
+                    std::time::Duration::ZERO,
+                    started.elapsed(),
+                    peak_now(),
+                );
+                writeln!(stderr, "{line}").map_err(RunError::Output)?;
+            }
+            Ok(Exit::Success)
+        },
     )
-    .map_err(RunError::Output)?;
-    if stats == Stats::Print {
-        let peak = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| peak_resident(&status));
-        let line = stats_line(
-            remote.client.api().traffic(),
-            remote::proton::EventsRead::default(),
-            remote.client.refreshes(),
-            std::time::Duration::ZERO,
-            started.elapsed(),
-            peak,
-        );
-        writeln!(stderr, "{line}").map_err(RunError::Output)?;
-    }
-    Ok(Exit::Success)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RecordSettingsError {
+    #[error(transparent)]
+    Begin(BeginError),
+    #[error(transparent)]
+    Save(SaveSettingsError),
+    #[error(transparent)]
+    Commit(CommitError),
+}
+
+/// `pdrive init`'s settings, in one transaction.
+fn record_settings(db: &mut StateDb, settings: &Settings) -> Result<(), RecordSettingsError> {
+    let transaction = db.begin().map_err(RecordSettingsError::Begin)?;
+    transaction
+        .save_settings(settings)
+        .map_err(RecordSettingsError::Save)?;
+    transaction.commit().map_err(RecordSettingsError::Commit)
 }
 
 /// Whether `sync`, `init` or the daemon tell what they cost.
@@ -1707,11 +2171,7 @@ fn epoch() -> ConflictTime {
 
 impl Clock for SystemClock {
     fn now(&mut self) -> Now {
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
+        let unix = unix_now();
         Now {
             unix: UnixSeconds(unix),
             local: self.zone.local_time(unix).unwrap_or_else(epoch),
@@ -1728,6 +2188,12 @@ impl Clock for SystemClock {
     }
 }
 
+/// Why `pdrive sync --once` did not go through, shown by [`sync`].
+enum Failed {
+    Recover(RecoverError),
+    Sync(SyncError),
+}
+
 fn sync(
     session_file: Option<PathBuf>,
     deletions: DeletionAllowance,
@@ -1739,7 +2205,7 @@ fn sync(
     let started = std::time::Instant::now();
     let mut db = match open_state(environment) {
         Ok(db) => db,
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     let settings = match db.load_settings() {
         Ok(Some(settings)) => settings,
@@ -1758,142 +2224,137 @@ fn sync(
         Ok(data_home) => data_home,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    let remote = match open_remote(session_file, environment) {
-        Ok(remote) => remote,
-        Err(message) => return fail(stderr, &message),
-    };
-    let reach = match reach(&remote, NO_TEST_FOLDER) {
-        Ok(reach) => reach,
-        Err(message) => return fail(stderr, &message),
-    };
-    let root = match resolve_path(
-        &remote.client,
-        &remote.account,
-        &remote.my_files,
-        &settings.remote_display_path,
-    ) {
-        Ok(root) if root.folder().is_some() => root,
-        Ok(_) | Err(ResolvePathError::NotFound { .. } | ResolvePathError::NotAFolder { .. }) => {
-            return fail(
-                stderr,
-                &root_problem_message(RootProblem::RemoteRootMissing, &settings),
-            );
-        }
-        Err(ResolvePathError::List(ListFolderError::Request(RequestError::SessionExpired))) => {
-            return fail(stderr, SIGNED_OUT);
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    if root.node().link_id.as_str() != &*settings.remote_root.link.0 {
-        return fail(
-            stderr,
-            &root_problem_message(RootProblem::RemoteRootChanged, &settings),
-        );
-    }
-    let mut local = match DiskFs::open(&settings.local_root, &data_home) {
-        Ok(local) => local,
-        Err(OpenDiskFsError::Root { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return fail(
-                stderr,
-                &root_problem_message(RootProblem::LocalRootMissing, &settings),
-            );
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
-    };
-    let mut drive = remote::proton::ProtonDrive::new(
-        &remote.client,
-        &remote.account,
-        &remote.my_files,
-        drive(&remote, &reach),
-        root,
-    );
-    let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
-        .ok()
-        .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
-        .unwrap_or_else(local_time::Zone::utc);
-    let mut clock = SystemClock {
-        zone,
-        waited: std::time::Duration::ZERO,
-    };
-    // Lines are written as the sync goes; a write error is kept for the end, so that the sync
-    // itself is never cut halfway by a closed terminal.
-    let mut output: Result<(), std::io::Error> = Ok(());
-    let mut problems = 0_usize;
-    let mut report = |report: Report| {
-        let written = match report {
-            Report::Done(effect) => writeln!(stdout, "{effect}"),
-            Report::Problem(problem) => {
-                problems += 1;
-                writeln!(stderr, "Not synced: {problem}")
+    let stopped = |problem: RootProblem| format!("Error: {}", root_problem(problem, &settings));
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| {
+            let remote = match open_remote(connected) {
+                Ok(remote) => remote,
+                Err(error) => return fail(stderr, &error.message()),
+            };
+            let reach = match reach(&remote) {
+                Ok(reach) => reach,
+                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+            };
+            let root = match resolve_path(
+                remote.client,
+                &remote.account,
+                &remote.my_files,
+                &settings.remote_display_path,
+            ) {
+                Ok(root) if root.folder().is_some() => root,
+                Ok(_)
+                | Err(ResolvePathError::NotFound { .. } | ResolvePathError::NotAFolder { .. }) => {
+                    return fail(stderr, &stopped(RootProblem::RemoteRootMissing));
+                }
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
+                    );
+                }
+            };
+            if root.node().link_id.as_str() != &*settings.remote_root.link.0 {
+                return fail(stderr, &stopped(RootProblem::RemoteRootChanged));
             }
-            Report::Pending(_) => Ok(()),
-        };
-        if output.is_ok() {
-            output = written;
-        }
-    };
-    let now = clock.now();
-    let outcome = sync::recover(&mut db, &mut local, now, &mut report)
-        .map_err(|error| format!("Error: {error}"))
-        .and_then(|recovery| {
-            sync::sync_once(
-                &mut db,
-                &settings,
-                &mut local,
-                &mut drive,
-                SyncOptions::once(deletions),
-                &recovery,
-                &mut clock,
-                &mut Uninterrupted,
-                &mut report,
-            )
-            .map_err(|error| match error {
-                SyncError::SignedOut => SIGNED_OUT.to_owned(),
-                error => format!("Error: {error}"),
-            })
-        });
-    output.map_err(RunError::Output)?;
-    let exit = match outcome {
-        Ok(Outcome::UpToDate) => {
-            writeln!(stdout, "Up to date").map_err(RunError::Output)?;
-            Exit::Success
-        }
-        Ok(Outcome::Incomplete) => fail(
-            stderr,
-            &format!(
-                "Synced, except what is listed above ({})",
-                plural(problems, "problem")
-            ),
-        )?,
-        Ok(Outcome::WaitingForConfirmation(mass)) => fail(
-            stderr,
-            &format!(
-                "Waiting: {} need confirmation, nothing was deleted (run `pdrive sync --once \
-                 --allow-deletions` to move them to the trash)",
-                plural(mass.local + mass.remote, "deletion")
-            ),
-        )?,
-        Ok(Outcome::Stopped(problem)) => fail(stderr, &root_problem_message(problem, &settings))?,
-        Err(message) => fail(stderr, &message)?,
-    };
-    if stats == Stats::Print {
-        // Read last: the high-water mark of the whole run, scan and transfers included.
-        let peak = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| peak_resident(&status));
-        let line = stats_line(
-            remote.client.api().traffic(),
-            drive.events_read(),
-            remote.client.refreshes(),
-            clock.waited,
-            started.elapsed(),
-            peak,
-        );
-        writeln!(stderr, "{line}").map_err(RunError::Output)?;
-    }
-    Ok(exit)
+            let mut local = match DiskFs::open(&settings.local_root, &data_home) {
+                Ok(local) => local,
+                Err(OpenDiskFsError::Root { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return fail(stderr, &stopped(RootProblem::LocalRootMissing));
+                }
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
+            let mut drive = remote::proton::ProtonDrive::new(
+                remote.client,
+                &remote.account,
+                &remote.my_files,
+                drive(&remote, &reach),
+                root,
+            );
+            let mut clock = SystemClock {
+                zone: system_zone(),
+                waited: std::time::Duration::ZERO,
+            };
+            // Lines are written as the sync goes; a write error is kept for the end, so that the
+            // sync itself is never cut halfway by a closed terminal.
+            let mut output: Result<(), std::io::Error> = Ok(());
+            let mut problems = 0_usize;
+            let mut report = |report: Report| {
+                let written = match report {
+                    Report::Done(effect) => writeln!(stdout, "{effect}"),
+                    Report::Problem(problem) => {
+                        problems += 1;
+                        writeln!(stderr, "Not synced: {problem}")
+                    }
+                    Report::Pending(_) => Ok(()),
+                };
+                if output.is_ok() {
+                    output = written;
+                }
+            };
+            let now = clock.now();
+            let outcome = sync::recover(&mut db, &mut local, now, &mut report)
+                .map_err(Failed::Recover)
+                .and_then(|recovery| {
+                    sync::sync_once(
+                        &mut db,
+                        &settings,
+                        &mut local,
+                        &mut drive,
+                        SyncOptions::once(deletions),
+                        &recovery,
+                        &mut clock,
+                        &mut Uninterrupted,
+                        &mut report,
+                    )
+                    .map_err(Failed::Sync)
+                });
+            output.map_err(RunError::Output)?;
+            let exit = match outcome {
+                Ok(Outcome::UpToDate) => {
+                    writeln!(stdout, "Up to date").map_err(RunError::Output)?;
+                    Exit::Success
+                }
+                Ok(Outcome::Incomplete) => fail(
+                    stderr,
+                    &format!(
+                        "Synced, except what is listed above ({})",
+                        plural(problems, "problem")
+                    ),
+                )?,
+                Ok(Outcome::WaitingForConfirmation(mass)) => fail(
+                    stderr,
+                    &format!(
+                        "Waiting: {} need confirmation, nothing was deleted (run `pdrive sync \
+                         --once --allow-deletions` to move them to the trash)",
+                        plural(mass.local + mass.remote, "deletion")
+                    ),
+                )?,
+                Ok(Outcome::Stopped(problem)) => fail(stderr, &stopped(problem))?,
+                Err(Failed::Sync(SyncError::SignedOut)) => fail(stderr, SIGNED_OUT)?,
+                Err(Failed::Sync(error)) => fail(stderr, &format!("Error: {error}"))?,
+                Err(Failed::Recover(error)) => fail(stderr, &format!("Error: {error}"))?,
+            };
+            if stats == Stats::Print {
+                // Read last: the high-water mark of the whole run, scan and transfers included.
+                let line = stats_line(
+                    remote.client.api().traffic(),
+                    drive.events_read(),
+                    remote.client.refreshes(),
+                    clock.waited,
+                    started.elapsed(),
+                    peak_now(),
+                );
+                writeln!(stderr, "{line}").map_err(RunError::Output)?;
+            }
+            Ok(exit)
+        },
+    )
 }
 
 /// The most memory the process has held at once, as the kernel counts it.
@@ -1964,7 +2425,8 @@ const UNREADABLE_NAME: &str = "<name cannot be decrypted>";
 
 /// Sorted by name (byte order, like `LC_ALL=C ls`), unreadable names last. Folders end with
 /// `/`. Trashed nodes and drafts are not in the folder for the user: shown only with `--long`.
-fn render_listing(mut entries: Vec<RemoteNode>, long: bool) -> Listing {
+fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listing {
+    let long = format == ListingFormat::Long;
     entries.sort_by(|left, right| match (&left.name, &right.name) {
         (Ok(left), Ok(right)) => left.cmp(right),
         (Ok(_), Err(_)) => std::cmp::Ordering::Less,
@@ -2112,11 +2574,22 @@ fn whoami(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
-    let client = match connect(session_file, environment) {
-        Ok(connected) => connected.client,
-        Err(message) => return fail(stderr, &message),
-    };
-    let user = match fetch_user_info(&client) {
+    with_session(
+        session_file,
+        environment,
+        stdout,
+        stderr,
+        |connected, stdout, stderr| account_summary(&connected.client, stdout, stderr),
+    )
+}
+
+/// What `pdrive whoami` prints of the account of `client`.
+fn account_summary(
+    client: &AuthenticatedClient,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let user = match fetch_user_info(client) {
         Ok(user) => user,
         Err(FetchUserInfoError::Request(RequestError::SessionExpired)) => {
             return fail(stderr, SIGNED_OUT);
@@ -2131,9 +2604,9 @@ fn whoami(
         format_bytes(user.max_space.get())
     )
     .map_err(RunError::Output)?;
-    let keys = match unlock_account_keys(&client, &user.keys) {
+    let keys = match unlock_account_keys(client, &user.keys) {
         Ok(keys) => keys,
-        Err(error) => return fail(stderr, &unlock_error_message(error)),
+        Err(error) => return fail(stderr, &unlock_error_message(&error)),
     };
     writeln!(
         stdout,
@@ -2412,7 +2885,7 @@ mod tests {
             file("a.txt", "l5"),
         ];
 
-        let listing = render_listing(entries, false);
+        let listing = render_listing(entries, ListingFormat::Short);
 
         assert_eq!(
             listing.lines,
@@ -2436,7 +2909,7 @@ mod tests {
             draft,
         ];
 
-        let listing = render_listing(entries, true);
+        let listing = render_listing(entries, ListingFormat::Long);
 
         assert_eq!(
             listing.lines,

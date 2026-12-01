@@ -512,6 +512,14 @@ fn block_part<'a>(content_type: Option<&str>, body: &'a [u8]) -> Option<&'a [u8]
         .flatten()
 }
 
+/// What the storage keeps of an uploaded block besides its hash and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadedContent {
+    Kept,
+    /// For the memory measure of an upload: the files uploaded can no longer be downloaded.
+    Discarded,
+}
+
 /// [V] `POST {BareURL}` with `pm-storage-token` (note 03 § 4.6): the block is stored with the
 /// SHA-256 the server computes itself (line 22).
 pub(crate) fn store_block(
@@ -520,7 +528,7 @@ pub(crate) fn store_block(
     token: Option<&str>,
     content_type: Option<&str>,
     body: &[u8],
-    discard_content: bool,
+    content: UploadedContent,
 ) -> Reply {
     // [V] an expired or unknown token is HTTP 404 (`streamUploader.ts:538-558`).
     let expired = || Reply::error(404, 2501, "Invalid or expired storage token");
@@ -586,18 +594,17 @@ pub(crate) fn store_block(
     let block = FakeBlock {
         index: issued.index,
         hash: BASE64.encode(sha2::Sha256::digest(data)),
-        data: Arc::new(if discard_content {
-            Vec::new()
-        } else {
-            data.to_vec()
+        size: u64::try_from(data.len()).unwrap_or(u64::MAX),
+        data: Arc::new(match content {
+            UploadedContent::Kept => data.to_vec(),
+            UploadedContent::Discarded => Vec::new(),
         }),
         enc_signature: Some(requested.enc_signature.clone()),
     };
-    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    // A block sent again (expired token, lost answer) replaces the first: it counts once.
     if let Some(previous) = draft.blocks.iter().position(|old| old.index == block.index) {
         draft.blocks.remove(previous);
     }
-    draft.encrypted_size = draft.encrypted_size.saturating_add(size);
     draft.blocks.push(block);
     Reply::ok(json!({ "Code": 1000 }))
 }
@@ -702,7 +709,7 @@ pub(crate) fn commit(
             "The manifest signature does not verify (fake-proton)",
         );
     }
-    let encrypted_size = draft.encrypted_size;
+    let encrypted_size: u64 = blocks.iter().map(|block| block.size).sum();
     let time = now();
     if let Some(link) = find_mut(drive, link_id) {
         link.state = 1;
@@ -893,7 +900,7 @@ mod tests {
                 Some(token),
                 Some("multipart/form-data; boundary=b"),
                 &framed(data),
-                false,
+                UploadedContent::Kept,
             )
         }
 
@@ -959,6 +966,35 @@ mod tests {
             code_of(&world.commit(ids, &manifest(&[&first, &second]))),
             2501
         );
+    }
+
+    #[test]
+    fn a_block_sent_again_counts_once_in_the_encrypted_size() {
+        let mut world = world();
+        let (link, revision) = world.draft(HASH);
+        let ids = (link.as_str(), revision.as_str());
+        let data = block(2, 1);
+        let token = world.announce(ids, 1, &data);
+        assert_eq!(world.store(&token, &data).status, 200);
+        // Its answer lost, the block is announced and sent again.
+        let token = world.announce(ids, 1, &data);
+        assert_eq!(world.store(&token, &data).status, 200);
+
+        let reply = world.commit(ids, &manifest(&[&data]));
+
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let size = u64::try_from(data.len()).unwrap();
+        let file = find(&world.drive, &link).unwrap().file.clone().unwrap();
+        assert_eq!(file.total_encrypted_size, size);
+        let listed = crate::download::revision(
+            &world.drive,
+            &mut HashMap::new(),
+            BASE,
+            world.serial,
+            ids,
+            "",
+        );
+        assert_eq!(listed.body["Revision"]["Size"], size);
     }
 
     #[test]
@@ -1037,7 +1073,7 @@ mod tests {
             Some(&token),
             Some("application/octet-stream"),
             &data,
-            false,
+            UploadedContent::Kept,
         );
         assert_eq!(framing.status, 400);
         for issued in world.tokens.values_mut() {

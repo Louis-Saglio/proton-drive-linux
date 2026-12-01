@@ -180,7 +180,7 @@ pub(super) fn refresh<R: RemoteDrive>(
                     .marks
                     .iter()
                     .map(|(link, reason)| {
-                        mark(dirty.get(link), link, *reason, now, now.plus(delay.0))
+                        mark(dirty.get(link), link, *reason, now, now.plus(delay))
                     })
                     .collect();
                 let lost = ingestion.attribution == Attribution::Lost;
@@ -222,7 +222,7 @@ pub(super) fn refresh<R: RemoteDrive>(
     // when the cursor was put in place, is over — what the examinations mark, and what an
     // earlier run left marked alike. Anchored there, not at this run: the daemon, which does
     // not wait, runs again later and must find the floor behind it (ticket 017).
-    let renewal_floor = volume.renewed_at.plus(delay.0);
+    let renewal_floor = volume.renewed_at.plus(delay);
     let read_after = |now: UnixSeconds, mode: RemoteMode| match mode {
         RemoteMode::Steady => now,
         RemoteMode::Bootstrap | RemoteMode::Resync => now.max(renewal_floor),
@@ -255,7 +255,7 @@ pub(super) fn refresh<R: RemoteDrive>(
             let soonest = dirty.values().map(|line| due_at(line, volume.mode)).min();
             if let Some(soonest) = soonest
                 && soonest > now
-                && soonest <= now.plus(delay.0)
+                && soonest <= now.plus(delay)
             {
                 clock.wait_until(soonest);
                 let later = clock.now().unix;

@@ -226,7 +226,17 @@ pub struct Schedule {
     last_run: Elapsed,
     /// Consecutive failures to reach Proton: 0 when online.
     offline: u32,
-    unwatched: bool,
+    watching: Watching,
+}
+
+/// Whether inotify sees every local folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watching {
+    /// Every folder has a watch.
+    Complete,
+    /// Some have none (the watch limit, no inotify, the root unwatched): a periodic run is the
+    /// only way to see their changes.
+    Partial,
 }
 
 impl Schedule {
@@ -242,7 +252,7 @@ impl Schedule {
             run_at: Some(now),
             last_run: now,
             offline: 0,
-            unwatched: false,
+            watching: Watching::Complete,
         }
     }
 
@@ -278,10 +288,9 @@ impl Schedule {
     }
 
     fn full_due(&self) -> Elapsed {
-        self.last_run.plus(if self.unwatched {
-            self.timings.unwatched_rescan
-        } else {
-            self.timings.full_rescan
+        self.last_run.plus(match self.watching {
+            Watching::Partial => self.timings.unwatched_rescan,
+            Watching::Complete => self.timings.full_rescan,
         })
     }
 
@@ -302,10 +311,8 @@ impl Schedule {
         }
     }
 
-    /// Whether every folder has a watch: without, a periodic run is the only way to see some
-    /// changes.
-    pub fn set_unwatched(&mut self, unwatched: bool) {
-        self.unwatched = unwatched;
+    pub fn set_watching(&mut self, watching: Watching) {
+        self.watching = watching;
     }
 
     /// The paths still being written at `now`: their uploads wait.
@@ -545,7 +552,7 @@ mod tests {
         assert_eq!(schedule.next_wake(), at(4));
         let mut schedule = quiet(at(0));
         assert_eq!(schedule.due(at(6 * 3600)), Some(Work::Run));
-        schedule.set_unwatched(true);
+        schedule.set_watching(Watching::Partial);
         assert_eq!(schedule.due(at(300)), Some(Work::Run));
         schedule.run_started(at(300));
         schedule.run_ended(RunEnd::Failed, at(300), 200);

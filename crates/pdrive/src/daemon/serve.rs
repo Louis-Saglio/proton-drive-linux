@@ -8,7 +8,7 @@
 //! boundary, and passes the request to the control thread through its channel.
 
 use std::collections::BTreeSet;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use pdrive_engine::conflict_name::is_conflict_copy_name;
+use pdrive_engine::guards::DeletionAllowance;
 use pdrive_engine::status::{
     Activity, FileStatus, Headline, NameShape, OnDisk, Overview, PathFacts, Place, SyncedRow,
     WorkLeft, file_status, has_pending, headline,
@@ -25,7 +26,8 @@ use pdrive_engine::{LocalPath, NodeName, RESERVED_ROOT_NAME};
 
 use super::{ExclusionChange, Log, Message};
 use crate::ipc::{
-    self, ExclusionsView, FileView, ProblemView, Reply, Request, StatusState, StatusView,
+    self, ExclusionsView, FileState, FileView, PauseState, ProblemView, Reply, Request,
+    StatusState, StatusView,
 };
 use crate::state::StateReader;
 
@@ -44,7 +46,7 @@ pub struct ShownProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub activity: Activity,
-    pub paused: bool,
+    pub pause: PauseState,
     /// Local changes inotify reported that no run has looked at yet.
     pub noticed: BTreeSet<LocalPath>,
     /// What the plan of the current (or the last) run still has to do, held actions included.
@@ -63,7 +65,7 @@ impl Snapshot {
     pub fn starting() -> Self {
         Self {
             activity: Activity::Starting,
-            paused: false,
+            pause: PauseState::Running,
             noticed: BTreeSet::new(),
             planned: BTreeSet::new(),
             still_checking: 0,
@@ -86,10 +88,9 @@ impl Snapshot {
     #[must_use]
     pub fn headline(&self) -> Headline {
         headline(&Overview {
-            activity: if self.paused {
-                Activity::Paused
-            } else {
-                self.activity.clone()
+            activity: match self.pause {
+                PauseState::Paused => Activity::Paused,
+                PauseState::Running => self.activity.clone(),
             },
             pending: self.pending(),
             held_deletions: self.held_deletions,
@@ -194,8 +195,13 @@ pub struct Context {
     pub local_root: PathBuf,
 }
 
+/// The accepting thread could not be started.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct SpawnError(std::io::Error);
+
 /// Accepts connections until the process ends, each on its own thread.
-pub fn spawn(listener: UnixListener, context: Context) -> std::io::Result<()> {
+pub fn spawn(listener: UnixListener, context: Context) -> Result<(), SpawnError> {
     std::thread::Builder::new()
         .name("ipc".to_owned())
         .spawn(move || {
@@ -228,12 +234,14 @@ pub fn spawn(listener: UnixListener, context: Context) -> std::io::Result<()> {
             }
         })
         .map(|_| ())
+        .map_err(SpawnError)
 }
 
 /// Answers one connection, request after request, until it hangs up.
 fn serve(stream: UnixStream, context: &Context) {
     // A client that connects and says nothing does not keep a thread forever; one that does not
-    // read its replies does not either.
+    // read its replies does not either. Only a zero duration is refused (`EINVAL`), and neither
+    // is zero: nothing to handle.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut writer) = stream.try_clone() else {
@@ -278,7 +286,7 @@ fn answer(request: Request, context: &Context) -> Reply {
                     let status = path_status(&path, context, &reader);
                     FileView {
                         path,
-                        state: status.kind().to_owned(),
+                        state: FileState::of(&status),
                         text: status.to_string(),
                     }
                 })
@@ -286,7 +294,7 @@ fn answer(request: Request, context: &Context) -> Reply {
             Reply::Files(files)
         }
         Request::Pause => {
-            let already = context.shared.read(|snapshot| snapshot.paused);
+            let already = context.shared.read(|snapshot| snapshot.pause);
             context.hold.store(true, Ordering::SeqCst);
             if context.sender.send(Message::Pause).is_err() {
                 return gone();
@@ -296,15 +304,17 @@ fn answer(request: Request, context: &Context) -> Reply {
         Request::Resume { allow_deletions } => {
             let (was_paused, held) = context
                 .shared
-                .read(|snapshot| (snapshot.paused, snapshot.held_deletions));
-            let confirmed = if allow_deletions { held } else { 0 };
-            if context
-                .sender
-                .send(Message::Resume {
-                    confirm_deletions: confirmed > 0,
-                })
-                .is_err()
-            {
+                .read(|snapshot| (snapshot.pause, snapshot.held_deletions));
+            let confirmed = match allow_deletions {
+                DeletionAllowance::Confirmed => held,
+                DeletionAllowance::AskFirst => 0,
+            };
+            let deletions = if confirmed > 0 {
+                DeletionAllowance::Confirmed
+            } else {
+                DeletionAllowance::AskFirst
+            };
+            if context.sender.send(Message::Resume { deletions }).is_err() {
                 return gone();
             }
             Reply::Resumed {
@@ -319,8 +329,12 @@ fn answer(request: Request, context: &Context) -> Reply {
                 return gone();
             }
             match receiver.recv() {
-                Ok(Ok(message)) => Reply::Reset { message },
-                Ok(Err(message)) => Reply::Error { message },
+                Ok(Ok(())) => Reply::Reset {
+                    message: crate::RESET_DONE.to_owned(),
+                },
+                Ok(Err(error)) => Reply::Error {
+                    message: error.to_string(),
+                },
                 Err(_) => gone(),
             }
         }
@@ -350,7 +364,9 @@ fn change_exclusions(change: ExclusionChange, paths: Vec<String>, context: &Cont
     });
     match (sent, receiver.recv()) {
         (Ok(()), Ok(Ok(view))) => Reply::Exclusions(view),
-        (Ok(()), Ok(Err(message))) => Reply::Error { message },
+        (Ok(()), Ok(Err(error))) => Reply::Error {
+            message: error.to_string(),
+        },
         _ => Reply::Error {
             message: "the daemon is stopping".to_owned(),
         },
@@ -528,7 +544,6 @@ fn subscribe(writer: &mut UnixStream, context: &Context) {
             }
             last = Some(view);
         }
-        let _ = writer.flush();
     }
 }
 
@@ -589,7 +604,7 @@ mod tests {
         assert!(snapshot.is_pending(None));
         assert!(snapshot.is_pending(Some(&path("b.txt"))));
         assert!(!snapshot.is_pending(Some(&path("c.txt"))));
-        snapshot.paused = true;
+        snapshot.pause = PauseState::Paused;
         let root = Path::new("/home/alice/ProtonDrive");
         assert_eq!(snapshot.view(root).state, StatusState::Paused);
         assert_eq!(snapshot.view(root).syncing, 4);

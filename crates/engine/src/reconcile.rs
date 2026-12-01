@@ -27,10 +27,11 @@ use crate::conflict_name::{ConflictLabel, conflict_copy_name, is_swap_name_of, s
 use crate::delta::{Anchoring, Delta, Pairing, UnknownCause, pair};
 use crate::exclusion::Exclusions;
 use crate::model::{
-    Completeness, InvalidName, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
-    LocalFileState, LocalIdentity, LocalName, LocalObservation, LocalPath, NodeKind, NodeName,
-    RESERVED_ROOT_NAME, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId,
-    Sha1Digest, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree, UnsupportedKind,
+    Completeness, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
+    LocalFileState, LocalIdentity, LocalName, LocalObservation, LocalPath, NameDefect, NodeKind,
+    NodeName, RESERVED_ROOT_NAME, RemoteKind, RemoteName, RemoteNode, RemoteObservation,
+    RevisionId, Sha1Digest, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree,
+    UnsupportedKind,
 };
 
 // =============================================================================================
@@ -141,7 +142,7 @@ pub enum UnsyncableReason {
     LocalUnsupported(UnsupportedKind),
     /// A local folder whose listing failed: what is below it is frozen.
     LocalFolderUnreadable,
-    RemoteNameUnsyncable(InvalidName),
+    RemoteNameUnsyncable(NameDefect),
     RemoteUndecryptable,
     /// `.pdrive` directly under the remote root: the local root keeps pdrive's own files there.
     ReservedName,
@@ -1835,15 +1836,6 @@ struct Op {
     kind: OpKind,
 }
 
-/// Why an operation cannot be emitted yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Blocked {
-    /// The name it needs is held.
-    NameHeld,
-    /// Anything else (a parent not there yet, something still to leave a folder).
-    Waiting,
-}
-
 struct Scheduler<'a> {
     planner: Planner<'a>,
     hash_requests: Vec<HashRequest>,
@@ -2658,7 +2650,18 @@ impl<'a> Scheduler<'a> {
         }
         found
     }
+}
 
+/// Why an operation cannot be emitted yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// The name it needs is held.
+    NameHeld,
+    /// Anything else (a parent not there yet, something still to leave a folder).
+    Waiting,
+}
+
+impl Scheduler<'_> {
     /// Emits `op` if it can run now (and updates the simulated sides), or says why not.
     fn attempt(&mut self, op: Op) -> Result<(), Blocked> {
         let ix = op.item;

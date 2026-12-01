@@ -11,8 +11,8 @@ use fake_proton::{
     VerificationStep,
 };
 use pdrive_proton::account::login::{
-    Next, RetryLoginError, Revocation, SecondFactorCode, SecondFactorError, SecondPasswordError,
-    SignedIn, StartLoginError, Started, Username, logout, start,
+    LoginAttemptError, Next, RetryLoginError, Revocation, SecondFactorCode, SecondFactorError,
+    SecondPasswordError, SignedIn, StartLoginError, Started, Username, logout, start,
 };
 use pdrive_proton::account::{fetch_user_info, unlock_account_keys};
 use pdrive_proton::crypto::{KeyPassword, LoginPassword, SrpProofsError};
@@ -42,12 +42,13 @@ fn login(two_passwords: bool, totp: bool) -> FakeLogin {
     }
 }
 
-fn begin(fake: &FakeProton, password: &str) -> Result<Started, StartLoginError> {
+fn begin(fake: &FakeProton, password: &str) -> Result<Started, LoginAttemptError> {
     start(
         api(fake, fast_policy()),
         &Username::new(" alice ").unwrap(),
         LoginPassword::new(password.to_owned()),
     )
+    .map_err(|StartLoginError(error)| error)
 }
 
 fn authenticated(started: Started) -> Next {
@@ -149,7 +150,7 @@ fn version_3_signs_in_and_older_versions_are_refused_before_any_proof() {
     });
     assert!(matches!(
         begin(&fake, PASSWORD),
-        Err(StartLoginError::UnsupportedVersion(2))
+        Err(LoginAttemptError::UnsupportedVersion(2))
     ));
     assert_eq!(count(&fake, "POST", "auth/v4"), 0);
 }
@@ -160,17 +161,17 @@ fn a_wrong_password_is_refused_once_and_not_replayed() {
 
     assert!(matches!(
         begin(&fake, "wrong password"),
-        Err(StartLoginError::WrongPassword)
+        Err(LoginAttemptError::WrongPassword)
     ));
     assert_eq!(count(&fake, "POST", "auth/v4/info"), 1);
     assert_eq!(count(&fake, "POST", "auth/v4"), 1);
     assert!(fake.open_sessions().is_empty());
 
     // 8002 whatever the proof (injected): the same typed error, the same single request.
-    fake.refuse_next_sign_in();
+    fake.refuse_next_sign_in().unwrap();
     assert!(matches!(
         begin(&fake, PASSWORD),
-        Err(StartLoginError::WrongPassword)
+        Err(LoginAttemptError::WrongPassword)
     ));
     assert_eq!(count(&fake, "POST", "auth/v4"), 2);
     assert!(fake.open_sessions().is_empty());
@@ -216,11 +217,11 @@ fn a_wrong_second_password_ends_the_sign_in_and_revokes_its_session() {
 #[test]
 fn a_modulus_whose_signature_does_not_verify_is_refused_before_any_proof_is_sent() {
     let fake = account(&login(false, false));
-    fake.tamper_next_modulus();
+    fake.tamper_next_modulus().unwrap();
 
     assert!(matches!(
         begin(&fake, PASSWORD),
-        Err(StartLoginError::Srp(SrpProofsError::ModulusRejected(_)))
+        Err(LoginAttemptError::Srp(SrpProofsError::ModulusRejected(_)))
     ));
     assert_eq!(count(&fake, "POST", "auth/v4"), 0);
 }
@@ -228,11 +229,11 @@ fn a_modulus_whose_signature_does_not_verify_is_refused_before_any_proof_is_sent
 #[test]
 fn a_wrong_server_proof_is_refused_and_its_tokens_never_used() {
     let fake = account(&login(false, false));
-    fake.corrupt_next_server_proof();
+    fake.corrupt_next_server_proof().unwrap();
 
     assert!(matches!(
         begin(&fake, PASSWORD),
-        Err(StartLoginError::ServerProofMismatch)
+        Err(LoginAttemptError::ServerProofMismatch)
     ));
     // Nothing more was sent with the session of a server that could not prove itself.
     let last = fake.requests().last().cloned().unwrap();
@@ -251,7 +252,7 @@ fn a_security_key_as_the_only_second_factor_is_refused_clearly() {
 
     assert!(matches!(
         begin(&fake, PASSWORD),
-        Err(StartLoginError::SecurityKeyOnly)
+        Err(LoginAttemptError::SecurityKeyOnly)
     ));
     assert!(fake.open_sessions().is_empty());
 }
@@ -265,7 +266,8 @@ fn a_human_verification_is_shown_then_the_challenged_request_replayed_once_with_
             token: "hv-token-1".to_owned(),
             web_url: Some("https://verify.proton.me/?methods=captcha&token=hv-token-1".to_owned()),
             solved: true,
-        });
+        })
+        .unwrap();
 
         let Started::HumanVerification(needed) = begin(&fake, PASSWORD).unwrap() else {
             panic!("expected a human verification");
@@ -313,7 +315,8 @@ fn a_human_verification_that_is_not_solved_ends_the_sign_in_after_the_one_replay
         token: "hv-token-2".to_owned(),
         web_url: None,
         solved: false,
-    });
+    })
+    .unwrap();
 
     let Started::HumanVerification(needed) = begin(&fake, PASSWORD).unwrap() else {
         panic!("expected a human verification");

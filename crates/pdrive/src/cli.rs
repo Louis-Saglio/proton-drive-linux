@@ -5,15 +5,23 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use pdrive_engine::guards::DeletionAllowance;
+
+use crate::exclude::{AddExclusionsError, ListExclusionsError, RemoveExclusionsError};
 use crate::ipc::{
-    self, Client, ConnectError, ExclusionsView, FileView, Reply, Request, StatusState, StatusView,
+    self, Client, ConnectError, ExclusionsView, FileState, FileView, NoRuntimeDir, PauseState,
+    Reply, Request, StatusState, StatusView,
 };
 use crate::local::fs::{DiskFs, OpenDiskFsError};
-use crate::state::{OpenStateError, StateDb};
-use crate::{Environment, Exit, RESET_DONE, RunError, fail, local_time, reset_state};
+use crate::local::trash::NoDataHome;
+use crate::state::{LoadSettingsError, OpenStateError, StateDb};
+use crate::sync::exclusion::ResumeError;
+use crate::{
+    Environment, Exit, OpenStateDbError, RESET_DONE, RunError, fail, local_time, reset_state,
+};
 
 /// The unit `pdrive start` and `stop` drive (`packaging/pdrive.service`).
 const UNIT: &str = "pdrive.service";
@@ -32,26 +40,45 @@ fn out(stream: &mut impl Write, text: &str) -> Result<(), RunError> {
     writeln!(stream, "{text}").map_err(RunError::Output)
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ReachDaemonError {
+    #[error(transparent)]
+    NoRuntimeDir(NoRuntimeDir),
+    #[error(transparent)]
+    Connect(ConnectError),
+}
+
 /// A connection to the daemon; `Ok(None)` if it does not run.
-fn connect(environment: &Environment) -> Result<Option<Client>, String> {
+fn reach_daemon(environment: &Environment) -> Result<Option<Client>, ReachDaemonError> {
     let socket = ipc::socket_path(environment.runtime_dir.as_deref())
-        .map_err(|error| format!("Error: {error}"))?;
+        .map_err(ReachDaemonError::NoRuntimeDir)?;
     match Client::connect(&socket) {
         Ok(client) => Ok(Some(client)),
         Err(ConnectError::NotRunning) => Ok(None),
-        Err(error) => Err(format!("Error: {error}")),
+        Err(error) => Err(ReachDaemonError::Connect(error)),
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum AskDaemonError {
+    #[error(transparent)]
+    Reach(ReachDaemonError),
+    #[error(transparent)]
+    Exchange(ipc::AskError),
+    /// The daemon's own answer, as it said it.
+    #[error("{0}")]
+    Refused(String),
+}
+
 /// One request, one reply; `Ok(None)` if the daemon does not run.
-fn ask(environment: &Environment, request: &Request) -> Result<Option<Reply>, String> {
-    let Some(mut client) = connect(environment)? else {
+fn ask(environment: &Environment, request: &Request) -> Result<Option<Reply>, AskDaemonError> {
+    let Some(mut client) = reach_daemon(environment).map_err(AskDaemonError::Reach)? else {
         return Ok(None);
     };
     match client.ask(request) {
-        Ok(Reply::Error { message }) => Err(format!("Error: {message}")),
+        Ok(Reply::Error { message }) => Err(AskDaemonError::Refused(message)),
         Ok(reply) => Ok(Some(reply)),
-        Err(error) => Err(format!("Error: {error}")),
+        Err(error) => Err(AskDaemonError::Exchange(error)),
     }
 }
 
@@ -59,12 +86,12 @@ fn unexpected(reply: &Reply) -> String {
     format!("Error: unexpected reply from the daemon: {reply:?}")
 }
 
-/// How `pdrive status` prints the status.
+/// How `pdrive status` and `filestatus` print what they show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rendering {
     /// For a person: [`render_status`].
     Text,
-    /// One JSON object on one line (`--json`).
+    /// One JSON value on one line (`--json`).
     Json,
 }
 
@@ -90,7 +117,16 @@ pub(crate) fn render_status(view: &StatusView) -> String {
 }
 
 pub(crate) fn json_line(value: &impl serde::Serialize) -> String {
-    serde_json::to_string(value).unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+    serde_json::to_string(value).unwrap_or_else(|error| {
+        // Still one JSON object on one line, its text escaped: the reader of `--json` reads
+        // nothing else.
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "error".to_owned(),
+            serde_json::Value::String(error.to_string()),
+        );
+        serde_json::Value::Object(object).to_string()
+    })
 }
 
 pub fn status(
@@ -103,7 +139,7 @@ pub fn status(
         Ok(Some(Reply::Status(view))) => (view, Exit::Success),
         Ok(None) => (StatusView::not_running(), Exit::NotRunning),
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     match rendering {
         Rendering::Json => out(stdout, &json_line(&view))?,
@@ -128,7 +164,7 @@ fn render_files(shown: &[(String, String)]) -> String {
 }
 
 pub fn filestatus(
-    json: bool,
+    rendering: Rendering,
     paths: &[PathBuf],
     environment: &Environment,
     stdout: &mut impl Write,
@@ -155,7 +191,7 @@ pub fn filestatus(
             }
             Err(_) => lines.push(Some(FileView {
                 path: path.to_string_lossy().into_owned(),
-                state: "unsyncable".to_owned(),
+                state: FileState::Unsyncable,
                 text: "unsyncable (its name is not valid UTF-8)".to_owned(),
             })),
         }
@@ -167,7 +203,7 @@ pub fn filestatus(
             return Ok(Exit::NotRunning);
         }
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     let mut answers = files.into_iter();
     let views: Vec<FileView> = asked
@@ -182,20 +218,21 @@ pub fn filestatus(
                 },
                 None => FileView {
                     path: shown,
-                    state: "unknown".to_owned(),
+                    state: FileState::Unknown,
                     text: "unknown (the daemon did not answer for it)".to_owned(),
                 },
             }
         })
         .collect();
-    if json {
-        out(stdout, &json_line(&views))?;
-    } else {
-        let shown: Vec<(String, String)> = views
-            .into_iter()
-            .map(|view| (view.path, view.text))
-            .collect();
-        out(stdout, &render_files(&shown))?;
+    match rendering {
+        Rendering::Json => out(stdout, &json_line(&views))?,
+        Rendering::Text => {
+            let shown: Vec<(String, String)> = views
+                .into_iter()
+                .map(|view| (view.path, view.text))
+                .collect();
+            out(stdout, &render_files(&shown))?;
+        }
     }
     Ok(Exit::Success)
 }
@@ -206,8 +243,12 @@ pub fn pause(
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
     match ask(environment, &Request::Pause) {
-        Ok(Some(Reply::Paused { already: true })) => out(stdout, "Already paused.")?,
-        Ok(Some(Reply::Paused { already: false })) => out(
+        Ok(Some(Reply::Paused {
+            already: PauseState::Paused,
+        })) => out(stdout, "Already paused.")?,
+        Ok(Some(Reply::Paused {
+            already: PauseState::Running,
+        })) => out(
             stdout,
             "Paused (a transfer in progress finishes first). Run `pdrive resume` to sync again.",
         )?,
@@ -216,13 +257,13 @@ pub fn pause(
             return Ok(Exit::NotRunning);
         }
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     }
     Ok(Exit::Success)
 }
 
 pub fn resume(
-    allow_deletions: bool,
+    allow_deletions: DeletionAllowance,
     environment: &Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -237,24 +278,25 @@ pub fn resume(
             return Ok(Exit::NotRunning);
         }
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     out(
         stdout,
-        if was_paused {
-            "Resumed."
-        } else {
-            "Not paused."
+        match was_paused {
+            PauseState::Paused => "Resumed.",
+            PauseState::Running => "Not paused.",
         },
     )?;
     match (allow_deletions, confirmed) {
-        (false, _) => {}
-        (true, 0) => out(stdout, "No deletions are waiting for confirmation.")?,
-        (true, 1) => out(
+        (DeletionAllowance::AskFirst, _) => {}
+        (DeletionAllowance::Confirmed, 0) => {
+            out(stdout, "No deletions are waiting for confirmation.")?;
+        }
+        (DeletionAllowance::Confirmed, 1) => out(
             stdout,
             "The deletion held is confirmed: it goes to the trash on the other side.",
         )?,
-        (true, count) => out(
+        (DeletionAllowance::Confirmed, count) => out(
             stdout,
             &format!(
                 "The {count} deletions held are confirmed: they go to the trash on the other side."
@@ -264,41 +306,79 @@ pub fn resume(
     Ok(Exit::Success)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("PDRIVE_SYSTEMCTL is only for the tests, against a server on the loopback")]
+struct SystemctlError;
+
 /// The program that drives systemd: `systemctl`, or the tests' stand-in.
-fn systemctl(environment: &Environment) -> Result<OsString, String> {
+fn systemctl(environment: &Environment) -> Result<OsString, SystemctlError> {
     match &environment.systemctl {
         None => Ok(OsString::from("systemctl")),
-        Some(_) if environment.api_url.is_none() => Err(
-            "Error: PDRIVE_SYSTEMCTL is only for the tests, against a server on the loopback"
-                .to_owned(),
-        ),
+        Some(_) if environment.api_url.is_none() => Err(SystemctlError),
         Some(program) => Ok(program.clone()),
     }
 }
 
-/// `systemctl --user <action> pdrive.service`; `Err` is the message for the user.
-fn drive_unit(environment: &Environment, action: &str) -> Result<(), String> {
-    let program = systemctl(environment)?;
+/// What `pdrive start` and `stop` ask of systemd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitAction {
+    Start,
+    Stop,
+}
+
+impl std::fmt::Display for UnitAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DriveUnitError {
+    #[error(transparent)]
+    Systemctl(SystemctlError),
+    #[error("cannot run {} --user {action} {UNIT}: {source}", .program.display())]
+    Run {
+        program: PathBuf,
+        action: UnitAction,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("systemctl --user {action} {UNIT} failed ({status}){said}")]
+    Failed {
+        action: UnitAction,
+        status: std::process::ExitStatus,
+        /// What it said on its standard error, trimmed, after `: `; empty if nothing.
+        said: String,
+    },
+}
+
+/// `systemctl --user <action> pdrive.service`.
+fn drive_unit(environment: &Environment, action: UnitAction) -> Result<(), DriveUnitError> {
+    let program = systemctl(environment).map_err(DriveUnitError::Systemctl)?;
     let output = std::process::Command::new(&program)
-        .args(["--user", action, UNIT])
+        .args(["--user", &action.to_string(), UNIT])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| {
-            format!(
-                "Error: cannot run {} --user {action} {UNIT}: {error}",
-                Path::new(&program).display()
-            )
+        .map_err(|source| DriveUnitError::Run {
+            program: PathBuf::from(&program),
+            action,
+            source,
         })?;
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "Error: systemctl --user {action} {UNIT} failed ({}){}{}",
-        output.status,
-        if said.trim().is_empty() { "" } else { ": " },
-        said.trim()
-    ))
+    Err(DriveUnitError::Failed {
+        action,
+        status: output.status,
+        said: match said.trim() {
+            "" => String::new(),
+            said => format!(": {said}"),
+        },
+    })
 }
 
 /// Whether the daemon answers on its socket now.
@@ -314,17 +394,17 @@ pub fn start(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
-    match connect(environment) {
+    match reach_daemon(environment) {
         Ok(Some(_)) => {
             out(stdout, "pdrive is already running!")?;
             return Ok(Exit::Success);
         }
         Ok(None) => {}
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     }
     out(stdout, "Starting pdrive...")?;
-    if let Err(message) = drive_unit(environment, "start") {
-        return fail(stderr, &message);
+    if let Err(error) = drive_unit(environment, UnitAction::Start) {
+        return fail(stderr, &format!("Error: {error}"));
     }
     let deadline = Instant::now() + START_PATIENCE;
     while !answers(environment) {
@@ -348,20 +428,20 @@ pub fn stop(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
-    match connect(environment) {
+    match reach_daemon(environment) {
         Ok(Some(_)) => {}
         Ok(None) => {
             out(stdout, NOT_RUNNING)?;
             return Ok(Exit::Success);
         }
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     }
-    if let Err(message) = drive_unit(environment, "stop") {
-        return fail(stderr, &message);
+    if let Err(error) = drive_unit(environment, UnitAction::Stop) {
+        return fail(stderr, &format!("Error: {error}"));
     }
     let deadline = Instant::now() + STOP_PATIENCE;
     loop {
-        match connect(environment) {
+        match reach_daemon(environment) {
             Ok(None) => break,
             Ok(Some(_)) if Instant::now() > deadline => {
                 return fail(
@@ -370,22 +450,15 @@ pub fn stop(
                 );
             }
             Ok(Some(_)) => std::thread::sleep(Duration::from_millis(100)),
-            Err(message) => return fail(stderr, &message),
+            Err(error) => return fail(stderr, &format!("Error: {error}")),
         }
     }
     out(stdout, "pdrive daemon stopped.")?;
     Ok(Exit::Success)
 }
 
-/// The name of a database set aside: the local time, `2026-11-28-031500`.
-fn stamp() -> String {
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(0));
-    let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
-        .ok()
-        .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
-        .unwrap_or_else(local_time::Zone::utc);
+/// The name of a database set aside: the local time of `unix` in `zone`, `2026-11-28-031500`.
+fn stamp(unix: i64, zone: &local_time::Zone) -> String {
     zone.local_time(unix).map_or_else(
         || format!("unix-{unix}"),
         |time| {
@@ -413,16 +486,15 @@ pub fn reset(
             out(stdout, &message)?;
             return Ok(Exit::Success);
         }
-        Ok(None) => {}
+        // Not running; or no socket can be found (`XDG_RUNTIME_DIR` unset or relative): the
+        // database's lock still tells whether a daemon runs.
+        Ok(None) | Err(AskDaemonError::Reach(ReachDaemonError::NoRuntimeDir(_))) => {}
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
-        // Without XDG_RUNTIME_DIR the socket cannot be found: the database's lock still tells
-        // whether a daemon runs.
-        Err(_) if environment.runtime_dir.is_none() => {}
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     }
     let folder = match crate::state_folder(environment) {
         Ok(folder) => folder,
-        Err(message) => return fail(stderr, &message),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     match StateDb::open(&folder) {
         Ok(mut db) => {
@@ -439,7 +511,7 @@ pub fn reset(
             };
             match reset_state(&mut db, &settings) {
                 Ok(_) => out(stdout, RESET_DONE)?,
-                Err(message) => return fail(stderr, &format!("Error: {message}")),
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
             }
         }
         Err(
@@ -447,7 +519,8 @@ pub fn reset(
             | OpenStateError::Damaged { .. }
             | OpenStateError::NotPdrive(_),
         ) => {
-            let (mut db, set_aside) = match StateDb::set_aside(&folder, &stamp()) {
+            let stamp = stamp(crate::unix_now(), &crate::system_zone());
+            let (mut db, set_aside) = match StateDb::set_aside(&folder, &stamp) {
                 Ok(done) => done,
                 Err(error) => return fail(stderr, &format!("Error: {error}")),
             };
@@ -470,7 +543,7 @@ pub fn reset(
             };
             match reset_state(&mut db, &settings) {
                 Ok(_) => out(stdout, RESET_DONE)?,
-                Err(message) => return fail(stderr, &format!("Error: {message}")),
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
             }
         }
         Err(error) => return fail(stderr, &format!("Error: {error}")),
@@ -478,17 +551,17 @@ pub fn reset(
     Ok(Exit::Success)
 }
 
-/// Which `pdrive exclude`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which `pdrive exclude`, with the folders it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExcludeCommand {
     List,
-    Add,
-    Remove,
+    Add(Vec<PathBuf>),
+    Remove(Vec<PathBuf>),
 }
 
 /// `pdrive exclude` as `dropbox exclude` prints it: what is no longer excluded (`remove`), or the
 /// excluded folders (`list`, `add`), relative to the synced folder.
-fn render_exclusions(command: ExcludeCommand, view: &ExclusionsView) -> String {
+fn render_exclusions(command: &ExcludeCommand, view: &ExclusionsView) -> String {
     let block = |title: &str, paths: &[String]| {
         std::iter::once(title.to_owned())
             .chain(paths.iter().cloned())
@@ -496,79 +569,112 @@ fn render_exclusions(command: ExcludeCommand, view: &ExclusionsView) -> String {
             .join("\n")
     };
     match command {
-        ExcludeCommand::Remove if view.removed.is_empty() => String::new(),
-        ExcludeCommand::Remove => block("No longer excluded:", &view.removed),
-        ExcludeCommand::List | ExcludeCommand::Add if view.excluded.is_empty() => {
+        ExcludeCommand::Remove(_) if view.removed.is_empty() => String::new(),
+        ExcludeCommand::Remove(_) => block("No longer excluded:", &view.removed),
+        ExcludeCommand::List | ExcludeCommand::Add(_) if view.excluded.is_empty() => {
             "No directories are being excluded.".to_owned()
         }
-        ExcludeCommand::List | ExcludeCommand::Add => block("Excluded:", &view.excluded),
+        ExcludeCommand::List | ExcludeCommand::Add(_) => block("Excluded:", &view.excluded),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ExcludeHereError {
+    #[error(transparent)]
+    Open(OpenStateDbError),
+    #[error("Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.")]
+    NotSetUp,
+    #[error(transparent)]
+    Settings(LoadSettingsError),
+    #[error(transparent)]
+    List(ListExclusionsError),
+    #[error(transparent)]
+    Remove(RemoveExclusionsError),
+    #[error(transparent)]
+    DataHome(NoDataHome),
+    /// The synced folder is not there: what stopped, and what to do ([`crate::root_problem`]).
+    #[error("{0}")]
+    LocalRootMissing(String),
+    #[error(transparent)]
+    Local(OpenDiskFsError),
+    #[error(transparent)]
+    Resume(ResumeError),
+    #[error(transparent)]
+    Add(AddExclusionsError),
+}
+
+impl ExcludeHereError {
+    /// What the command prints.
+    fn message(&self) -> String {
+        match self {
+            // Already a sentence of its own, with what to do.
+            Self::NotSetUp => self.to_string(),
+            _ => format!("Error: {self}"),
+        }
     }
 }
 
 /// Without a daemon: on the state database directly (a daemon that runs holds its lock).
 fn exclude_here(
-    command: ExcludeCommand,
+    command: &ExcludeCommand,
     paths: &[String],
     environment: &Environment,
-) -> Result<ExclusionsView, String> {
-    let mut db = crate::open_state(environment)?;
-    let settings = match db.load_settings() {
-        Ok(Some(settings)) => settings,
-        Ok(None) => {
-            return Err(
-                "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.".to_owned(),
-            );
-        }
-        Err(error) => return Err(format!("Error: {error}")),
-    };
-    let error = |message: String| format!("Error: {message}");
+) -> Result<ExclusionsView, ExcludeHereError> {
+    let mut db = crate::open_state(environment).map_err(ExcludeHereError::Open)?;
+    let settings = db
+        .load_settings()
+        .map_err(ExcludeHereError::Settings)?
+        .ok_or(ExcludeHereError::NotSetUp)?;
     match command {
-        ExcludeCommand::List => crate::exclude::list(&db, &settings).map_err(error),
-        ExcludeCommand::Remove => crate::exclude::remove(&mut db, &settings, paths).map_err(error),
-        ExcludeCommand::Add => {
+        ExcludeCommand::List => {
+            crate::exclude::list(&db, &settings).map_err(ExcludeHereError::List)
+        }
+        ExcludeCommand::Remove(_) => {
+            crate::exclude::remove(&mut db, &settings, paths).map_err(ExcludeHereError::Remove)
+        }
+        ExcludeCommand::Add(_) => {
             let data_home = crate::local::trash::data_home(
                 environment.data_home.as_deref(),
                 environment.home.as_deref(),
             )
-            .map_err(|failure| error(failure.to_string()))?;
+            .map_err(ExcludeHereError::DataHome)?;
             let mut local = match DiskFs::open(&settings.local_root, &data_home) {
                 Ok(local) => local,
                 Err(OpenDiskFsError::Root { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    return Err(crate::root_problem_message(
+                    return Err(ExcludeHereError::LocalRootMissing(crate::root_problem(
                         pdrive_engine::guards::RootProblem::LocalRootMissing,
                         &settings,
-                    ));
+                    )));
                 }
-                Err(failure) => return Err(error(failure.to_string())),
+                Err(error) => return Err(ExcludeHereError::Local(error)),
             };
-            let zone = std::fs::read(local_time::SYSTEM_ZONE_FILE)
-                .ok()
-                .and_then(|bytes| local_time::Zone::from_tzif(&bytes))
-                .unwrap_or_else(local_time::Zone::utc);
             let mut clock = crate::SystemClock {
-                zone,
+                zone: crate::system_zone(),
                 waited: Duration::ZERO,
             };
             let now = crate::sync::Clock::now(&mut clock);
             // An exclusion a stop left halfway is finished (or given up) first; the rest of the
             // journal is the next sync's (it hashes what the stopped run touched).
             crate::sync::exclusion::resume(&mut db, &mut local, now, &mut |_| {})
-                .map_err(|failure| error(failure.to_string()))?;
+                .map_err(ExcludeHereError::Resume)?;
             crate::exclude::add(&mut db, &settings, &mut local, paths, now, &mut |_| {})
-                .map_err(error)
+                .map_err(ExcludeHereError::Add)
         }
     }
 }
 
 pub fn exclude(
-    command: ExcludeCommand,
-    paths: &[PathBuf],
+    command: &ExcludeCommand,
     environment: &Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
+    let paths: &[PathBuf] = match command {
+        ExcludeCommand::List => &[],
+        ExcludeCommand::Add(paths) | ExcludeCommand::Remove(paths) => paths,
+    };
     let mut refused: Vec<String> = Vec::new();
     let mut sent: Vec<String> = Vec::new();
     for path in paths {
@@ -586,26 +692,25 @@ pub fn exclude(
     }
     let request = match command {
         ExcludeCommand::List => Request::ExcludeList,
-        ExcludeCommand::Add => Request::ExcludeAdd {
+        ExcludeCommand::Add(_) => Request::ExcludeAdd {
             paths: sent.clone(),
         },
-        ExcludeCommand::Remove => Request::ExcludeRemove {
+        ExcludeCommand::Remove(_) => Request::ExcludeRemove {
             paths: sent.clone(),
         },
     };
-    let here = |environment: &Environment| exclude_here(command, &sent, environment);
     let view = match ask(environment, &request) {
-        Ok(Some(Reply::Exclusions(view))) => Ok(view),
-        Ok(Some(reply)) => Err(unexpected(&reply)),
-        Ok(None) => here(environment),
-        // Without XDG_RUNTIME_DIR the socket cannot be found: the database's lock still tells
-        // whether a daemon runs.
-        Err(_) if environment.runtime_dir.is_none() => here(environment),
-        Err(message) => Err(message),
-    };
-    let view = match view {
-        Ok(view) => view,
-        Err(message) => return fail(stderr, &message),
+        Ok(Some(Reply::Exclusions(view))) => view,
+        Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
+        // Not running; or no socket can be found (`XDG_RUNTIME_DIR` unset or relative): the
+        // database's lock still tells whether a daemon runs.
+        Ok(None) | Err(AskDaemonError::Reach(ReachDaemonError::NoRuntimeDir(_))) => {
+            match exclude_here(command, &sent, environment) {
+                Ok(view) => view,
+                Err(error) => return fail(stderr, &error.message()),
+            }
+        }
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     refused.extend(view.refused.iter().cloned());
     for refusal in &refused {
@@ -711,19 +816,19 @@ mod tests {
             refused: Vec::new(),
         };
         assert_eq!(
-            render_exclusions(ExcludeCommand::List, &view(&[], &[])),
+            render_exclusions(&ExcludeCommand::List, &view(&[], &[])),
             "No directories are being excluded."
         );
         assert_eq!(
-            render_exclusions(ExcludeCommand::Add, &view(&["a", "b/c"], &[])),
+            render_exclusions(&ExcludeCommand::Add(Vec::new()), &view(&["a", "b/c"], &[])),
             "Excluded:\na\nb/c"
         );
         assert_eq!(
-            render_exclusions(ExcludeCommand::Remove, &view(&["b/c"], &["a"])),
+            render_exclusions(&ExcludeCommand::Remove(Vec::new()), &view(&["b/c"], &["a"])),
             "No longer excluded:\na"
         );
         assert_eq!(
-            render_exclusions(ExcludeCommand::Remove, &view(&["b/c"], &[])),
+            render_exclusions(&ExcludeCommand::Remove(Vec::new()), &view(&["b/c"], &[])),
             ""
         );
     }
@@ -744,5 +849,31 @@ mod tests {
             systemctl(&Environment::default()).unwrap(),
             OsString::from("systemctl")
         );
+    }
+
+    /// What cannot be encoded, with a reason that has quotes and a line break in it.
+    struct Unencodable;
+
+    impl serde::Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(
+                "a \"quoted\" reason\non two lines",
+            ))
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_encoded_is_still_one_line_of_valid_json() {
+        let line = json_line(&Unencodable);
+        assert!(!line.contains('\n'), "{line}");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["error"], "a \"quoted\" reason\non two lines");
+    }
+
+    #[test]
+    fn a_database_set_aside_is_named_by_the_local_time() {
+        let zone = local_time::Zone::utc();
+        assert_eq!(stamp(1_764_299_700, &zone), "2025-11-28-031500");
+        assert_eq!(stamp(i64::MAX, &zone), format!("unix-{}", i64::MAX));
     }
 }
