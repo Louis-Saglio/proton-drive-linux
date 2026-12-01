@@ -48,8 +48,8 @@ pub fn seen(root: LocalIdentity, recorded: &[RecordedLocal], along: &FoundAlong)
                     links: HardLinks::Single,
                 }),
             ) => recorded == state,
-            // A file set aside, a hard-linked file, a kind changed, a row with nothing on the disk
-            // or an entry with no row: the run decides.
+            // A file set aside or a folder being put back, a hard-linked file, a kind changed, a
+            // row with nothing on the disk or an entry with no row: the run decides.
             _ => false,
         },
     );
@@ -164,6 +164,12 @@ mod tests {
     fn a_file_set_aside_or_another_root_is_a_change() {
         let set_aside = [RecordedLocal::File(LocalFileBinding::SetAside)];
         assert_eq!(seen(ROOT, &set_aside, &along(vec![])), Seen::Changed);
+        let vacant = [RecordedLocal::VacantFolder];
+        assert_eq!(seen(ROOT, &vacant, &along(vec![])), Seen::Changed);
+        assert_eq!(
+            seen(ROOT, &vacant, &along(vec![FoundLocal::Folder(folder(2))])),
+            Seen::Changed
+        );
         let other_root = FoundAlong {
             root: folder(99),
             found: vec![],

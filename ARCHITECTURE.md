@@ -311,7 +311,11 @@ B287 revient.
     `client_access_token`, `client_refresh_token`, `client_salted_key_pass` = base64 standard du
     mot de passe de clés, `username`), plus notre champ `pdrive_client_uid`, ajouté par une
     réécriture atomique à la **première ouverture** par pdrive s'il manque (un champ présent mais
-    mal formé est refusé, jamais remplacé) ; champs inconnus conservés ; réécriture
+    mal formé est refusé, jamais remplacé) ; champs inconnus conservés ; le magasin ne garde
+    entre deux sauvegardes que ces autres champs : jetons, `UID` et mot de passe de clés sont
+    retirés du document dès la lecture (ils ne vivent que dans la `Session`, effacée à la
+    libération) et ne sont remis que dans la copie écrite, effacée aussitôt après, succès ou
+    échec (ticket 027) ; réécriture
     atomique (fichier temporaire dans le même dossier, `fsync`, `rename`, `fsync` du dossier),
     mode 0600 ; verrou exclusif `flock` sur le **dossier parent** pendant toute la durée de vie
     du processus (aucun fichier créé, et deux processus ne peuvent pas rafraîchir la même session).
@@ -465,8 +469,17 @@ non AEAD (note 03 § 2).
   **une signature non valide rejette la clé** (jeton peut-être planté par le serveur) ; clé
   héritée sans jeton : mot de passe de clés ; jeton sans signature (clé d'organisation) : refusé.
 - Adresses triées par `Order` (comme go-proton-api) ; adresse primaire = première **activée** ;
-  sa clé de signature = sa **première clé active**, et seulement si celle-ci est déverrouillée
-  (jamais de repli sur une autre clé).
+  sa clé de signature = sa **première clé active marquée `Primary`** (champ lu comme le fait
+  go-proton-api, ticket 027), sinon sa première clé active, et seulement si celle-ci est
+  déverrouillée (jamais de repli sur une autre clé). Même règle que la clé utilisateur primaire.
+- **Vérification** (ticket 027) : chaque adresse garde aussi la **partie publique de toutes ses
+  clés** (`UnlockedAddress::verification_keys`), inactives et verrouillées comprises, lue sans
+  phrase secrète : un fichier signé avant une réinitialisation du mot de passe (ancienne clé
+  désormais inactive, son jeton chiffré pour une clé utilisateur inactive elle aussi) se vérifie
+  et se télécharge, comme le client web vérifie avec toutes les clés d'une adresse du compte.
+  Écartées : une clé dont la partie publique est illisible (une signature d'elle seule reste
+  `NoKey`, signalée), et une clé active dont la signature du jeton est fausse (peut-être
+  plantée). Déchiffrer et signer restent réservés aux clés actives déverrouillées.
 - Pas encore lus : les `Flags` des clés d'adresse (compromise, obsolète).
 
 ### 4.5 Drive
@@ -493,8 +506,15 @@ Calqué sur le SDK (notes 02, 03, 10) :
   annonce une suite sans `AnchorID`, un ID listé absent de son lot (« supprimé entre-temps »), un
   nœud dont le parent a changé entre les deux appels, un type ou un état de lien inconnu font
   échouer tout le listing (l'appelant réessaie), plutôt que de rendre une liste dont un manque se
-  lirait comme une suppression. Les brouillons (fichier sans révision active) sont rendus avec
-  `NodeState::Draft`. Les clés de vérification ne viennent que des adresses du compte : un nœud
+  lirait comme une suppression. Les brouillons sont rendus avec `NodeState::Draft`. **Une seule
+  lecture du type et de l'état** d'un lien (`classify_link`, ticket 027), faite sur chaque
+  relecture, par le listing comme par chaque écriture qui relit un nœud (suppression d'un
+  brouillon, relecture d'une validation perdue, téléchargement, nouvelle révision, garde du bac à
+  sable) : brouillon = fichier **sans révision active, quel que soit son `State`** (règle du SDK
+  JS) ou nœud en `State` 0 (règle du SDK C#) ; un fichier en `State` 0 **avec** une révision
+  active, seul cas où les deux SDK divergeraient, est refusé (`DraftWithRevision`) plutôt que
+  pris pour un brouillon, que seule une suppression définitive suit. Les clés de vérification
+  ne viennent que des adresses du compte : un nœud
   écrit par un collaborateur dans un dossier partagé a une signature « inconnue » (`NoKey`),
   signalée, non bloquante (récupérer ses clés publiques par `core/v4/keys/all` le jour où ce cas
   compte).
@@ -737,7 +757,8 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
 - Tables posées : `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
   `intent_local`, `intent_remote`), `audit` au ticket 013, `retry` au ticket 014, `remote_dirty`
   et `folder_scan` au ticket 015 (`SCHEMA_VERSION` = 4), `exclusion` au ticket 019
-  (`SCHEMA_VERSION` = 6, § 6.5).
+  (`SCHEMA_VERSION` = 6, § 6.5) ; au ticket 027, `synced.remote_binding` (`bound`/`vacant`) et
+  la ligne de dossier sans identité locale (dossier vacant, § 6.2) (`SCHEMA_VERSION` = 7).
 - `remote_dirty` (ticket 015) : `link_id`, `reason` (`verify` < `deleted` < `enumerated` <
   `created` < `updated` : deux marques se fondent dans la plus forte), `first_seen_at` (la
   patience de 15 min compte d'ici), `not_before` (relance et recul, qu'une nouvelle marque avance),
@@ -765,7 +786,7 @@ Posé au ticket 012 (`crates/pdrive/src/state.rs`) :
 | Table | Contenu |
 | --- | --- |
 | `settings` | racine locale (chemin, `dev`, `ino`, identifiant du marqueur `.pdrive/root-id`), dossier distant synchronisé (`volume_id`, `share_id`, `root_link_id`, chemin d'affichage), nom d'hôte. (Le `ClientUID` de ce poste vit avec la session, § 4.2 : les commandes de diagnostic, sans base d'état, en ont besoin aussi.) |
-| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). L'identité locale est unique entre dossiers, et un dossier ne partage la sienne avec aucun fichier ; deux fichiers peuvent la partager (les liens d'un fichier à liens multiples, synchronisés par chemin, une ligne chacun : ticket 011) — pas d'index `UNIQUE` sur `(dev, ino)`. |
+| `synced` | **Dernier état synchronisé**, un nœud par ligne : `id`, `parent_id`, `name` (octets, UTF-8 valide), `kind` (fichier/dossier), identité locale (`dev`, `ino`), `link_id` (unique), et pour un fichier : `size`, `mtime` local (secondes et nanosecondes), `sha1` du clair, `revision_id` distant — ou, à la place de l'identité et de la signature locales, l'état **« mis de côté »** (`SetAside`, ticket 010) : pdrive a renommé la version locale en copie de conflit, la place est vide de son fait, ce n'est jamais une suppression de l'utilisateur (depuis le ticket 027, aussi un fichier qu'un dossier en cours de restauration va remettre) ; un dossier peut de même perdre son identité locale (**dossier vacant**), et toute ligne porte `remote_binding` (`bound`, ou `vacant` : supprimé à distance, pdrive l'y remet), § 6.2. Contrainte `UNIQUE(parent_id, name)`, tenue après **chaque** action (§ 6.3, ordre). L'identité locale est unique entre dossiers, et un dossier ne partage la sienne avec aucun fichier ; deux fichiers peuvent la partager (les liens d'un fichier à liens multiples, synchronisés par chemin, une ligne chacun : ticket 011) — pas d'index `UNIQUE` sur `(dev, ino)`. |
 | `remote_node` | **Miroir distant** du périmètre (note 10 § 10.2) : `link_id`, `parent_link_id`, `kind`, `presence` (`active` ; `pending` : sous un dossier qui a reçu un verdict, pas encore relu — ni présent ni parti, le moteur le gèle ; ou le verdict qui l'en a sorti : `trashed`, `left_scope`, `confirmed_absent` — la preuve `RemoteGone` du moteur, gardée tant qu'une ligne `synced` nomme le nœud), `name` (le nom déchiffré tel quel, même inapplicable ; `NULL` = indéchiffrable), pour un dossier `listing` (`complete`/`unknown` + raison ; un dossier qui vient d'apparaître est `unknown` tant que ses enfants n'ont pas été listés), pour un fichier `revision_id`, `previous_revision_id`, `size`, `sha1` (absents sans xattr), `seen_generation`. Aucun chemin stocké. Les types (`MirrorNode`…) sont ceux du moteur (`remote_decision`). `state::remote_observation(racine, miroir)` en fait l'observation du moteur (fonction pure). |
 | `volume_state` | curseur d'événements (`NULL` avant l'amorçage), mode (`Bootstrap`/`Steady`/`Resync`, le `RemoteMode` du moteur ; un arrêt est un état du démon, pas du miroir), génération, `renewed_at` (heure Unix où le dernier amorçage ou renouvellement a posé le curseur : plancher des relectures, § 7.2 ; schéma 5, ticket 017). |
 | `remote_dirty`, `folder_scan` | nœuds distants à relire par ID et dossiers à examiner (note 10 § 10.2, ticket 015), écrits dans la même transaction que ce qui les a marqués (curseur compris). |
@@ -881,6 +902,37 @@ Mis en œuvre au ticket 010 (`crates/engine/src/delta.rs`), avec en plus :
 - nom local non UTF-8, nom distant inapplicable, indéchiffrable, parent distant inconnu (orphelin),
   inode réutilisé par un autre type : `Unknown` avec sa cause, gelé et signalé.
 
+Revu au ticket 027 (défauts E1, E2, E5 de la revue du ticket 025) :
+
+- **Place vacante du fait de pdrive, des deux côtés.** La ligne d'un fichier « mis de côté »
+  (`LocalFileBinding::SetAside`) disait déjà qu'une absence locale était l'œuvre de pdrive. Il en
+  existe maintenant l'équivalent pour un dossier (`LocalFolderBinding::Vacant` : la ligne perd son
+  identité locale) et pour le côté distant (`RemoteBinding::Vacant`, colonne `remote_binding`) :
+  le nœud a été supprimé de ce côté et pdrive est en train de l'y remettre. Le delta d'une telle
+  ligne absente est `Delta::Vacant` (côté distant : seulement avec le verdict de suppression du
+  miroir), jamais une suppression ; la réconciliation remet le nœud (cause `Vacant`, ou le
+  déplacement ou l'édition de l'autre côté s'il y en a un, qui garde alors son héritage). Une
+  ligne marquée retrouvée des deux côtés est réécrite par une adoption, qui efface la marque.
+  Qui marque : l'exécuteur, dans la transaction de l'intention d'une **création de dossier qui
+  restaure** (`CreateLocalFolder`/`CreateRemoteFolder`, champ `vacates`, § 9) — la ligne du
+  dossier lui-même, et, quand il revient parce qu'il a été déplacé (ou avec un dossier qui l'a
+  été), celles de tous les nœuds synchronisés en dessous qui ne sont pas de ce côté. Avant, ces
+  enfants n'héritaient de la restauration (`Inherited`) que tant que le parent était restauré
+  dans le même plan : une exécution arrêtée après la réécriture de la ligne du parent (échec d'un
+  transfert, arrêt, crash) les voyait supprimés d'un côté et inchangés de l'autre, et les mettait
+  à la corbeille au lieu de les remettre.
+- **Appariement par la place des dossiers** (étapes 3b et 4) : être deux dossiers ne prouve rien
+  (l'utilisateur a pu en créer un à cet endroit) ; un dossier n'est reconnu à sa place que si sa
+  ligne est marquée vacante de ce côté, c'est-à-dire si pdrive était en train de l'y créer. Les
+  fichiers gardent la preuve du SHA-1.
+- **Dossier illisible** : tant qu'un dossier local est illisible (`Unknown`), aucune absence locale
+  ne prouve une suppression (`UnknownCause::AbsentWhileAFolderIsUnreadable`, signalé
+  `AbsentWhileAFolderIsUnreadable`) : un fichier déplacé dans ce dossier aurait été mis à la
+  corbeille de Proton. Coût assumé : un dossier durablement illisible gèle les suppressions
+  locales (et les restaurations de ce qui a disparu) jusqu'à ce qu'il redevienne lisible. La
+  variante plus fine (garder la preuve tant que chaque dossier illisible a son mtime enregistré)
+  demanderait les mtimes des dossiers dans le scan et dans `synced` : non faite.
+
 ### 6.3 Réconciliation
 
 Fonction pure `reconcile(synced, local, remote, label) -> Plan` (ticket 010 ; `label` = nom de
@@ -949,7 +1001,9 @@ Règles générales (inspirées du moteur Windows et de Dropbox, note 07 § 5 et
   `RenameLocalToConflictCopy` (avec, pour un conflit d'édition, la ligne qui passe en « mis de
   côté »), `ReportUnsyncable`. Une création écrit une ligne neuve (`RowRef::New`) ou réécrit celle
   du nœud restauré (`RowRef::Existing`) ; un parent créé plus tôt dans le plan est désigné par
-  l'action qui le crée (`CreatedBy`). Un déplacement n'écrit la place dans la ligne que quand les
+  l'action qui le crée (`CreatedBy`). La création d'un dossier restauré porte `vacates`, les
+  lignes que l'exécuteur marque vacantes de ce côté avec son intention (ticket 027, § 6.2).
+  Un déplacement n'écrit la place dans la ligne que quand les
   deux côtés y sont (`Completion::Records`) ; quand l'autre côté bouge plus loin dans le plan,
   rien (`RecordsNothing`) : un échec entre les deux replanifie depuis la vérité.
 - **Contrainte d'unicité des lignes** : aucune action ne donne à une ligne une place qu'une autre
@@ -1113,7 +1167,9 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   absent et inconnu → relu pendant 15 min (30 s, puis doublé) si un événement l'annonçait, sinon
   rien ; brouillon → même patience ; corbeille, sous un dossier à la corbeille ou hors périmètre
   et connu → `Gone(Trashed | LeftScope)` ; dans le périmètre et nouveau ou revenu d'un verdict →
-  `Upsert` (dossier : contenu `Unknown` jusqu'à son examen `Deep`) ; connu et différent →
+  `Upsert` (dossier : contenu `Unknown` jusqu'à son examen `Deep` ; de même un fichier connu
+  relu comme un dossier, ticket 027 — Proton n'est pas censé changer le type d'un lien, mais un
+  dossier dont personne n'a listé les enfants n'est jamais `Complete`) ; connu et différent →
   `Upsert` (révision précédente gardée), sauf la révision d'avant relue (lecture périmée, S9 :
   relu pendant la patience) ; identique → `Seen` (l'écho, S8 ; un dossier mis à jour par un
   événement est examiné `Shallow`). Un nom indéchiffrable entre dans le miroir comme tel : le
@@ -1139,6 +1195,12 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   création qui attendait le nom libéré).
 - Tant que le mode distant n'est pas `Steady` (amorçage, `Refresh`), aucune suppression locale n'est
   exécutée.
+- **Garage d'une corbeille retenue** (ticket 027, revue E3) : un nœud à mettre à la corbeille qui
+  occupe une place voulue est d'abord garé sous `.pdrive-swap-N-…` (§ 6.3, interblocages), et sa
+  corbeille dépend de ce déplacement. Quand la corbeille est retenue (suppressions en masse,
+  miroir pas `Steady`), le garage l'est aussi, avec la même cause : sinon le dossier de
+  l'utilisateur restait caché sous un nom de garage tant que la suppression attendait. Ce qui
+  attendait la place libérée par le garage est retenu par `DependsOnHeld`.
 - Mise en œuvre : `crates/engine/src/guards.rs` — `check_roots` (racine locale : présence, inode,
   marqueur, vidée alors que `synced` ne l'est pas ; dossier distant : volume, lien, corbeille,
   sortie de « Mes fichiers ») et `hold_deletions(plan, synced, mode, autorisation)`, qui rend le
@@ -1190,6 +1252,19 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   déduire une opération) ; la vérité est le rescan du dossier concerné. Si la limite
   `max_user_watches` est atteinte : scans périodiques (toutes les 5 min) et avertissement dans
   `status`.
+- **Dossier refusé** (ticket 027, revue B6) : un `add_watch` refusé pour une autre raison que la
+  limite (`EACCES` d'un dossier illisible, `ENOMEM`…) n'est plus tu. Le dossier est retenu
+  (`Watches::unwatched`, avec l'erreur) et la couverture publiée devient
+  `FoldersUnwatched { folders, first, reason }` (exécution complète toutes les 5 min comme pour la
+  limite, avertissement au journal) ; un dossier disparu ou qui n'est plus un dossier (`ENOENT`,
+  `ENOTDIR`, `ELOOP`) n'a rien à surveiller et n'est pas retenu. Les dossiers retenus sont
+  réessayés **toutes les minutes** par le fil inotify (un `chmod +r` ne produit aucun événement
+  pour qui ne surveille pas le dossier) : surveillé enfin, le dossier et ce qu'il contient sont
+  rapportés comme changés (ils ont pu changer sans être vus) et la couverture redevient
+  `Complete`. Retenu plutôt que « réessayer au prochain scan du dossier » : le scan appartient
+  au fil de contrôle, la surveillance au fil inotify, et un essai par minute de quelques
+  `inotify_add_watch` ne coûte rien. Un déplacement, un débordement ou la racine revenue
+  resurveillent tout l'arbre et recalculent la liste.
 - Posé au ticket 017 (`crates/pdrive/src/local/watch.rs`) : un fil dédié (le noyau est vidé même
   quand le fil de contrôle transfère), `rustix::fs::inotify` non bloquant et `poll(2)` à 1 s.
   Surveillances `DONT_FOLLOW | ONLYDIR`, jamais à travers un lien ni un autre système de fichiers,
@@ -1245,7 +1320,10 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   celui du descripteur ouvert (`open_source`). La lecture déchirée est détectée **avant** la
   validation : à la fin du contenu, `DiskSource` refait `statx` sur le même descripteur (identité,
   taille, `mtime`, `ctime`) ; un écart fait échouer la lecture, l'envoi est abandonné sans
-  validation (`SourceChanged` → replanifier).
+  validation (`SourceChanged` → replanifier). Ticket 027 (revue B9) : cette erreur porte un type
+  à elle (`local::fs::TornRead`, dans l'`io::Error`), et seule elle (avec un fichier plus long
+  qu'annoncé) vaut `SourceChanged` ; une vraie erreur de lecture (`EIO`…) est un échec de
+  l'action (table `retry`), et non plus trois replanifications suivies de « it kept changing ».
 - Ignorés : `.pdrive/` à la racine (marqueur et fichiers temporaires), et c'est tout. Pas de liste
   d'ignorés heuristique (`*.tmp`…) : un vrai fichier ne doit jamais être exclu en silence (B95) ; la
   stabilité suffit pour les fichiers en cours d'écriture.
@@ -1308,7 +1386,12 @@ réponse) se résout par fusion création/création (§ 6.3) : adoption, pas de 
 le parent n'est pas encore déverrouillé fait remonter sa chaîne de parents **en clair** jusqu'à un
 dossier connu : s'il atteint la racine synchronisée, la chaîne est déchiffrée vers le bas ; sinon
 (nœud ailleurs sur le volume) rien n'est déchiffré, seuls sa place et son état servent. Une écriture
-sur un nœud que ce processus n'a pas encore lu le relit et le déchiffre à la demande.
+sur un nœud que ce processus n'a pas encore lu le relit et le déchiffre à la demande. La chaîne est
+lue par tranches de 64 parents jusqu'à son bout (dossier connu, sommet du volume, ou dossier déjà
+vu : une boucle s'arrête), au plus 64 tranches (4 096 dossiers) ; coupée après 64, un nœud plus
+profond se lisait comme ailleurs sur le volume, à chaque appel (ticket 027, revue B8). Limite
+connue : l'ascendance du moteur (`remote_decision::MAX_DEPTH`, 64) ne place pas encore un nœud plus
+profond que 64 dossiers sous la racine synchronisée (il reste « en cours de vérification »).
 
 **Limites connues** : la vérification périodique facultative de la note (§ 10.6) n'est pas faite ;
 la garde d'identité du volume au démarrage est celle de la racine (§ 6.7), sans état `Stopped`
@@ -1347,9 +1430,9 @@ suivant replanifie avec l'état réel.
   jamais écrasé : conflit).
 - Nouvelle version d'un fichier existant : `renameat2(RENAME_EXCHANGE)` entre le temporaire et la
   cible, puis contrôle de **l'ancien contenu sorti** : s'il correspond à `synced` (identité, taille,
-  `mtime_ns`), il est supprimé (cette version existe dans l'historique des révisions de Proton) ;
-  sinon (édition locale arrivée pendant le téléchargement), il est placé en copie de conflit. La
-  fenêtre « vérification puis remplacement » est ainsi fermée.
+  `mtime_ns`, **et SHA-1**, ticket 027), il est supprimé (cette version existe dans l'historique
+  des révisions de Proton) ; sinon (édition locale arrivée pendant le téléchargement), il est placé
+  en copie de conflit. La fenêtre « vérification puis remplacement » est ainsi fermée.
 - `fsync` du dossier après chaque renommage. Les copies de conflit sont créées avec `O_EXCL` /
   `RENAME_NOREPLACE`.
 - Posé au ticket 013 : le port `LocalFs` (`crates/pdrive/src/local/mod.rs`), son implémentation
@@ -1371,12 +1454,44 @@ suivant replanifie avec l'état réel.
     `swap-<16 hex>-<nom>` (`fsync`), puis échangé avec la cible (`RENAME_EXCHANGE`) : après un
     crash, un `swap-` est toujours une version sortie (ou un téléchargement vérifié) et part à la
     corbeille, un `part-` toujours un téléchargement et est supprimé. Ce qui est sorti est
-    comparé à l'attendu (fichier régulier, identité, taille, `mtime` à la nanoseconde) : égal →
-    supprimé (version présente dans l'historique Proton) ; différent (édition en place, ou
-    enregistrement atomique d'un éditeur = nouvel inode) → renommé en copie de conflit à côté
-    (`conflict_copy_name` avec l'étiquette fournie, noms du dossier relus, `RENAME_NOREPLACE`,
-    nom suivant si pris) ; à défaut, corbeille XDG ; à défaut, laissé dans `.pdrive/tmp/` pour le
-    nettoyage du démarrage. Le résultat (`PreviousVersion`) dit lequel, pour la ligne `audit`.
+    comparé à l'attendu (`SyncedVersion` : fichier régulier, identité, taille, `mtime` à la
+    nanoseconde, **puis SHA-1 du contenu**) : égal → supprimé (version présente dans l'historique
+    Proton) ; différent (édition en place, ou enregistrement atomique d'un éditeur = nouvel inode)
+    → renommé en copie de conflit à côté (`conflict_copy_name` avec l'étiquette fournie, noms du
+    dossier relus, `RENAME_NOREPLACE`, nom suivant si pris) ; à défaut, corbeille XDG ; à
+    défaut, laissé dans `.pdrive/tmp/` pour le nettoyage du démarrage. Le résultat
+    (`PreviousVersion`) dit lequel, pour la ligne `audit`.
+  - **Le contenu prouve seul l'absence d'édition** (ticket 027 ; décision prise pour Louis, dont
+    la priorité est de ne jamais perdre de données, contre le coût d'un hachage à chaque
+    remplacement). Une édition qui garde la taille et remet le `mtime` d'origine (`cp -p`,
+    `touch -r`, une application qui restaure ses dates) a la signature de `synced` : sur la seule
+    signature, elle était supprimée définitivement. Avant l'`unlink`, la version sortie est donc
+    relue et hachée (`hash_file` du scan : même descripteur, inchangée avant et après la lecture,
+    octets lus = taille) et son SHA-1 comparé à celui de la ligne `synced` du nœud (l'exécuteur le
+    lit dans `rows` ; le moteur ne planifie ce remplacement que si le contenu local est celui de
+    la ligne). Différent, illisible, changé pendant la lecture, ligne sans hachage, ou version
+    qu'on ne peut même pas examiner (`statx` raté) : **gardée comme une version éditée** (copie de
+    conflit). Coût : une lecture du fichier remplacé, à chaque nouvelle révision téléchargée.
+  - **Passé le renommage, jamais d'erreur** (ticket 027, revues B2, B4, B11). Une fois l'échange
+    (`replace`) ou la publication (`publish_new`, `PartFile::publish` de `pdrive get`) faits,
+    l'effet a eu lieu : un `fsync` raté devient `Durability::Unconfirmed { reason }` dans la
+    valeur rendue (`Replaced`, `Published`), signalé à l'utilisateur
+    (`Problem::NotDurable` : « written, but the disk did not confirm it… », avertissement de
+    `pdrive get`), la ligne `synced` est écrite comme pour un succès. Avant, l'erreur faisait
+    réessayer l'action alors que le téléchargement était en place, laissait la version sortie
+    dans `swap-*` sans le dire, et un `pdrive get` relancé se voyait refuser « target exists ».
+  - Une version sortie **inchangée** dont la suppression échoue est
+    `PreviousVersion::UnchangedLeftInTemporaries` (« the version it replaced, the same as the
+    previous version in Proton Drive, could not be removed… »), et non plus le message d'une
+    version éditée (revue B5).
+  - Un téléchargement qui n'a pas été échangé (échange raté, `fsync` raté juste avant) est déjà
+    nommé `swap-` : il est supprimé, et si la suppression échoue il reprend un nom `part-` ;
+    laissé en `swap-`, le nettoyage du démarrage l'aurait pris pour une version de l'utilisateur
+    et envoyé à la corbeille XDG.
+  - Pour les tests seulement, une couture (`local::DiskStep`, `injected_failure`, compilée à vide
+    hors `cfg(test)`) fait échouer après coup le `fsync`, le `statx` de la version sortie,
+    l'échange ou la suppression d'un temporaire, ce qu'un disque sain ne sait pas faire à la
+    demande ; `MemoryFs::unconfirm_next_rename` fait de même pour l'orchestrateur.
   - Le dossier mis à la corbeille est revérifié **contenu compris** : `TrashExpectation::for_action`
     (pur) fait, depuis l'observation du plan, l'instantané du sous-arbre (chemins relatifs,
     identités, signatures des fichiers) ; il est refusé (`None`, donc pas de corbeille) si le
@@ -1391,7 +1506,8 @@ suivant replanifie avec l'état réel.
     fichier remplacé pendant ces microsecondes serait déplacé à sa place : rien n'est perdu, le
     scan suivant le voit) ; une application qui garde le fichier ouvert et y écrit **après**
     l'échange écrit dans la version sortie, supprimée si elle était encore conforme à l'attendu
-    au moment du contrôle (comme tout remplacement par renommage) ; le `mtime` d'un fichier
+    (signature et contenu) au moment du contrôle (comme tout remplacement par renommage) ; le
+  `mtime` d'un fichier
     téléchargé est l'heure de son écriture, pas celle de Proton (non demandé).
 - Envoi : lecture en flux depuis un descripteur ouvert ; SHA-1 calculé pendant la lecture ; contrôle
   de stabilité après (§ 7.1).
@@ -1459,7 +1575,8 @@ enregistré converge sans doublon ni perte :
 | création d'un dossier distant et (3) | création/création de même nom → fusion |
 | `RENAME_EXCHANGE` et (3) | contenu local = révision distante → adoption ; l'ancien contenu sorti → corbeille XDG |
 | mise à la corbeille et (3) | relecture par ID : `Trashed` → la ligne est oubliée |
-| restauration (nœud retéléchargé ou renvoyé du côté qui l'avait supprimé) et (3) | retrouvé par l'appariement à la place et avec le contenu de l'autre côté (§ 6.2) → adoption |
+| restauration (nœud retéléchargé ou renvoyé du côté qui l'avait supprimé) et (3) | retrouvé par l'appariement à la place et avec le contenu de l'autre côté (§ 6.2) → adoption ; un dossier, seulement si sa ligne est marquée vacante de ce côté (ce que l'intention de sa création écrit, ticket 027) |
+| création d'un dossier qui restaure et la restauration de ce qu'il contenait | les lignes de ce qu'il contenait ont été marquées vacantes de ce côté avec l'intention de sa création (ticket 027) : elles sont remises, jamais mises à la corbeille de l'autre côté |
 | déplacement et (3) | les deux côtés à la même place → adoption |
 | renommage en copie de conflit et (3) | **à fermer par l'exécuteur** : sans la ligne « mise de côté », le moteur voit la copie comme le fichier déplacé et édité, et fait une copie de la copie (rien n'est perdu, mais le nom est laid). À la reprise, une intention de renommage en copie dont la cible existe avec l'identité attendue enregistre la mise de côté avant toute réconciliation (ticket 014). |
 | envoi partiel | brouillon resté côté serveur : supprimé au prochain envoi (même `ClientUID`) |
@@ -1545,7 +1662,10 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   `Recovery` sert jusqu'à la première exécution qui aboutit.
 - **Ordonnancement**, pur (`daemon/schedule.rs`, temps monotone écoulé depuis le démarrage, hasard
   en paramètre) : exécution au démarrage ; après un changement local, quand le dossier est calme
-  depuis 2 s, ou 10 s après le premier changement ; sondage toutes les 30 s ±20 % (note 10 § 10.7),
+  depuis 2 s, ou 10 s après le premier changement ; un fichier retenu « en cours d'écriture » au
+  début d'une exécution est repris à la fin de celle-ci si elle a duré plus que son délai de
+  calme (ticket 027 : sur une machine chargée, il n'était plus jamais envoyé) ; sondage toutes
+  les 30 s ±20 % (note 10 § 10.7),
   exécution si la page a des événements ; exécution de suite à l'échéance de ce qu'une exécution a
   laissé (marques distantes `remote_dirty.due_at`, échecs `retry.next_attempt_at`, jamais moins
   de 2 s : pas d'emballement), 10 s après un dossier qui « ne cessait de changer » pendant le scan ;
@@ -1577,7 +1697,11 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   comparée au lien enregistré (≈ 10 requêtes, une fois par connexion). `SignedOut` (session
   expirée, révoquée, absente, mot de passe de clés refusé) → `Needs attention`, attente que le
   fichier de session ou l'élément du trousseau change (relu toutes les minutes, verrou de session
-  relâché entre-temps pour que `pdrive login` puisse écrire ; ticket 020), jamais de
+  relâché entre-temps pour que `pdrive login` puisse écrire ; ticket 020 ; le démon le tient
+  encore le temps de relire le trousseau, jusqu'à 10 s : `pdrive login` attend donc le verrou
+  jusqu'à 15 s, `LockWait::UpTo(LOGIN_LOCK_PATIENCE)`, au lieu de conseiller d'arrêter un démon
+  qui attend justement ce login, ticket 027, revue A6 ; les autres commandes et le démon ne
+  l'attendent pas, `LockWait::No`), jamais de
   rafraîchissement en boucle ; trousseau verrouillé, injoignable ou session tenue par un autre
   processus → `Needs attention`, nouvel essai une minute plus tard ;
   réseau → `Offline`, refus → `Error`, nouvel essai avec le même recul ; dossier local absent, racine changée ou

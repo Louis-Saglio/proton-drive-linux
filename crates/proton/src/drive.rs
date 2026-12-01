@@ -654,7 +654,8 @@ fn present(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.is_empty())
 }
 
-/// Public keys of one of the account's own addresses. Another person's address (a collaborator
+/// Public keys of one of the account's own addresses, its former (inactive) keys included: what
+/// they signed before a password reset still verifies. Another person's address (a collaborator
 /// writing in a shared folder) gives none: the signature is then reported as `NoKey`.
 fn own_public_keys<'a>(account: &'a AccountKeys, email: Option<&str>) -> Vec<&'a PublicKey> {
     let Some(email) = email else {
@@ -664,7 +665,7 @@ fn own_public_keys<'a>(account: &'a AccountKeys, email: Option<&str>) -> Vec<&'a
         .addresses()
         .iter()
         .filter(|address| address.email().as_str().eq_ignore_ascii_case(email))
-        .flat_map(|address| address.keys().iter().map(|key| key.key().public_key()))
+        .flat_map(crate::account::UnlockedAddress::verification_keys)
         .collect()
 }
 
@@ -692,14 +693,61 @@ fn decode_node(
     Ok(listed)
 }
 
-/// A link whose shape contradicts the API's own rules: the response is not trusted.
+/// A link whose kind or state, as sent in clear, contradicts the API's own rules: the response
+/// is not trusted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum UnexpectedLink {
+pub enum ClassifyLinkError {
     #[error("node {link_id} has type {kind}, which pdrive does not know (or no details for it)")]
     Kind { link_id: LinkId, kind: i64 },
     #[error("node {link_id} is in state {state}, which pdrive does not know")]
     State { link_id: LinkId, state: i64 },
+    #[error("node {link_id} is a draft (state 0) and yet has an active revision")]
+    DraftWithRevision { link_id: LinkId },
 }
+
+/// Kind and state of a link as the server sends them in clear: the one reading of them, by the
+/// listing as by every write that checks a node first (the deletion of a draft above all).
+///
+/// A draft is an upload not committed yet: a file without an active revision, whatever its
+/// `State` says (the JS SDK's rule, `nodes/apiService.ts:787-791`), and any node in `State` 0
+/// (the C# SDK's, `DtoToMetadataConverter.cs:87-97`). The two SDKs agree on every sound link;
+/// where they would not, a file in `State` 0 with an active revision, the link is refused
+/// rather than called a draft, which only a deletion for good follows.
+fn classify_link(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), ClassifyLinkError> {
+    let link_id = || raw.link.link_id.clone();
+    let kind = match (raw.link.kind, &raw.folder, &raw.file) {
+        (1, Some(_), _) => NodeKind::Folder,
+        (2, _, Some(_)) => NodeKind::File,
+        (kind, ..) => {
+            return Err(ClassifyLinkError::Kind {
+                link_id: link_id(),
+                kind,
+            });
+        }
+    };
+    let committed = raw
+        .file
+        .as_ref()
+        .and_then(|file| file.active_revision.as_ref())
+        .is_some();
+    match (kind, raw.link.state, committed) {
+        (NodeKind::File, 0, true) => {
+            Err(ClassifyLinkError::DraftWithRevision { link_id: link_id() })
+        }
+        (NodeKind::File, 0..=2, false) | (NodeKind::Folder, 0, _) => Ok((kind, NodeState::Draft)),
+        (_, 1, _) => Ok((kind, NodeState::Active)),
+        (_, 2, _) => Ok((kind, NodeState::Trashed)),
+        (_, state, _) => Err(ClassifyLinkError::State {
+            link_id: link_id(),
+            state,
+        }),
+    }
+}
+
+/// A link whose shape contradicts the API's own rules: the response is not trusted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(transparent)]
+pub struct UnexpectedLink(#[from] ClassifyLinkError);
 
 /// [`decode_node`], and for a file whose key unlocked, that key: what opens its content. Kept
 /// only by the download, which decodes the file afresh just before reading it.
@@ -709,34 +757,11 @@ fn decode_node_keeping_file_key(
     account: &AccountKeys,
     now: ServerTime,
 ) -> Result<(ListedNode, Option<UnlockedPrivateKey>), UnexpectedLink> {
+    let (kind, state) = classify_link(&raw)?;
     let RawLinkDetails { link, folder, file } = raw;
-    let (kind, folder, revision) = match (link.kind, folder, file) {
-        (1, Some(folder), _) => (NodeKind::Folder, Some(folder), None),
-        (2, _, Some(file)) => (NodeKind::File, None, file.active_revision),
-        (kind, ..) => {
-            return Err(UnexpectedLink::Kind {
-                link_id: link.link_id,
-                kind,
-            });
-        }
-    };
-    let state = match link.state {
-        0 => NodeState::Draft,
-        1 => NodeState::Active,
-        2 => NodeState::Trashed,
-        state => {
-            return Err(UnexpectedLink::State {
-                link_id: link.link_id,
-                state,
-            });
-        }
-    };
-    // A file without an active revision is a draft whatever its state says
-    // (`nodes/apiService.ts:782-786`).
-    let state = if kind == NodeKind::File && revision.is_none() {
-        NodeState::Draft
-    } else {
-        state
+    let (folder, revision) = match kind {
+        NodeKind::Folder => (folder, None),
+        NodeKind::File => (None, file.and_then(|file| file.active_revision)),
     };
     let signature_email = present(link.signature_email);
     let name_signature_email = present(link.name_signature_email);
@@ -1521,7 +1546,7 @@ pub enum ReadLinkStatesError {
     #[error(transparent)]
     Read(ReadLinksError),
     #[error(transparent)]
-    Link(ClearStateError),
+    Link(ClassifyLinkError),
 }
 
 /// [`LinkState`] of each of `ids`, by batches of [`MAX_LINKS_PER_BATCH`]; a node the server
@@ -1535,7 +1560,7 @@ pub fn read_link_states(
     let raw = read_links(client, &my_files.volume, ids).map_err(ReadLinkStatesError::Read)?;
     raw.into_iter()
         .map(|(link_id, raw)| {
-            let (_, state) = clear_state(&raw).map_err(ReadLinkStatesError::Link)?;
+            let (_, state) = classify_link(&raw).map_err(ReadLinkStatesError::Link)?;
             Ok((
                 link_id,
                 LinkState {
@@ -1545,47 +1570,6 @@ pub fn read_link_states(
             ))
         })
         .collect()
-}
-
-/// A link whose kind or state, as sent in clear, contradicts the API's own rules.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ClearStateError {
-    #[error("node {link_id} has type {kind}, which pdrive does not know (or no details for it)")]
-    Kind { link_id: LinkId, kind: i64 },
-    #[error("node {link_id} is in state {state}, which pdrive does not know")]
-    State { link_id: LinkId, state: i64 },
-}
-
-/// Kind and state of a link as the server sends them in clear, with the rule of the listing:
-/// a file without an active revision is a draft whatever its state says.
-fn clear_state(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), ClearStateError> {
-    let kind = match (raw.link.kind, &raw.folder, &raw.file) {
-        (1, Some(_), _) => NodeKind::Folder,
-        (2, _, Some(_)) => NodeKind::File,
-        (kind, ..) => {
-            return Err(ClearStateError::Kind {
-                link_id: raw.link.link_id.clone(),
-                kind,
-            });
-        }
-    };
-    let has_revision = raw
-        .file
-        .as_ref()
-        .is_some_and(|file| file.active_revision.is_some());
-    let state = match raw.link.state {
-        _ if kind == NodeKind::File && !has_revision => NodeState::Draft,
-        0 => NodeState::Draft,
-        1 => NodeState::Active,
-        2 => NodeState::Trashed,
-        state => {
-            return Err(ClearStateError::State {
-                link_id: raw.link.link_id.clone(),
-                state,
-            });
-        }
-    };
-    Ok((kind, state))
 }
 
 /// What the server sends in clear about a node whose parent's key was not at hand: where it is
@@ -1616,7 +1600,7 @@ pub enum ReadNodesError {
     #[error("Proton's clock is unknown (no readable Date header): signatures cannot be checked")]
     NoServerTime,
     #[error(transparent)]
-    State(ClearStateError),
+    State(ClassifyLinkError),
     #[error(transparent)]
     Link(DecodeNodeError),
 }
@@ -1639,7 +1623,7 @@ pub fn read_nodes<'k>(
         .ok_or(ReadNodesError::NoServerTime)?;
     raw.into_iter()
         .map(|(link_id, raw)| {
-            let (kind, state) = clear_state(&raw).map_err(ReadNodesError::State)?;
+            let (kind, state) = classify_link(&raw).map_err(ReadNodesError::State)?;
             let read = match raw.link.parent_link_id.as_ref().and_then(parent_folder) {
                 Some(folder) => NodeRead::Decoded(Box::new(
                     decode_node(raw, &folder.key, account, now).map_err(ReadNodesError::Link)?,
@@ -1663,7 +1647,7 @@ fn ancestor_of(raw: &RawLinkDetails) -> Ancestor {
     Ancestor {
         link_id: raw.link.link_id.clone(),
         parent: raw.link.parent_link_id.clone(),
-        is_active_folder: raw.link.kind == 1 && raw.link.state == 1,
+        is_active_folder: classify_link(raw) == Ok((NodeKind::Folder, NodeState::Active)),
     }
 }
 
@@ -1773,25 +1757,14 @@ enum Expectation {
 }
 
 fn is_as_expected(expected: &RemoteNode, raw: &RawLinkDetails, expectation: Expectation) -> bool {
-    let kind = match raw.link.kind {
-        1 => Some(NodeKind::Folder),
-        2 => Some(NodeKind::File),
-        _ => None,
-    };
     let revision = raw
         .file
         .as_ref()
         .and_then(|file| file.active_revision.as_ref())
         .map(|revision| &revision.revision_id);
-    let state = match (raw.link.state, kind, revision) {
-        (_, Some(NodeKind::File), None) | (0, _, _) => Some(NodeState::Draft),
-        (1, _, _) => Some(NodeState::Active),
-        (2, _, _) => Some(NodeState::Trashed),
-        _ => None,
-    };
     let name_hash = present(raw.link.name_hash.clone()).map(NameHash::from_server);
-    let placed = kind == Some(expected.kind)
-        && state == Some(expected.state)
+    // A link that cannot be classified is not the node the caller saw.
+    let placed = classify_link(raw) == Ok((expected.kind, expected.state))
         && raw.link.parent_link_id == expected.parent
         && name_hash == expected.name_hash;
     match expectation {
@@ -2869,6 +2842,66 @@ mod tests {
 
     fn time(text: &str) -> Option<(i64, u32)> {
         ModificationTime::parse_rfc3339(text).map(|time| (time.unix_seconds(), time.nanoseconds()))
+    }
+
+    /// A link of `kind` in `state`; a file with an active revision or not.
+    fn raw_link(kind: i64, state: i64, committed: bool) -> RawLinkDetails {
+        let details = if kind == 1 {
+            serde_json::json!({ "Folder": {} })
+        } else if committed {
+            serde_json::json!({ "File": { "ActiveRevision": { "RevisionID": "r" } } })
+        } else {
+            serde_json::json!({ "File": { "ActiveRevision": null } })
+        };
+        let mut raw = serde_json::json!({
+            "Link": {
+                "LinkID": "l", "Type": kind, "State": state, "CreateTime": 0, "Name": "n",
+                "NodeKey": "k", "NodePassphrase": "p",
+            },
+        });
+        raw.as_object_mut()
+            .unwrap()
+            .extend(details.as_object().unwrap().clone());
+        serde_json::from_value(raw).unwrap()
+    }
+
+    /// The one reading of a link's kind and state, by the listing and every write alike.
+    #[test]
+    fn a_draft_is_a_file_without_an_active_revision_or_a_node_in_state_zero() {
+        use NodeKind::{File, Folder};
+        use NodeState::{Active, Draft, Trashed};
+        let classified = |kind, state, committed| classify_link(&raw_link(kind, state, committed));
+
+        for (state, committed, expected) in [
+            (1, true, Active),
+            (2, true, Trashed),
+            (0, false, Draft),
+            (1, false, Draft),
+            (2, false, Draft),
+        ] {
+            assert_eq!(
+                classified(2, state, committed),
+                Ok((File, expected)),
+                "{state} {committed}"
+            );
+        }
+        for (state, expected) in [(0, Draft), (1, Active), (2, Trashed)] {
+            assert_eq!(classified(1, state, false), Ok((Folder, expected)));
+        }
+        // What the two SDKs would read differently is refused, never called a draft (which
+        // only a deletion for good follows).
+        assert!(matches!(
+            classified(2, 0, true),
+            Err(ClassifyLinkError::DraftWithRevision { .. })
+        ));
+        assert!(matches!(
+            classified(2, 3, false),
+            Err(ClassifyLinkError::State { state: 3, .. })
+        ));
+        assert!(matches!(
+            classified(3, 1, false),
+            Err(ClassifyLinkError::Kind { kind: 3, .. })
+        ));
     }
 
     #[test]

@@ -22,14 +22,17 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use super::scan::{self, Facts, HashPolicy, LocalScan, Mount, ScanError};
+use super::scan::{
+    self, Facts, HASH_BUFFER_BYTES, HashPolicy, Hashed, LocalScan, Mount, ScanError,
+};
 use super::trash::{LocateTrashError, PutError, XdgTrash};
 use super::{
-    CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
-    MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
-    RESERVED_ROOT_C_NAME, RenameToConflictCopyError, ReplaceError, Replaced, SWAP_PREFIX,
-    SnapshotEntry, StuckLeftover, TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed,
-    TrashedLeftover, is_reserved, swapped_name,
+    CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, DiskStep, Durability,
+    FolderSnapshot, LocalFs, MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion,
+    PublishNewError, Published, RESERVED_ROOT_C_NAME, RenameToConflictCopyError, ReplaceError,
+    Replaced, SWAP_PREFIX, SnapshotEntry, StuckLeftover, SyncedVersion, TEMPORARY_FOLDER,
+    TrashError, TrashExpectation, Trashed, TrashedLeftover, injected_failure, is_reserved,
+    swapped_name,
 };
 
 /// Attempts at a free conflict-copy name when names keep appearing meanwhile.
@@ -51,6 +54,13 @@ impl Write for DiskTemp {
         self.file.flush()
     }
 }
+
+/// What [`DiskSource`] fails with when the file changed while it was read: the one read error
+/// that means "send it again once it is stable" (`SourceChanged`), told apart from a real I/O
+/// error by its type, which `std::io::Error` carries.
+#[derive(Debug, thiserror::Error)]
+#[error("the file changed while it was read")]
+pub struct TornRead;
 
 /// A file being read for an upload, through the descriptor that was checked.
 #[derive(Debug)]
@@ -76,7 +86,7 @@ impl Read for DiskSource {
                     && facts.changed == self.opened.changed
             });
             if !unchanged {
-                return Err(std::io::Error::other("the file changed while it was read"));
+                return Err(std::io::Error::other(TornRead));
             }
         }
         Ok(read)
@@ -354,7 +364,45 @@ impl DiskFs {
     /// The only removal of the implementation: a name in `.pdrive/tmp/`, never a folder
     /// (`unlinkat` without `AT_REMOVEDIR`).
     fn remove_temporary(&self, name: &CStr) -> Result<(), Errno> {
+        if let Some(error) = injected_failure(DiskStep::RemoveTemporary) {
+            return Err(error);
+        }
         unlinkat(&self.temporaries, name, AtFlags::empty())
+    }
+
+    /// A download that was not exchanged, still under its `swap-` name, given up. Left there,
+    /// the startup cleanup would take it for a version exchanged out and send it to the XDG
+    /// trash; if it cannot be removed, it takes a `part-` name back, which the cleanup removes.
+    fn discard_swapped_download(&self, swap: &CStr) {
+        if self.remove_temporary(swap).is_ok() {
+            return;
+        }
+        if let Ok(random) = random_hex() {
+            // Failing this too, the folder refuses every change: the leftover would reach the
+            // trash at the next start, a verified copy of a remote version, never a loss.
+            let _ = renameat_with(
+                &self.temporaries,
+                swap,
+                &self.temporaries,
+                partial_name(&random),
+                RenameFlags::NOREPLACE,
+            );
+        }
+    }
+
+    /// The `fsync` of `folder` and of `.pdrive/tmp/` after a rename between them that already
+    /// happened: a failure undoes nothing, it is only a doubt about a power cut.
+    fn flush_after_rename(&self, folder: &OwnedFd) -> Durability {
+        let flushed = match injected_failure(DiskStep::Flush) {
+            Some(error) => Err(error),
+            None => fsync(folder).and_then(|()| fsync(&self.temporaries)),
+        };
+        match flushed {
+            Ok(()) => Durability::Durable,
+            Err(error) => Durability::Unconfirmed {
+                reason: io_error(error).to_string(),
+            },
+        }
     }
 
     /// The original place of a path below the root, for the trash's `Path=`.
@@ -577,7 +625,7 @@ impl LocalFs for DiskFs {
         &mut self,
         temp: DiskTemp,
         target: &LocalPath,
-    ) -> Result<LocalFileState, PublishNewError> {
+    ) -> Result<Published, PublishNewError> {
         let io = |source: std::io::Error| PublishNewError::Io {
             path: target.clone(),
             source,
@@ -625,17 +673,18 @@ impl LocalFs for DiskFs {
                 io(error.into())
             });
         }
-        fsync(&folder)
-            .and_then(|()| fsync(&self.temporaries))
-            .map_err(|error| io(error.into()))?;
-        Ok(state)
+        // Published: from here on, never an error.
+        Ok(Published {
+            state,
+            durability: self.flush_after_rename(&folder),
+        })
     }
 
     fn replace(
         &mut self,
         temp: DiskTemp,
         target: &LocalPath,
-        expected: &LocalFileState,
+        expected: &SyncedVersion,
         label: &ConflictLabel,
     ) -> Result<Replaced, ReplaceError> {
         let io = |source: std::io::Error| ReplaceError::Io {
@@ -697,52 +746,74 @@ impl LocalFs for DiskFs {
             &self.temporaries,
             &swap,
             RenameFlags::NOREPLACE,
-        )
-        .and_then(|()| fsync(&self.temporaries))
-        {
+        ) {
             self.discard_temp(temp);
             return Err(io(error.into()));
         }
         drop(temp.file);
-        match renameat_with(
-            &self.temporaries,
-            &swap,
-            &folder,
-            &name,
-            RenameFlags::EXCHANGE,
-        ) {
-            Ok(()) => {}
-            Err(error) => {
-                // Nothing was exchanged: `swap` still holds the download.
-                let _ = self.remove_temporary(&swap);
-                return Err(if error == Errno::NOENT {
-                    ReplaceError::TargetChanged(target.clone())
-                } else {
-                    io(error.into())
-                });
-            }
+        // From here on the download is named `swap`: given up, it is discarded from there, never
+        // left for the startup cleanup to trash as a version exchanged out.
+        if let Err(error) = fsync(&self.temporaries) {
+            self.discard_swapped_download(&swap);
+            return Err(io(error.into()));
         }
-        // From here on the version that left is in `.pdrive/tmp/` under `swap`: an error leaves
-        // it there, for the startup cleanup to trash, never to remove.
-        fsync(&folder)
-            .and_then(|()| fsync(&self.temporaries))
-            .map_err(|error| io(error.into()))?;
-        let previous = statx_facts(&self.temporaries, &swap).map_err(|error| io(error.into()))?;
-        let unchanged = previous
-            .as_ref()
-            .is_some_and(|facts| matches_expectation(facts, &LocalExpectation::File(*expected)));
-        if unchanged {
+        let exchanged = match injected_failure(DiskStep::Exchange) {
+            Some(error) => Err(error),
+            None => renameat_with(
+                &self.temporaries,
+                &swap,
+                &folder,
+                &name,
+                RenameFlags::EXCHANGE,
+            ),
+        };
+        if let Err(error) = exchanged {
+            // Nothing was exchanged: `swap` still holds the download.
+            self.discard_swapped_download(&swap);
+            return Err(if error == Errno::NOENT {
+                ReplaceError::TargetChanged(target.clone())
+            } else {
+                io(error.into())
+            });
+        }
+        // Exchanged: the download is in place, and nothing below is an error any more. The
+        // version that left is in `.pdrive/tmp/` under `swap`; it is removed only once proved
+        // to be the synced one, signature and content: an edit that kept the size and put the
+        // mtime back (`cp -p`, `touch -r`) differs only by its content.
+        let mut durability = self.flush_after_rename(&folder);
+        let previous = match injected_failure(DiskStep::Examine) {
+            Some(error) => Err(error),
+            None => statx_facts(&self.temporaries, &swap),
+        };
+        let proved_unchanged = match (&previous, expected.sha1) {
+            (Ok(Some(facts)), Some(recorded))
+                if matches_expectation(facts, &LocalExpectation::File(expected.state)) =>
+            {
+                let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+                matches!(
+                    scan::hash_file(&self.temporaries, &swap, facts, &mut buffer),
+                    Hashed::Digest(digest) if digest == recorded
+                )
+            }
+            _ => false,
+        };
+        if proved_unchanged {
             let previous = match self.remove_temporary(&swap) {
                 Ok(()) => PreviousVersion::Removed,
-                Err(error) => PreviousVersion::LeftInTemporaries {
-                    reason: format!("it could not be removed: {}", io_error(error)),
+                Err(error) => PreviousVersion::UnchangedLeftInTemporaries {
+                    reason: io_error(error).to_string(),
                 },
             };
-            return Ok(Replaced { state, previous });
+            return Ok(Replaced {
+                state,
+                previous,
+                durability,
+            });
         }
-        // Edited during the download: kept beside, under a conflict-copy name.
-        let kind = match previous.map(|facts| facts.file_type) {
-            Some(FileType::Directory) => NodeKind::Folder,
+        // Edited during the download, or not provably unchanged: kept beside, under a
+        // conflict-copy name.
+        let kind = match previous {
+            Ok(Some(facts)) if facts.file_type == FileType::Directory => NodeKind::Folder,
             _ => NodeKind::File,
         };
         // Names unread are not known taken: the rename below never replaces, and moves on.
@@ -752,6 +823,12 @@ impl LocalFs for DiskFs {
                 break;
             };
             let copy_c = c_name(&copy_name);
+            let mut components = target.components().to_vec();
+            components.pop();
+            components.push(copy_name.clone());
+            let Some(copy) = LocalPath::new(components) else {
+                break;
+            };
             match renameat_with(
                 &self.temporaries,
                 &swap,
@@ -760,22 +837,11 @@ impl LocalFs for DiskFs {
                 RenameFlags::NOREPLACE,
             ) {
                 Ok(()) => {
-                    fsync(&folder)
-                        .and_then(|()| fsync(&self.temporaries))
-                        .map_err(|error| io(error.into()))?;
-                    let identity = statx_facts(&folder, &copy_c)
-                        .ok()
-                        .flatten()
-                        .map(|facts| facts.identity)
-                        .ok_or_else(|| io(std::io::Error::other("the copy vanished")))?;
-                    let mut components = target.components().to_vec();
-                    components.pop();
-                    components.push(copy_name);
-                    let copy = LocalPath::new(components)
-                        .ok_or_else(|| io(std::io::Error::other("an empty path")))?;
+                    durability = durability.and(self.flush_after_rename(&folder));
                     return Ok(Replaced {
                         state,
-                        previous: PreviousVersion::KeptAsConflictCopy { copy, identity },
+                        previous: PreviousVersion::KeptAsConflictCopy { copy },
+                        durability,
                     });
                 }
                 Err(Errno::EXIST) => {
@@ -808,7 +874,11 @@ impl LocalFs for DiskFs {
                 },
             },
         };
-        Ok(Replaced { state, previous })
+        Ok(Replaced {
+            state,
+            previous,
+            durability,
+        })
     }
 
     fn rename_to_conflict_copy(
@@ -990,5 +1060,219 @@ impl LocalFs for DiskFs {
             }
         }
         Ok(cleanup)
+    }
+}
+
+/// What a full or failing disk does after a rename that already happened, injected
+/// ([`super::fail_on_this_thread`]): the effect is reported done, never as a failure, and
+/// nothing of the user's is left in `.pdrive/tmp/` without being said.
+#[cfg(test)]
+mod tests {
+    use pdrive_engine::{DeviceName, LocalEntryKind, LocalName};
+    use sha1::Digest as _;
+
+    use super::super::fail_on_this_thread;
+    use super::*;
+
+    struct World {
+        scratch: tempfile::TempDir,
+        fs: DiskFs,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let fs = DiskFs::open(&root, &scratch.path().join("data")).unwrap();
+            Self { scratch, fs }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.scratch.path().join("root")
+        }
+
+        fn path(name: &str) -> LocalPath {
+            LocalPath::new(vec![NodeName::new(name.to_owned()).unwrap()]).unwrap()
+        }
+
+        /// The file `name` at the root, as `synced` records it.
+        fn synced(&self, name: &str, content: &[u8]) -> SyncedVersion {
+            std::fs::write(self.root().join(name), content).unwrap();
+            let scan = self.fs.scan(&HashPolicy::default()).unwrap();
+            let entry = scan
+                .observation
+                .entries()
+                .iter()
+                .find(|entry| matches!(&entry.name, LocalName::Valid(found) if found.as_str() == name))
+                .unwrap();
+            let LocalEntryKind::File(file) = &entry.kind else {
+                panic!("{entry:?}")
+            };
+            SyncedVersion {
+                state: LocalFileState {
+                    identity: entry.identity,
+                    signature: file.signature,
+                },
+                sha1: Some(pdrive_engine::Sha1Digest(
+                    sha1::Sha1::digest(content).into(),
+                )),
+            }
+        }
+
+        fn download(&mut self, content: &[u8]) -> DiskTemp {
+            let mut temp = self.fs.create_temp().unwrap();
+            temp.write_all(content).unwrap();
+            temp
+        }
+
+        fn temporaries(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.root().join(".pdrive/tmp"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn replace(
+            &mut self,
+            name: &str,
+            expected: &SyncedVersion,
+        ) -> Result<Replaced, ReplaceError> {
+            let temp = self.download(b"new remote version");
+            let label = ConflictLabel {
+                device: DeviceName::new("laptop".to_owned()).unwrap(),
+                time: ConflictTime::new(2026, 11, 28, 14, 30, 5).unwrap(),
+            };
+            let replaced = self.fs.replace(temp, &Self::path(name), expected, &label);
+            fail_on_this_thread(&[]);
+            replaced
+        }
+    }
+
+    #[test]
+    fn a_failed_flush_after_the_exchange_is_a_doubt_not_a_failure() {
+        let mut world = World::new();
+        let expected = world.synced("a.txt", b"synced version");
+        fail_on_this_thread(&[DiskStep::Flush]);
+
+        let replaced = world.replace("a.txt", &expected).unwrap();
+
+        assert!(
+            matches!(replaced.durability, Durability::Unconfirmed { .. }),
+            "{replaced:?}"
+        );
+        assert_eq!(replaced.previous, PreviousVersion::Removed);
+        assert_eq!(
+            std::fs::read(world.root().join("a.txt")).unwrap(),
+            b"new remote version"
+        );
+        assert!(world.temporaries().is_empty());
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_examined_after_the_exchange_is_kept() {
+        let mut world = World::new();
+        let expected = world.synced("a.txt", b"synced version");
+        fail_on_this_thread(&[DiskStep::Examine]);
+
+        let replaced = world.replace("a.txt", &expected).unwrap();
+
+        // Not provably the synced version: kept beside, never removed nor left unsaid.
+        assert!(
+            matches!(
+                replaced.previous,
+                PreviousVersion::KeptAsConflictCopy { .. }
+            ),
+            "{replaced:?}"
+        );
+        assert_eq!(
+            std::fs::read(
+                world
+                    .root()
+                    .join("a (conflicted copy laptop 2026-11-28 143005).txt")
+            )
+            .unwrap(),
+            b"synced version"
+        );
+        assert!(world.temporaries().is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_version_that_cannot_be_removed_is_said_to_be_unchanged() {
+        let mut world = World::new();
+        let expected = world.synced("a.txt", b"synced version");
+        fail_on_this_thread(&[DiskStep::RemoveTemporary]);
+
+        let replaced = world.replace("a.txt", &expected).unwrap();
+
+        assert!(
+            matches!(
+                replaced.previous,
+                PreviousVersion::UnchangedLeftInTemporaries { .. }
+            ),
+            "{replaced:?}"
+        );
+        let left = world.temporaries();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(SWAP_PREFIX), "{left:?}");
+    }
+
+    #[test]
+    fn a_download_that_was_not_exchanged_is_never_left_for_the_trash() {
+        let mut world = World::new();
+        let expected = world.synced("a.txt", b"synced version");
+        // The exchange fails, and so does the removal of the download it held.
+        fail_on_this_thread(&[DiskStep::Exchange, DiskStep::RemoveTemporary]);
+
+        let refused = world.replace("a.txt", &expected);
+
+        assert!(
+            matches!(refused, Err(ReplaceError::Io { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(world.root().join("a.txt")).unwrap(),
+            b"synced version"
+        );
+        // A `swap-` would be taken for the user's version at the next start, and trashed.
+        let left = world.temporaries();
+        assert!(
+            left.iter().all(|name| name.starts_with(PARTIAL_PREFIX)),
+            "{left:?}"
+        );
+        let cleanup = world
+            .fs
+            .clean_temporaries(ConflictTime::new(2026, 11, 28, 14, 30, 5).unwrap())
+            .unwrap();
+        assert!(cleanup.trashed.is_empty(), "{cleanup:?}");
+        assert!(world.temporaries().is_empty());
+    }
+
+    #[test]
+    fn a_failed_flush_after_a_publication_is_a_doubt_not_a_failure() {
+        let mut world = World::new();
+        let temp = world.download(b"remote content");
+        fail_on_this_thread(&[DiskStep::Flush]);
+
+        let published = world.fs.publish_new(temp, &World::path("b.txt"));
+        fail_on_this_thread(&[]);
+
+        assert!(
+            matches!(
+                published,
+                Ok(Published {
+                    durability: Durability::Unconfirmed { .. },
+                    ..
+                })
+            ),
+            "{published:?}"
+        );
+        assert_eq!(
+            std::fs::read(world.root().join("b.txt")).unwrap(),
+            b"remote content"
+        );
+        assert!(world.temporaries().is_empty());
     }
 }

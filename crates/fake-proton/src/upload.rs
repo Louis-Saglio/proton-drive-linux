@@ -333,13 +333,13 @@ pub(crate) fn delete_revision(
     let Some(file) = find_mut(drive, link_id)
         .filter(|link| link.state != 2)
         .and_then(|link| {
-            let state = link.state;
-            link.file.as_mut().map(|file| (state, file))
+            let draft_link = link.is_draft();
+            link.file.as_mut().map(|file| (draft_link, file))
         })
     else {
         return not_exists();
     };
-    let (state, file) = file;
+    let (draft_link, file) = file;
     let active = file
         .active_revision
         .as_ref()
@@ -348,7 +348,7 @@ pub(crate) fn delete_revision(
         .draft
         .as_ref()
         .is_some_and(|draft| draft.revision_id == revision_id);
-    if active || (draft && state == 0) {
+    if active || (draft && draft_link) {
         return Reply::error(
             422,
             2511,
@@ -743,7 +743,7 @@ pub(crate) fn delete_drafts(drive: &mut FakeDrive, body: &Value) -> Reply {
         .iter()
         .map(|id| match find(drive, id) {
             None => item(id, 2501, Some("The requested item does not exist"), None),
-            Some(link) if link.state != 0 => item(
+            Some(link) if !link.is_draft() => item(
                 id,
                 2511,
                 Some("Only draft links can be deleted (fake-proton)"),

@@ -45,8 +45,9 @@ mod writes;
 pub use events::{DEFAULT_EVENTS_PAGE_SIZE, FakeEvent};
 pub use keys::{
     AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeOtherUser,
-    FakeUserKey, GenerateKeyError, KeyMaterial, LegacyAddressKeyError, LockError, OtherUserError,
-    UserKeyError, address_key, legacy_address_key, other_user, user_key,
+    FakeUserKey, GenerateKeyError, InactiveAddressKeyError, KeyMaterial, LegacyAddressKeyError,
+    LockError, OtherUserError, UserKeyError, address_key, inactive_address_key, legacy_address_key,
+    other_user, user_key,
 };
 
 /// The account served by the fake.

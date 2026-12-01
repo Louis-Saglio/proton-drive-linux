@@ -571,6 +571,14 @@ pub fn decide(
         }
         (Scope::Inside, Some(parent)) => parent,
     };
+    // A file read back as a folder is a new node too: Proton is not expected to change the kind
+    // of a link, but if it did, nobody listed the folder's children (ticket 027).
+    let tracked = tracked.filter(|known| {
+        !matches!(
+            (kind, &known.kind),
+            (MirrorKind::Folder(_), MirrorKind::File(_))
+        )
+    });
     let Some(known) = tracked else {
         // New, or back from a verdict (restored, moved in): its children, if any, are listed.
         let (kind, scan) = match kind {

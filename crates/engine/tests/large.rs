@@ -11,10 +11,10 @@ use std::time::Instant;
 use common::{digest, label};
 use pdrive_engine::{
     Action, Completeness, ContentSignature, Exclusions, FileSize, HardLinks, LinkId, LocalEntry,
-    LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalIdentity,
-    LocalName, LocalObservation, ModificationTime, NodeName, RemoteFile, RemoteKind, RemoteName,
-    RemoteNode, RemoteObservation, RevisionId, SyncedFile, SyncedId, SyncedKind, SyncedNode,
-    SyncedParent, SyncedTree, reconcile,
+    LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalFolderBinding,
+    LocalIdentity, LocalName, LocalObservation, ModificationTime, NodeName, RemoteBinding,
+    RemoteFile, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId, SyncedFile,
+    SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree, reconcile,
 };
 
 const FOLDERS: u64 = 100;
@@ -54,8 +54,9 @@ fn twenty_thousand_nodes_are_planned_quickly() {
             parent: SyncedParent::Root,
             name: name(format!("folder{folder}")),
             remote: folder_link.clone(),
+            remote_binding: RemoteBinding::Bound,
             kind: SyncedKind::Folder {
-                local: folder_identity,
+                local: LocalFolderBinding::Bound(folder_identity),
             },
         });
         let folder_entry = entries.len();
@@ -87,6 +88,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
                 parent: SyncedParent::Node(SyncedId(folder_id)),
                 name: name(file_name.clone()),
                 remote: link.clone(),
+                remote_binding: RemoteBinding::Bound,
                 kind: SyncedKind::File(SyncedFile {
                     local: LocalFileBinding::Bound(LocalFileState {
                         identity,

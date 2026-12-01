@@ -3,7 +3,7 @@
 //! that disappeared or was replaced (an unmounted disk, a recreated folder), a wave of
 //! deletions, a remote mirror that is not settled yet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::model::{LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
@@ -215,6 +215,45 @@ pub fn hold_deletions(
     }
     let mass = (is_mass(counts.local, synced.len()) || is_mass(counts.remote, synced.len()))
         && allowance == DeletionAllowance::AskFirst;
+    let trash_cause = |action: &Action| {
+        let trash_local = matches!(action, Action::TrashLocal { .. });
+        let trash_remote = matches!(action, Action::TrashRemote { .. });
+        if mass && (trash_local || trash_remote) {
+            Some(HoldCause::MassDeletion)
+        } else if trash_local && mode != RemoteMode::Steady {
+            Some(HoldCause::RemoteNotSteady)
+        } else {
+            None
+        }
+    };
+    // A node to trash that sits where another must go is first parked under a hidden name
+    // (ARCHITECTURE § 6.3, interblocages), on the side of its trash; the trash then depends on
+    // that move. Carried out while the trash waits, the parking would hide the user's file
+    // under `.pdrive-swap-…` for as long as the deletion waits: it waits with it.
+    let parkings: HashMap<ActionId, HoldCause> = plan
+        .actions
+        .iter()
+        .filter_map(|planned| {
+            let cause = trash_cause(&planned.action)?;
+            let node = match &planned.action {
+                Action::TrashLocal { node, .. } | Action::TrashRemote { node, .. } => *node,
+                _ => return None,
+            };
+            let local = matches!(planned.action, Action::TrashLocal { .. });
+            Some(
+                plan.actions
+                    .iter()
+                    .filter(move |candidate| planned.depends_on.contains(&candidate.id))
+                    .filter(move |candidate| match &candidate.action {
+                        Action::MoveLocal { node: moved, .. } => local && *moved == node,
+                        Action::MoveRemote { node: moved, .. } => !local && *moved == node,
+                        _ => false,
+                    })
+                    .map(move |parking| (parking.id, cause)),
+            )
+        })
+        .flatten()
+        .collect();
     let Plan {
         actions,
         hash_requests,
@@ -223,19 +262,15 @@ pub fn hold_deletions(
     let mut held: Vec<HeldAction> = Vec::new();
     let mut held_ids: HashSet<ActionId> = HashSet::new();
     for planned in actions {
-        let trash_local = matches!(planned.action, Action::TrashLocal { .. });
-        let trash_remote = matches!(planned.action, Action::TrashRemote { .. });
-        let cause = if mass && (trash_local || trash_remote) {
-            Some(HoldCause::MassDeletion)
-        } else if trash_local && mode != RemoteMode::Steady {
-            Some(HoldCause::RemoteNotSteady)
-        } else {
-            planned
-                .depends_on
-                .iter()
-                .find(|dependency| held_ids.contains(dependency))
-                .map(|&dependency| HoldCause::DependsOnHeld(dependency))
-        };
+        let cause = trash_cause(&planned.action)
+            .or_else(|| parkings.get(&planned.id).copied())
+            .or_else(|| {
+                planned
+                    .depends_on
+                    .iter()
+                    .find(|dependency| held_ids.contains(dependency))
+                    .map(|&dependency| HoldCause::DependsOnHeld(dependency))
+            });
         match cause {
             Some(cause) => {
                 held_ids.insert(planned.id);

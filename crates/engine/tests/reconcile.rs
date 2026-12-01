@@ -471,6 +471,56 @@ fn folder_moved_locally_and_deleted_remotely_comes_back_whole() {
     settle(&mut world);
 }
 
+/// Ticket 027: the creation of a folder put back marks, with its intent, its own row and the
+/// rows of what comes back with it, on the side where they were deleted; nothing else.
+#[test]
+fn a_folder_put_back_marks_what_comes_back_with_it_as_vacant() {
+    let mut world = base();
+    world.synced_folder("docs/sub");
+    world.synced_file("docs/sub/c.txt", "c");
+    world.local_move("docs", "archive");
+    world.remote_trash("docs");
+    let vacates: Vec<Vec<String>> = world
+        .plan()
+        .actions
+        .iter()
+        .filter_map(|planned| match &planned.action {
+            Action::CreateRemoteFolder { vacates, .. } => Some(
+                vacates
+                    .iter()
+                    .map(|&id| world.synced_path(id))
+                    .collect::<Vec<_>>(),
+            ),
+            Action::CreateLocalFolder { .. } => panic!("nothing is created locally"),
+            _ => None,
+        })
+        .map(sorted)
+        .collect();
+    assert_eq!(
+        vacates,
+        [
+            lines(&["docs", "docs/a.txt", "docs/sub", "docs/sub/c.txt"]),
+            lines(&["docs/sub", "docs/sub/c.txt"]),
+        ]
+    );
+
+    // A folder trashed remotely that only comes back for what was edited in it: its own row.
+    let mut world = base();
+    world.local_write("docs/a.txt", "a2");
+    world.synced_file("docs/b.txt", "b");
+    world.remote_trash("docs");
+    let vacates: Vec<_> = world
+        .plan()
+        .actions
+        .iter()
+        .filter_map(|planned| match &planned.action {
+            Action::CreateRemoteFolder { vacates, .. } => Some(vacates.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vacates, [vec![world.synced_id("docs")]]);
+}
+
 /// What was in the folder may have left it before the trash (ticket 011): until the mirror
 /// proves each child gone too, the local folder stays.
 #[test]
@@ -552,6 +602,67 @@ fn unknown_local_listing_blocks_the_trash_of_the_folder() {
             "report docs: DeletionBlocked"
         ])
     );
+}
+
+/// Ticket 027 (review E2): a file moved into a folder pdrive cannot read is no longer where it
+/// was, and nowhere pdrive can see: its absence proves nothing while a folder is unreadable.
+#[test]
+fn a_file_moved_into_an_unreadable_folder_is_never_trashed_remotely() {
+    let mut world = base();
+    world.synced_folder("locked");
+    world.local_move("docs/a.txt", "locked/a.txt");
+    world.local_unreadable("locked");
+    assert_eq!(
+        plan(&world),
+        lines(&[
+            "report docs/a.txt: AbsentWhileAFolderIsUnreadable",
+            "report locked: LocalFolderUnreadable",
+        ])
+    );
+
+    let mut world = base();
+    world.local_mkdir("private");
+    world.local_move("docs", "private/docs");
+    world.local_unreadable("private");
+    assert_eq!(
+        plan(&world),
+        lines(&[
+            "mkdir-remote private",
+            "report docs: AbsentWhileAFolderIsUnreadable",
+            "report private: LocalFolderUnreadable",
+        ])
+    );
+}
+
+/// Ticket 027 (review E5): a folder at the place where the remote side moved a folder deleted
+/// locally is not that folder because both are folders: the user made it. The move wins over
+/// the deletion, so everything the remote folder held comes back.
+#[test]
+fn a_new_local_folder_where_a_locally_deleted_folder_moved_remotely_is_not_it() {
+    let mut world = base();
+    world.local_remove("docs");
+    world.local_mkdir("archive");
+    world.local_write("archive/mine.txt", "mine");
+    world.remote_move("docs", "archive");
+    settle(&mut world);
+    assert!(world.remote_trash.is_empty(), "{:?}", world.remote_trash);
+    assert_eq!(
+        world.local_tree().get("archive/a.txt"),
+        Some(&Some("a1".to_owned()))
+    );
+}
+
+/// The same on the remote side: a remote folder at the place where the user moved a folder
+/// trashed remotely is no proof that pdrive was restoring it there.
+#[test]
+fn a_new_remote_folder_where_a_remotely_trashed_folder_moved_locally_is_not_it() {
+    let mut world = base();
+    world.local_move("docs", "archive");
+    world.remote_trash("docs");
+    world.remote_mkdir("archive");
+    world.remote_write("archive/theirs.txt", "theirs");
+    settle(&mut world);
+    assert!(world.local_trash.is_empty(), "{:?}", world.local_trash);
 }
 
 #[test]

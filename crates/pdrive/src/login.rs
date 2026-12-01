@@ -17,7 +17,8 @@ use pdrive_proton::session::{AuthenticatedClient, ClientUid, MemorySessionStore,
 use zeroize::Zeroizing;
 
 use crate::secret_store::{
-    self, FindSessionError, Prompting, Removal, SessionLock, StoredSessionError,
+    self, FindSessionError, LOGIN_LOCK_PATIENCE, LockWait, Prompting, Removal, SessionLock,
+    StoredSessionError,
 };
 use crate::{Environment, Exit, RunError, THIRD_PARTY_NOTICE, api_base, fail, state_folder};
 
@@ -130,8 +131,9 @@ pub fn login(
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
     // Held until the new session is stored: no other pdrive uses the item meanwhile. A daemon
-    // that is signed out does not hold it, and picks the new session up by itself.
-    let lock = match SessionLock::acquire(&folder) {
+    // that is signed out holds it only while it looks in the keyring (waited for), and picks
+    // the new session up by itself.
+    let lock = match SessionLock::acquire(&folder, LockWait::UpTo(LOGIN_LOCK_PATIENCE)) {
         Ok(lock) => lock,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
@@ -308,7 +310,7 @@ pub fn logout(
         Ok(folder) => folder,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };
-    let lock = match SessionLock::acquire(&folder) {
+    let lock = match SessionLock::acquire(&folder, LockWait::No) {
         Ok(lock) => lock,
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };

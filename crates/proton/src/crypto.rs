@@ -200,6 +200,23 @@ impl LockedPrivateKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a readable OpenPGP private key")]
+pub struct ReadPublicPartError;
+
+impl LockedPrivateKey {
+    /// The public part of the key, read without its passphrase: what verifies the signatures
+    /// the key made, even once it can no longer be unlocked.
+    pub(crate) fn public_part(&self) -> Result<PublicKey, ReadPublicPartError> {
+        let locked = proton_rpgp::LockedPrivateKey::import_single_enforce(
+            self.0.as_bytes(),
+            DataEncoding::Armored,
+        )
+        .map_err(|_| ReadPublicPartError)?;
+        Ok(PublicKey(locked.as_public_key().clone()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the message cannot be decrypted with the keys at hand: {0}")]
 pub struct DecryptMessageError(String);
 

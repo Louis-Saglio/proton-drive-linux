@@ -81,6 +81,10 @@ fn scenarios() -> Vec<(&'static str, Perturbation)> {
             world.local_move("docs", "archive");
             world.remote_trash("docs");
         }),
+        ("deleted here, moved there", |world| {
+            world.local_remove("docs");
+            world.remote_move("docs", "docs2");
+        }),
         ("moved into a new local folder", |world| {
             world.local_mkdir("new");
             world.local_move("b.txt", "new/b.txt");
@@ -130,7 +134,49 @@ fn without(plan: &Plan, failed: ActionId) -> Plan {
     }
 }
 
-fn finish(world: &mut World, what: &str) {
+/// What each trash holds (file contents, sorted) once the scenario syncs without a hitch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Trashed {
+    local: Vec<String>,
+    remote: Vec<String>,
+}
+
+fn trashed(world: &World) -> Trashed {
+    let contents = |trash: &[(String, Option<String>)]| {
+        let mut contents: Vec<String> = trash
+            .iter()
+            .filter_map(|(_, content)| content.clone())
+            .collect();
+        contents.sort();
+        contents
+    };
+    Trashed {
+        local: contents(&world.local_trash),
+        remote: contents(&world.remote_trash),
+    }
+}
+
+fn uninterrupted(perturb: Perturbation) -> Trashed {
+    let mut world = base();
+    perturb(&mut world);
+    world.sync();
+    trashed(&world)
+}
+
+/// Whether every element of `part` is in `whole`, as many times.
+fn contained(part: &[String], whole: &[String]) -> bool {
+    let mut left = whole.to_vec();
+    part.iter().all(|content| {
+        left.iter()
+            .position(|candidate| candidate == content)
+            .map(|found| left.remove(found))
+            .is_some()
+    })
+}
+
+/// Converged, nothing lost, at rest; and nothing sent to a trash that the uninterrupted sync
+/// keeps: an interruption never turns a move into a deletion, even one the trash would undo.
+fn finish(world: &mut World, what: &str, reference: &Trashed) {
     eprintln!("SCENARIO {what}");
     world.sync();
     world.assert_converged();
@@ -139,11 +185,17 @@ fn finish(world: &mut World, what: &str) {
         world.describe(&world.plan()).is_empty(),
         "{what}: one more cycle does nothing"
     );
+    let got = trashed(world);
+    assert!(
+        contained(&got.local, &reference.local) && contained(&got.remote, &reference.remote),
+        "{what}: trashed {got:?}, the uninterrupted sync only {reference:?}"
+    );
 }
 
 #[test]
 fn a_plan_stopped_after_any_action_converges() {
     for (name, perturb) in scenarios() {
+        let reference = uninterrupted(perturb);
         let mut probe = base();
         perturb(&mut probe);
         let length = probe.plan().actions.len();
@@ -153,7 +205,11 @@ fn a_plan_stopped_after_any_action_converges() {
             let mut plan = world.plan();
             plan.actions.truncate(cut);
             world.apply(&plan);
-            finish(&mut world, &format!("{name}, stopped after {cut}"));
+            finish(
+                &mut world,
+                &format!("{name}, stopped after {cut}"),
+                &reference,
+            );
         }
     }
 }
@@ -164,6 +220,7 @@ fn a_plan_stopped_after_any_action_converges() {
 #[test]
 fn a_crash_between_an_effect_and_its_record_converges() {
     for (name, perturb) in scenarios() {
+        let reference = uninterrupted(perturb);
         let mut probe = base();
         perturb(&mut probe);
         let length = probe.plan().actions.len();
@@ -175,6 +232,7 @@ fn a_crash_between_an_effect_and_its_record_converges() {
             finish(
                 &mut world,
                 &format!("{name}, crash after the effect of {crash}"),
+                &reference,
             );
         }
     }
@@ -183,6 +241,7 @@ fn a_crash_between_an_effect_and_its_record_converges() {
 #[test]
 fn a_plan_with_any_failed_action_converges() {
     for (name, perturb) in scenarios() {
+        let reference = uninterrupted(perturb);
         let mut probe = base();
         perturb(&mut probe);
         let length = probe.plan().actions.len();
@@ -191,7 +250,11 @@ fn a_plan_with_any_failed_action_converges() {
             perturb(&mut world);
             let plan = without(&world.plan(), ActionId(failed));
             world.apply(&plan);
-            finish(&mut world, &format!("{name}, action {failed} failed"));
+            finish(
+                &mut world,
+                &format!("{name}, action {failed} failed"),
+                &reference,
+            );
         }
     }
 }

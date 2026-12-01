@@ -14,7 +14,8 @@ use base64::Engine as _;
 use common::{alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::{
     BLOCK_SIZE, ContentFormat, ContentOptions, Declared, DriveBuilder, FakeDrive, FakeProton,
-    FakeUser, RecordedRequest, RevisionSigner, other_user,
+    FakeUser, FakeUserKey, RecordedRequest, RevisionSigner, inactive_address_key, other_user,
+    user_key,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::crypto::VerificationResult;
@@ -698,6 +699,60 @@ fn a_file_signed_by_another_user_verifies_with_their_public_keys_fetched_once() 
             .any(|request| request.path
                 == "core/v4/keys/all?Email=erin%40proton.test&InternalOnly=1")
     );
+}
+
+/// A file written before a password reset: its manifest and attributes are signed by an address
+/// key that is now inactive, and locked for good (its token is encrypted to the user key of that
+/// time, inactive too). Its public part still verifies them, as the web client does with every
+/// key of an own address (`drive/internal/useAccount.ts:82-105`).
+#[test]
+fn a_file_signed_by_a_former_key_of_the_address_verifies_with_its_public_part() {
+    let (old_user_key, old_material) = user_key(
+        "fake-user-key-0",
+        "alice@proton.test",
+        b"the password before the reset",
+    )
+    .unwrap();
+    let (former_key, former_material) = inactive_address_key(
+        "fake-address-key-0",
+        "alice@proton.test",
+        &old_material,
+        &old_material,
+    )
+    .unwrap();
+    let bytes = content(1_500, 9);
+    let mut link_id = String::new();
+    let (mut user, _) = alice_with_drive_and_key(|builder| {
+        let root = builder.root();
+        let options = ContentOptions {
+            signer: RevisionSigner::FormerOwnerKey(Box::new(former_material.clone())),
+            ..ContentOptions::current()
+        };
+        link_id = builder
+            .file_with_content(&root, "before-the-reset.txt", &bytes, &options)
+            .unwrap();
+    });
+    user.user_keys.push(FakeUserKey {
+        primary: false,
+        active: false,
+        ..old_user_key
+    });
+    user.addresses[0].keys.push(former_key);
+
+    let opened = open_user(user);
+
+    assert!(
+        opened.account.failures().is_empty(),
+        "an inactive key is never unlocked: {:?}",
+        opened.account.failures()
+    );
+    let listed = opened.child(opened.root(), &link_id);
+    assert_eq!(
+        listed.node().signatures.attributes,
+        Some(VerificationResult::Valid)
+    );
+    let (written, _) = opened.download(&link_id).unwrap();
+    assert_same(&written, &bytes);
 }
 
 #[test]

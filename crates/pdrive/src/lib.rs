@@ -45,13 +45,13 @@ pub mod remote;
 pub mod secret_store;
 pub mod state;
 pub mod sync;
-use local::PartFile;
 use local::fs::{DiskFs, OpenDiskFsError};
+use local::{Durability, PartFile};
 use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootProblem};
 use pdrive_engine::{ConflictTime, DeviceName};
 use secret_store::{
-    AcquireSessionLockError, ConnectKeyringError, FindSessionError, OpenSecretServiceStoreError,
-    Prompting, SecretServiceAccess, SecretServiceStore, SessionLock,
+    AcquireSessionLockError, ConnectKeyringError, FindSessionError, LockWait,
+    OpenSecretServiceStoreError, Prompting, SecretServiceAccess, SecretServiceStore, SessionLock,
 };
 use state::{
     BeginError, CommitError, ForgetSyncError, NoStateDirectory, OpenStateError, SaveSettingsError,
@@ -711,7 +711,8 @@ fn connect_with(
         ),
         SessionSource::Keyring => {
             let folder = state_folder(environment).map_err(ConnectWithError::StateFolder)?;
-            let lock = SessionLock::acquire(&folder).map_err(ConnectWithError::SessionLock)?;
+            let lock = SessionLock::acquire(&folder, LockWait::No)
+                .map_err(ConnectWithError::SessionLock)?;
             let store = SecretServiceStore::open(lock, environment.secret_service, prompting)
                 .map_err(ConnectWithError::Keyring)?;
             (Box::new(store), Origin::Keyring)
@@ -1438,9 +1439,10 @@ fn get(
                     );
                 }
             };
-            if let Err(error) = part.publish() {
-                return fail(stderr, &format!("Error: {error}"));
-            }
+            let durability = match part.publish() {
+                Ok(durability) => durability,
+                Err(error) => return fail(stderr, &format!("Error: {error}")),
+            };
             writeln!(
                 stdout,
                 "Downloaded {source} to {} ({})",
@@ -1448,6 +1450,14 @@ fn get(
                 format_bytes(report.size.get())
             )
             .map_err(RunError::Output)?;
+            if let Durability::Unconfirmed { reason } = durability {
+                writeln!(
+                    stderr,
+                    "Warning: the disk did not confirm the download ({reason}); a power cut now \
+                     could undo it"
+                )
+                .map_err(RunError::Output)?;
+            }
             if report.declared_size != DeclaredCheck::Matched
                 || report.declared_sha1 != DeclaredCheck::Matched
             {

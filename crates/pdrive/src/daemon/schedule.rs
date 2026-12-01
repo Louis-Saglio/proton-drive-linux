@@ -369,13 +369,16 @@ impl Schedule {
 
     pub fn run_ended(&mut self, end: RunEnd, now: Elapsed, jitter_permille: u32) {
         let settle = self.timings.settle;
-        // Held back as still being written: run again once they are quiet.
+        // Held back as still being written when the run started: run again once they are
+        // quiet — at once if they became so during a run that took longer than their settling
+        // (a loaded machine), or nothing would ever send them.
         let settled_at = self
             .changed_at
             .values()
             .map(|at| at.plus(settle))
-            .filter(|at| *at > now)
-            .min();
+            .filter(|at| *at > self.last_run)
+            .min()
+            .map(|at| at.max(now));
         self.changed_at.retain(|_, at| now.since(*at) < settle);
         match end {
             RunEnd::Settled { follow_up } => {
@@ -495,6 +498,22 @@ mod tests {
         schedule.run_ended(RunEnd::Settled { follow_up: None }, at(13), 200);
         assert!(schedule.settling(at(13)).is_empty());
         assert_eq!(schedule.due(at(14)), None);
+    }
+
+    /// Found by `daemon.rs` on a loaded machine: a file held back at the start of a run that
+    /// outlasted its settling was never run for again (the run seemed to see it settled).
+    #[test]
+    fn a_file_held_back_by_a_run_longer_than_its_settling_is_run_for_at_its_end() {
+        let mut schedule = quiet(at(0));
+        schedule.local_changes(vec![PathBuf::from("a")], at(10));
+        schedule.run_started(at(10));
+        assert_eq!(schedule.settling(at(10)), vec![PathBuf::from("a")]);
+        schedule.run_ended(RunEnd::Settled { follow_up: None }, at(15), 200);
+        assert_eq!(schedule.due(at(15)), Some(Work::Run));
+        schedule.run_started(at(15));
+        assert!(schedule.settling(at(15)).is_empty());
+        schedule.run_ended(RunEnd::Settled { follow_up: None }, at(16), 200);
+        assert_eq!(schedule.due(at(17)), None);
     }
 
     #[test]

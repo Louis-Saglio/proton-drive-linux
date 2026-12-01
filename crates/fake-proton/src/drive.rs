@@ -188,6 +188,10 @@ pub enum RevisionSigner {
         key: Box<KeyMaterial>,
         email: String,
     },
+    /// A former key of the share's address ([`crate::inactive_address_key`]), named by the
+    /// address's e-mail in `SignatureEmail`: a file written before a password reset.
+    // Boxed: an unlocked key is large, the other variants are empty.
+    FormerOwnerKey(Box<KeyMaterial>),
     /// A key that is not the one `SignatureEmail` names: the manifest does not verify.
     Stranger,
     /// No manifest signature at all.
@@ -244,6 +248,20 @@ pub struct FakeLink {
     pub name_signature_email: Option<String>,
     pub folder: Option<FakeFolder>,
     pub file: Option<FakeFile>,
+}
+
+impl FakeLink {
+    /// An upload not committed yet: `State` 0 (the C# SDK's rule), or a file without an active
+    /// revision whatever its state says (the JS SDK's, `nodes/apiService.ts:787-791`). The
+    /// fake's one definition, for the event stream as for what may be deleted as a draft.
+    #[must_use]
+    pub fn is_draft(&self) -> bool {
+        self.state == 0
+            || self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.active_revision.is_none())
+    }
 }
 
 /// A volume with its "My files" share. The root is the first link.
@@ -1257,6 +1275,7 @@ impl DriveBuilder {
         let (signer, signature_email) = match &options.signer {
             RevisionSigner::Owner => (Some(self.address_key.clone()), self.email.clone()),
             RevisionSigner::OtherUser { key, email } => (Some(key.0.clone()), email.clone()),
+            RevisionSigner::FormerOwnerKey(key) => (Some(key.0.clone()), self.email.clone()),
             RevisionSigner::Stranger => (Some(self.stranger.clone()), self.email.clone()),
             RevisionSigner::Nobody => (None, self.email.clone()),
         };

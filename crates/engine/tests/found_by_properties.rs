@@ -11,8 +11,8 @@ use common::{LocalKind, Mishap, World, lines, sorted, tree};
 use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, ContentSignature, FileSize, LinkId, LocalFileBinding, LocalFileState,
-    LocalIdentity, ModificationTime, NodeName, Plan, RevisionId, Sha1Digest, SyncedFile, SyncedId,
-    SyncedKind, SyncedNode, SyncedParent, SyncedTree,
+    LocalFolderBinding, LocalIdentity, ModificationTime, NodeName, Plan, RemoteBinding, RevisionId,
+    Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree,
 };
 
 fn plan(world: &World) -> Vec<String> {
@@ -112,6 +112,7 @@ fn only_files_may_share_an_inode_in_the_synced_state() {
         parent: SyncedParent::Root,
         name: NodeName::new(name.to_owned()).unwrap(),
         remote: LinkId(format!("L{id}").into()),
+        remote_binding: RemoteBinding::Bound,
         kind: SyncedKind::File(SyncedFile {
             local: LocalFileBinding::Bound(LocalFileState {
                 identity,
@@ -129,7 +130,10 @@ fn only_files_may_share_an_inode_in_the_synced_state() {
         parent: SyncedParent::Root,
         name: NodeName::new(name.to_owned()).unwrap(),
         remote: LinkId(format!("L{id}").into()),
-        kind: SyncedKind::Folder { local: identity },
+        remote_binding: RemoteBinding::Bound,
+        kind: SyncedKind::Folder {
+            local: LocalFolderBinding::Bound(identity),
+        },
     };
     assert!(SyncedTree::new(vec![file(1, "x"), file(2, "y")]).is_ok());
     assert!(SyncedTree::new(vec![folder(1, "x"), folder(2, "y")]).is_err());

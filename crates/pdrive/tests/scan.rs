@@ -284,6 +284,7 @@ fn synced_file(id: u64, file_name: &str, state: LocalFileState) -> SyncedNode {
         parent: SyncedParent::Root,
         name: name(file_name),
         remote: LinkId(format!("link-{id}").into()),
+        remote_binding: pdrive_engine::RemoteBinding::Bound,
         kind: SyncedKind::File(SyncedFile {
             local: LocalFileBinding::Bound(state),
             sha1: Sha1Digest([0; 20]),

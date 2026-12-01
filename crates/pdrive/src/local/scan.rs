@@ -55,7 +55,7 @@ const LISTING_ATTEMPTS: usize = 3;
 const WALK_ATTEMPTS: usize = 3;
 
 /// Bytes read at a time while hashing.
-const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+pub(crate) const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// What a scan needs from `statx`; anything less makes the entry's folder `Unknown`.
 const REQUIRED_STATX: StatxFlags = StatxFlags::TYPE
@@ -328,7 +328,7 @@ impl HashPolicy {
     }
 }
 
-enum Hashed {
+pub(crate) enum Hashed {
     Digest(Sha1Digest),
     /// The file changed (or vanished) between its listing and the end of its reading: no
     /// digest, the next scan sees the new state.
@@ -336,7 +336,12 @@ enum Hashed {
     Failed(UnknownReason),
 }
 
-fn hash_file(folder: &OwnedFd, name: &CStr, listed: &Facts, buffer: &mut [u8]) -> Hashed {
+pub(crate) fn hash_file(
+    folder: &OwnedFd,
+    name: &CStr,
+    listed: &Facts,
+    buffer: &mut [u8],
+) -> Hashed {
     let failed = |what: &str, error: std::io::Error| {
         Hashed::Failed(UnknownReason(format!("{what}: {error}")))
     };

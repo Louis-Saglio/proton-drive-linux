@@ -312,10 +312,15 @@ fn check_synced(
     // and be in Proton Drive as something pdrive can check.
     for &id in rows.iter().skip(1) {
         match pairing.deltas(id) {
-            Some((Delta::Unchanged | Delta::SetAside, Delta::Unknown(_))) => {
+            Some((Delta::Unchanged | Delta::Vacant, Delta::Unknown(_))) => {
                 return not_synced(synced_path(synced, id), Pending::UncheckedInProtonDrive);
             }
-            Some((Delta::Unchanged | Delta::SetAside, _)) => {}
+            // Deleted in Proton Drive while pdrive puts it back there: the local copy may be the
+            // only one.
+            Some((_, Delta::Vacant)) => {
+                return not_synced(synced_path(synced, id), Pending::NotInProtonDrive);
+            }
+            Some((Delta::Unchanged | Delta::Vacant, _)) => {}
             Some((Delta::Deleted(_), _)) => {
                 return not_synced(synced_path(synced, id), Pending::DeletedHere);
             }

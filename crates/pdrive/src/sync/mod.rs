@@ -33,21 +33,23 @@ use pdrive_engine::guards::{
 use pdrive_engine::{
     Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, Exclusions,
     HashRequest, LinkId, LocalEntryId, LocalExpectation, LocalFileBinding, LocalFileState,
-    LocalName, LocalObservation, LocalPath, NodeName, PlannedAction, RecordKind, RemoteFolderRef,
-    RevisionId, RowPlace, RowRef, Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind,
-    SyncedNode, SyncedParent, SyncedParentRef, SyncedTree, UnsyncableReason, reconcile,
+    LocalFolderBinding, LocalName, LocalObservation, LocalPath, NodeName, PlannedAction,
+    RecordKind, RemoteBinding, RemoteFolderRef, RevisionId, RowPlace, RowRef, Sha1Digest, Subject,
+    SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedParentRef, SyncedTree,
+    UnsyncableReason, reconcile,
 };
 
 use crate::local::scan::{HashPolicy, ScanError};
 use crate::local::{
-    CreateDirError, LocalFs, MoveError, OpenSourceError, PreviousVersion, PublishNewError,
-    RenameToConflictCopyError, ReplaceError, TrashError, TrashExpectation,
+    CreateDirError, Durability, LocalFs, MoveError, OpenSourceError, PreviousVersion,
+    PublishNewError, RenameToConflictCopyError, ReplaceError, SyncedVersion, TrashError,
+    TrashExpectation,
 };
 use crate::remote::{self, ObserveRootError, RemoteDrive};
 use crate::state::{
     AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, Generation,
     Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
-    RetrySubject, Settings, SharedIds, StateDb, UnixSeconds, remote_observation,
+    RetrySubject, Settings, SharedIds, StateDb, UnixSeconds, VacantSide, remote_observation,
 };
 use pdrive_engine::remote_decision::{DirtyReason, descendants};
 
@@ -289,6 +291,16 @@ pub enum Problem {
         path: LocalPath,
         reason: String,
     },
+    /// The version a download replaced, the synced one, could not be removed.
+    UnchangedLeftInTemporaries {
+        path: LocalPath,
+        reason: String,
+    },
+    /// Written, but the disk did not confirm it would survive a power cut.
+    NotDurable {
+        path: LocalPath,
+        reason: String,
+    },
     StuckLeftover {
         temporary: String,
         reason: String,
@@ -329,6 +341,11 @@ fn reason_text(reason: UnsyncableReason) -> String {
             "deleted on one side, but the other side holds what pdrive cannot see or move"
                 .to_owned()
         }
+        UnsyncableReason::AbsentWhileAFolderIsUnreadable => {
+            "missing here, but it may have been moved into a folder pdrive cannot read: it is \
+             not deleted in Proton Drive until that folder can be read"
+                .to_owned()
+        }
         UnsyncableReason::NoConflictName => "no name is free for its conflict copy".to_owned(),
         UnsyncableReason::Stalled => "pdrive found no order to sync it in".to_owned(),
         UnsyncableReason::SelectiveSyncConflict => {
@@ -357,6 +374,14 @@ impl Problem {
             Self::LeftInTemporaries { path, .. } => Some((
                 path.to_string(),
                 "the version edited during its download is in .pdrive/tmp".to_owned(),
+            )),
+            Self::UnchangedLeftInTemporaries { path, .. } => Some((
+                path.to_string(),
+                "the version it replaced is in .pdrive/tmp".to_owned(),
+            )),
+            Self::NotDurable { path, reason } => Some((
+                path.to_string(),
+                format!("written, but not confirmed on disk ({reason})"),
             )),
             Self::NotExcluded { path, reason } => Some((path.clone(), reason.clone())),
             Self::StuckLeftover { .. }
@@ -387,6 +412,17 @@ impl fmt::Display for Problem {
                 formatter,
                 "{path}: the version edited during its download could not be kept beside it \
                  ({reason}); it stays in .pdrive/tmp and goes to the trash at the next start"
+            ),
+            Self::UnchangedLeftInTemporaries { path, reason } => write!(
+                formatter,
+                "{path}: the version it replaced, the same as the previous version in Proton \
+                 Drive, could not be removed ({reason}); it stays in .pdrive/tmp and goes to the \
+                 trash at the next start"
+            ),
+            Self::NotDurable { path, reason } => write!(
+                formatter,
+                "{path}: written, but the disk did not confirm it ({reason}); a power cut now \
+                 could undo it"
             ),
             Self::StuckLeftover { temporary, reason } => write!(
                 formatter,
@@ -754,11 +790,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 link: link.clone(),
                 kind,
             },
+            // Both sides hold the node as written: a mark of a place to fill is over.
             RowRef::Existing(id) => RowWrite::Replace(SyncedNode {
                 id,
                 parent,
                 name: place.name.clone(),
                 remote: link.clone(),
+                remote_binding: RemoteBinding::Bound,
                 kind,
             }),
         })
@@ -789,13 +827,48 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         now: Now,
         effect: impl FnOnce(&mut Self) -> Result<T, Effecting>,
     ) -> Result<Result<(IntentId, T), Settled>, Halt> {
+        self.attempt_vacating(intent, None, subject, path, now, effect)
+    }
+
+    /// [`Self::attempt`] for a folder put back where it was deleted: the rows it `vacates` are
+    /// marked so in the intent's transaction, before the effect (ticket 027). Whatever stops
+    /// the run after the folder's own row is rewritten, what it held stays a place pdrive must
+    /// fill, never a deletion; and a folder found at the place of a row so marked is the one
+    /// pdrive was creating.
+    fn attempt_vacating<T>(
+        &mut self,
+        intent: &Intent,
+        vacates: Option<Vacates<'_>>,
+        subject: &RetrySubject,
+        path: &str,
+        now: Now,
+        effect: impl FnOnce(&mut Self) -> Result<T, Effecting>,
+    ) -> Result<Result<(IntentId, T), Settled>, Halt> {
         self.boundary(Boundary::BeforeIntent)?;
         let id = {
             let transaction = self.db.begin().map_err(state)?;
             let id = transaction.record_intent(intent).map_err(state)?;
+            if let Some(vacates) = vacates {
+                for row in vacates.rows {
+                    transaction.mark_vacant(*row, vacates.side).map_err(state)?;
+                }
+            }
             transaction.commit().map_err(state)?;
             id
         };
+        if let Some(vacates) = vacates {
+            for row in vacates.rows {
+                if let Some(node) = self.rows.get_mut(row) {
+                    match vacates.side {
+                        VacantSide::Local => match &mut node.kind {
+                            SyncedKind::Folder { local } => *local = LocalFolderBinding::Vacant,
+                            SyncedKind::File(file) => file.local = LocalFileBinding::SetAside,
+                        },
+                        VacantSide::Remote => node.remote_binding = RemoteBinding::Vacant,
+                    }
+                }
+            }
+        }
         self.boundary(Boundary::BeforeEffect)?;
         let mut reread: Vec<LinkId> = intent.remote.clone();
         let outcome = match effect(self) {
@@ -944,6 +1017,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         parent,
                         name,
                         remote: link,
+                        remote_binding: RemoteBinding::Bound,
                         kind,
                     },
                 );
@@ -1012,7 +1086,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             }
             Action::Adopt { row, record } => {
                 let kind = match &record.kind {
-                    RecordKind::Folder { local } => SyncedKind::Folder { local: *local },
+                    RecordKind::Folder { local } => SyncedKind::Folder {
+                        local: LocalFolderBinding::Bound(*local),
+                    },
                     RecordKind::File {
                         local,
                         sha1,
@@ -1246,7 +1322,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                         )?;
                         Ok((local, sha1))
                     })?;
-                let (intent, (local, sha1)) = match attempt {
+                let (intent, (published, sha1)) = match attempt {
                     Ok(done) => done,
                     Err(done) => return Ok(done),
                 };
@@ -1255,7 +1331,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     place,
                     link,
                     SyncedKind::File(SyncedFile {
-                        local: LocalFileBinding::Bound(local),
+                        local: LocalFileBinding::Bound(published.state),
                         sha1,
                         revision: revision.clone(),
                     }),
@@ -1271,6 +1347,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 )?;
                 Self::created(cycle, planned.id, written, link);
                 self.done(Effect::Downloaded(destination.clone()));
+                if let Durability::Unconfirmed { reason } = published.durability {
+                    self.problem(Problem::NotDurable {
+                        path: destination.clone(),
+                        reason,
+                    });
+                }
                 Ok(Settled::Done)
             }
             Action::DownloadRevision {
@@ -1289,12 +1371,21 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     remote: vec![link.clone()],
                 };
                 let label = cycle.label.clone();
+                // The version that leaves is removed only if its content is the row's: the
+                // engine plans this only when the local file still holds the synced content.
+                let synced = SyncedVersion {
+                    state: *expected,
+                    sha1: match self.rows.get(node).map(|row| &row.kind) {
+                        Some(SyncedKind::File(file)) => Some(file.sha1),
+                        Some(SyncedKind::Folder { .. }) | None => None,
+                    },
+                };
                 let attempt =
                     self.attempt(&intent, &subject, &destination.to_string(), now, |runner| {
                         let (temp, sha1) = runner.download(link, revision)?;
                         let replaced = runner
                             .local
-                            .replace(temp, destination, expected, &label)
+                            .replace(temp, destination, &synced, &label)
                             .map_err(|error| match error {
                                 ReplaceError::TargetChanged(_) | ReplaceError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
@@ -1314,7 +1405,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     PreviousVersion::Trashed(trashed) => Some(AuditEvent::TrashedLocally {
                         trashed_as: trashed.trashed_as.clone(),
                     }),
-                    PreviousVersion::Removed | PreviousVersion::LeftInTemporaries { .. } => None,
+                    PreviousVersion::Removed
+                    | PreviousVersion::UnchangedLeftInTemporaries { .. }
+                    | PreviousVersion::LeftInTemporaries { .. } => None,
                 }
                 .map(|event| AuditEntry {
                     at: now.unix,
@@ -1340,8 +1433,14 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     },
                 )?;
                 self.done(Effect::DownloadedRevision(destination.clone()));
+                if let Durability::Unconfirmed { reason } = replaced.durability {
+                    self.problem(Problem::NotDurable {
+                        path: destination.clone(),
+                        reason,
+                    });
+                }
                 match replaced.previous {
-                    PreviousVersion::KeptAsConflictCopy { copy, .. } => {
+                    PreviousVersion::KeptAsConflictCopy { copy } => {
                         self.done(Effect::EditKeptAsConflictCopy {
                             path: destination.clone(),
                             copy,
@@ -1357,6 +1456,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                             reason,
                         });
                     }
+                    PreviousVersion::UnchangedLeftInTemporaries { reason } => {
+                        self.problem(Problem::UnchangedLeftInTemporaries {
+                            path: destination.clone(),
+                            reason,
+                        });
+                    }
                     PreviousVersion::Removed => {}
                 }
                 Ok(Settled::Done)
@@ -1366,6 +1471,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 link,
                 destination,
                 place,
+                vacates,
             } => {
                 let Some(subject) = subject else {
                     return Ok(Settled::Reported);
@@ -1375,8 +1481,17 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     local: vec![destination.clone()],
                     remote: vec![link.clone()],
                 };
-                let attempt =
-                    self.attempt(&intent, &subject, &destination.to_string(), now, |runner| {
+                let vacates = Vacates {
+                    rows: vacates,
+                    side: VacantSide::Local,
+                };
+                let attempt = self.attempt_vacating(
+                    &intent,
+                    Some(vacates),
+                    &subject,
+                    &destination.to_string(),
+                    now,
+                    |runner| {
                         runner
                             .local
                             .create_dir(destination)
@@ -1386,7 +1501,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 }
                                 error => Effecting::Failed(error.to_string()),
                             })
-                    })?;
+                    },
+                )?;
                 let (intent, identity) = match attempt {
                     Ok(done) => done,
                     Err(done) => return Ok(done),
@@ -1395,7 +1511,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     *row,
                     place,
                     link,
-                    SyncedKind::Folder { local: identity },
+                    SyncedKind::Folder {
+                        local: LocalFolderBinding::Bound(identity),
+                    },
                     cycle,
                 )?;
                 let written = self.commit_result(
@@ -1416,6 +1534,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 identity,
                 destination,
                 place,
+                vacates,
             } => {
                 let Some(subject) = subject else {
                     return Ok(Settled::Reported);
@@ -1428,8 +1547,17 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     local: vec![source.clone()],
                     remote: Vec::new(),
                 };
-                let attempt =
-                    self.attempt(&intent, &subject, &source.to_string(), now, |runner| {
+                let vacates = Vacates {
+                    rows: vacates,
+                    side: VacantSide::Remote,
+                };
+                let attempt = self.attempt_vacating(
+                    &intent,
+                    Some(vacates),
+                    &subject,
+                    &source.to_string(),
+                    now,
+                    |runner| {
                         runner
                             .remote
                             .create_folder(&at)
@@ -1451,7 +1579,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                     Effecting::Failed(error.to_string())
                                 }
                             })
-                    })?;
+                    },
+                )?;
                 let (intent, link) = match attempt {
                     Ok(done) => done,
                     Err(done) => return Ok(done),
@@ -1460,7 +1589,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     *row,
                     place,
                     &link,
-                    SyncedKind::Folder { local: *identity },
+                    SyncedKind::Folder {
+                        local: LocalFolderBinding::Bound(*identity),
+                    },
                     cycle,
                 )?;
                 let mirror = Self::mirror_node(
@@ -2321,6 +2452,13 @@ struct Writes {
     /// Links that leave the mirror (with the rows forgotten): what pdrive moved to Proton's
     /// trash, everything below it included.
     unmirrors: Vec<LinkId>,
+}
+
+/// The rows a folder creation marks vacant with its intent, and on which side.
+#[derive(Debug, Clone, Copy)]
+struct Vacates<'a> {
+    rows: &'a [SyncedId],
+    side: VacantSide,
 }
 
 /// The reason given when an action needs a folder an earlier action did not create.

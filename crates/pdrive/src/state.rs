@@ -30,10 +30,10 @@ use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootM
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth, mark};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, InvalidRemoteObservation, LinkId,
-    LocalFileBinding, LocalFileState, LocalIdentity, LocalPath, ModificationTime, NodeName,
-    RemoteFile, RemoteGone, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId,
-    Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree,
-    UnknownReason, VolumeId,
+    LocalFileBinding, LocalFileState, LocalFolderBinding, LocalIdentity, LocalPath,
+    ModificationTime, NodeName, RemoteBinding, RemoteFile, RemoteGone, RemoteKind, RemoteName,
+    RemoteNode, RemoteObservation, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind,
+    SyncedNode, SyncedParent, SyncedTree, UnknownReason, VolumeId,
 };
 use pdrive_proton::drive::DisplayPath;
 use pdrive_proton::ids::{self, ShareId};
@@ -41,7 +41,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -79,9 +79,11 @@ CREATE TABLE synced (
     mtime_nanoseconds INTEGER CHECK (mtime_nanoseconds BETWEEN 0 AND 999999999),
     sha1 BLOB CHECK (length(sha1) = 20),
     revision_id TEXT,
+    remote_binding TEXT NOT NULL CHECK (remote_binding IN ('bound', 'vacant')),
     CHECK (
         (kind = 'folder'
-            AND local_device IS NOT NULL AND local_inode IS NOT NULL
+            AND ((local_device IS NOT NULL AND local_inode IS NOT NULL)
+                OR (local_device IS NULL AND local_inode IS NULL))
             AND size IS NULL AND mtime_seconds IS NULL AND mtime_nanoseconds IS NULL
             AND sha1 IS NULL AND revision_id IS NULL)
         OR (kind = 'file' AND sha1 IS NOT NULL AND revision_id IS NOT NULL AND (
@@ -1029,18 +1031,34 @@ struct SyncedColumns {
     revision: Option<String>,
 }
 
+const REMOTE_BOUND: &str = "bound";
+const REMOTE_VACANT: &str = "vacant";
+
+fn stored_remote_binding(binding: RemoteBinding) -> &'static str {
+    match binding {
+        RemoteBinding::Bound => REMOTE_BOUND,
+        RemoteBinding::Vacant => REMOTE_VACANT,
+    }
+}
+
 fn synced_columns(kind: &SyncedKind) -> SyncedColumns {
     match kind {
-        SyncedKind::Folder { local } => SyncedColumns {
-            kind: FOLDER,
-            device: Some(stored_u64(local.device)),
-            inode: Some(stored_u64(local.inode)),
-            size: None,
-            mtime_seconds: None,
-            mtime_nanoseconds: None,
-            sha1: None,
-            revision: None,
-        },
+        SyncedKind::Folder { local } => {
+            let bound = match local {
+                LocalFolderBinding::Bound(identity) => Some(identity),
+                LocalFolderBinding::Vacant => None,
+            };
+            SyncedColumns {
+                kind: FOLDER,
+                device: bound.map(|identity| stored_u64(identity.device)),
+                inode: bound.map(|identity| stored_u64(identity.inode)),
+                size: None,
+                mtime_seconds: None,
+                mtime_nanoseconds: None,
+                sha1: None,
+                revision: None,
+            }
+        }
         SyncedKind::File(file) => {
             let bound = match file.local {
                 LocalFileBinding::Bound(state) => Some(state),
@@ -1086,7 +1104,8 @@ pub enum InsertSyncedError {
 }
 
 impl StateTransaction<'_> {
-    /// Adds a row; the database chooses its id, never one used before.
+    /// Adds a row, bound to its link (a new node is where it was just made); the database
+    /// chooses its id, never one used before.
     pub fn insert_synced(
         &self,
         parent: SyncedParent,
@@ -1098,8 +1117,8 @@ impl StateTransaction<'_> {
         self.transaction
             .execute(
                 "INSERT INTO synced (parent_id, name, link_id, kind, local_device, local_inode,
-                     size, mtime_seconds, mtime_nanoseconds, sha1, revision_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     size, mtime_seconds, mtime_nanoseconds, sha1, revision_id, remote_binding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'bound')",
                 params![
                     stored_parent(parent)?,
                     name.as_str(),
@@ -1148,7 +1167,7 @@ impl StateTransaction<'_> {
             .execute(
                 "UPDATE synced SET parent_id = ?2, name = ?3, link_id = ?4, kind = ?5,
                      local_device = ?6, local_inode = ?7, size = ?8, mtime_seconds = ?9,
-                     mtime_nanoseconds = ?10, sha1 = ?11, revision_id = ?12
+                     mtime_nanoseconds = ?10, sha1 = ?11, revision_id = ?12, remote_binding = ?13
                  WHERE id = ?1",
                 params![
                     stored_synced_id(node.id)?,
@@ -1163,6 +1182,7 @@ impl StateTransaction<'_> {
                     columns.mtime_nanoseconds,
                     columns.sha1,
                     columns.revision,
+                    stored_remote_binding(node.remote_binding),
                 ],
             )
             .map_err(|source| ReplaceSyncedError::Write {
@@ -1204,6 +1224,47 @@ impl StateTransaction<'_> {
         if changed == 0 {
             return Err(DeleteSyncedError::Missing(id));
         }
+        Ok(())
+    }
+}
+
+/// The side where pdrive puts a node back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VacantSide {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MarkVacantError {
+    #[error(transparent)]
+    Id(#[from] UnstorableSyncedId),
+    #[error("cannot mark synced row {} as being put back: {source}", .id.0)]
+    Write {
+        id: SyncedId,
+        #[source]
+        source: rusqlite::Error,
+    },
+}
+
+impl StateTransaction<'_> {
+    /// Records that the node of row `id` is absent from `side` by pdrive's doing, until pdrive
+    /// puts it back there (ticket 027): locally, the row loses its local identity and signature
+    /// (a file is then [`LocalFileBinding::SetAside`], a folder [`LocalFolderBinding::Vacant`]);
+    /// remotely, it is [`RemoteBinding::Vacant`]. A row that no longer exists has nothing to put
+    /// back.
+    pub fn mark_vacant(&self, id: SyncedId, side: VacantSide) -> Result<(), MarkVacantError> {
+        let sql = match side {
+            VacantSide::Local => {
+                "UPDATE synced SET local_device = NULL, local_inode = NULL, size = NULL,
+                     mtime_seconds = NULL, mtime_nanoseconds = NULL
+                 WHERE id = ?1"
+            }
+            VacantSide::Remote => "UPDATE synced SET remote_binding = 'vacant' WHERE id = ?1",
+        };
+        self.transaction
+            .execute(sql, params![stored_synced_id(id)?])
+            .map_err(|source| MarkVacantError::Write { id, source })?;
         Ok(())
     }
 }
@@ -1255,6 +1316,7 @@ struct StoredSynced {
     mtime_nanoseconds: Option<u32>,
     sha1: Option<Vec<u8>>,
     revision: Option<String>,
+    remote_binding: String,
 }
 
 fn loaded_synced(
@@ -1268,15 +1330,19 @@ fn loaded_synced(
         stored.sha1,
         stored.revision,
     ) {
-        (FOLDER, Some(device), Some(inode), None, None)
+        (FOLDER, device, inode, None, None)
             if stored.size.is_none()
                 && stored.mtime_seconds.is_none()
                 && stored.mtime_nanoseconds.is_none() =>
         {
             SyncedKind::Folder {
-                local: LocalIdentity {
-                    device: loaded_u64(device),
-                    inode: loaded_u64(inode),
+                local: match (device, inode) {
+                    (Some(device), Some(inode)) => LocalFolderBinding::Bound(LocalIdentity {
+                        device: loaded_u64(device),
+                        inode: loaded_u64(inode),
+                    }),
+                    (None, None) => LocalFolderBinding::Vacant,
+                    _ => return Err(InvalidSyncedRow::Shape),
                 },
             }
         }
@@ -1324,6 +1390,11 @@ fn loaded_synced(
         remote: shared
             .link(stored.link)
             .map_err(|invalid| InvalidSyncedRow::Link(invalid.0))?,
+        remote_binding: match stored.remote_binding.as_str() {
+            REMOTE_BOUND => RemoteBinding::Bound,
+            REMOTE_VACANT => RemoteBinding::Vacant,
+            _ => return Err(InvalidSyncedRow::Shape),
+        },
         kind,
     })
 }
@@ -1338,7 +1409,7 @@ impl StateDb {
             .connection
             .prepare(
                 "SELECT id, parent_id, name, link_id, kind, local_device, local_inode, size,
-                     mtime_seconds, mtime_nanoseconds, sha1, revision_id
+                     mtime_seconds, mtime_nanoseconds, sha1, revision_id, remote_binding
                  FROM synced",
             )
             .map_err(LoadSyncedSharingError::Read)?;
@@ -1357,6 +1428,7 @@ impl StateDb {
                     mtime_nanoseconds: row.get(9)?,
                     sha1: row.get(10)?,
                     revision: row.get(11)?,
+                    remote_binding: row.get(12)?,
                 })
             })
             .map_err(LoadSyncedSharingError::Read)?;
@@ -1405,6 +1477,9 @@ impl StateDb {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedLocal {
     Folder(LocalIdentity),
+    /// A folder pdrive is putting back ([`LocalFolderBinding::Vacant`]): whatever is on the disk
+    /// there is news.
+    VacantFolder,
     File(LocalFileBinding),
 }
 
@@ -1466,6 +1541,7 @@ impl StateDb {
             });
             let local = match (kind.as_str(), identity) {
                 (FOLDER, Some(identity)) => RecordedLocal::Folder(identity),
+                (FOLDER, None) => RecordedLocal::VacantFolder,
                 (FILE, None) => RecordedLocal::File(LocalFileBinding::SetAside),
                 (FILE, Some(identity)) => {
                     let (Some(size), Some(seconds), Some(nanoseconds)) =

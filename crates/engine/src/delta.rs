@@ -10,9 +10,10 @@ use std::collections::HashMap;
 
 use crate::exclusion::Exclusions;
 use crate::model::{
-    Completeness, HardLinks, LinkId, LocalEntryKind, LocalFileBinding, LocalName, LocalObservation,
-    NameDefect, NodeKind, RESERVED_ROOT_NAME, RemoteGone, RemoteIndex, RemoteKind, RemoteName,
-    RemoteObservation, SyncedId, SyncedKind, SyncedParent, SyncedTree,
+    Completeness, HardLinks, LinkId, LocalEntryKind, LocalFileBinding, LocalFolderBinding,
+    LocalName, LocalObservation, NameDefect, NodeKind, RESERVED_ROOT_NAME, RemoteBinding,
+    RemoteGone, RemoteIndex, RemoteKind, RemoteName, RemoteObservation, SyncedId, SyncedKind,
+    SyncedNode, SyncedParent, SyncedTree,
 };
 
 /// Why a node counts as deleted on one side. Never an inference from a mere absence.
@@ -52,6 +53,10 @@ pub enum UnknownCause {
     Orphan,
     /// The node on this side is not of the synced kind (a reused inode).
     KindChanged,
+    /// Local side only: absent from where it was, while a local folder cannot be read. Moved
+    /// there, it would be taken for deleted (ticket 027): no local absence proves a deletion
+    /// until every folder can be read again.
+    AbsentWhileAFolderIsUnreadable,
 }
 
 /// What happened to a synced node on one side. A sum type: the combinations that cannot exist
@@ -66,8 +71,11 @@ pub enum Delta {
     Edited,
     MovedAndEdited,
     Deleted(DeletionProof),
-    /// Local side only: pdrive renamed the local version away as a conflict copy.
-    SetAside,
+    /// Absent by pdrive's doing, which is never a deletion: pdrive renamed the local version
+    /// away as a conflict copy ([`LocalFileBinding::SetAside`]), or it is putting the node back
+    /// on this side, where it was deleted ([`crate::LocalFolderBinding::Vacant`],
+    /// [`crate::RemoteBinding::Vacant`]).
+    Vacant,
     Unknown(UnknownCause),
 }
 
@@ -169,21 +177,38 @@ fn bind(
     }
 }
 
-/// Whether a local entry and a remote node hold the same thing for a synced node: two folders,
-/// or two files whose SHA-1 are known and equal.
+/// Which side of a synced node pdrive was restoring when it stopped before recording it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restoring {
+    Local,
+    Remote,
+}
+
+/// Whether a local entry and a remote node hold the same thing for a synced node that pdrive
+/// was restoring on one side: two files whose SHA-1 are known and equal, or two folders where
+/// the row says pdrive was putting the folder back on that side — being two folders proves
+/// nothing, the user may have made one there (ticket 027).
 fn same_node(
-    synced: Option<&SyncedKind>,
+    synced: Option<&SyncedNode>,
     local: Option<&LocalEntryKind>,
     remote: Option<&RemoteKind>,
+    restoring: Restoring,
 ) -> bool {
-    match (synced, local, remote) {
+    match (
+        synced.map(|node| (&node.kind, node.remote_binding)),
+        local,
+        remote,
+    ) {
         (
-            Some(SyncedKind::Folder { .. }),
+            Some((SyncedKind::Folder { local: binding }, remote_binding)),
             Some(LocalEntryKind::Folder(_)),
             Some(RemoteKind::Folder(_)),
-        ) => true,
+        ) => match restoring {
+            Restoring::Local => *binding == LocalFolderBinding::Vacant,
+            Restoring::Remote => remote_binding == RemoteBinding::Vacant,
+        },
         (
-            Some(SyncedKind::File(_)),
+            Some((SyncedKind::File(_), _)),
             Some(LocalEntryKind::File(file)),
             Some(RemoteKind::File(remote_file)),
         ) => file.sha1.is_some() && file.sha1 == remote_file.sha1,
@@ -286,8 +311,9 @@ pub fn pair(
     //    a. Under the synced name: hard-linked files, and the editor's save (a new inode under
     //       the synced name of a file whose inode is gone). Never for a set-aside file: its
     //       place is vacant by pdrive's doing.
-    //    b. Under the remote name, with the remote content (same SHA-1, or both folders): the
-    //       node pdrive was restoring locally when it stopped before recording it (§ 9).
+    //    b. Under the remote name, with the remote content (same SHA-1; for folders, a row
+    //       pdrive marked vacant locally): the node pdrive was restoring locally when it
+    //       stopped before recording it (§ 9).
     let mut synced_children: HashMap<(SyncedParent, &str), usize> = HashMap::new();
     for (position, node) in nodes.iter().enumerate() {
         synced_children.insert((node.parent, node.name.as_str()), position);
@@ -344,18 +370,20 @@ pub fn pair(
             continue;
         };
         let same = same_node(
-            nodes.get(position).map(|node| &node.kind),
+            nodes.get(position),
             Some(&entry.kind),
             remote_nodes.get(remote_index).map(|node| &node.kind),
+            Restoring::Local,
         );
         if same && local_of_synced.get(position) == Some(&None) {
             bind(position, index, &mut local_of_synced, &mut synced_of_local);
         }
     }
 
-    // 4. Remote, by place, parents first: under the local name, with the local content, a new
-    //    node where the synced one is gone for sure is the node pdrive was restoring remotely
-    //    when it stopped before recording it (§ 9).
+    // 4. Remote, by place, parents first: under the local name, with the local content (for
+    //    folders, a row pdrive marked vacant remotely), a new node where the synced one is gone
+    //    for sure is the node pdrive was restoring remotely when it stopped before recording it
+    //    (§ 9).
     let mut entries_by_place: HashMap<(Option<usize>, &str), usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if let LocalName::Valid(name) = &entry.name {
@@ -380,9 +408,10 @@ pub fn pair(
                 && remote_gone.get(position) == Some(&Gone::Proven)
                 && remote_of_synced.get(position) == Some(&None)
                 && same_node(
-                    nodes.get(position).map(|synced_node| &synced_node.kind),
+                    nodes.get(position),
                     entries.get(entry_index).map(|entry| &entry.kind),
                     Some(&node.kind),
+                    Restoring::Remote,
                 )
             {
                 bind(
@@ -405,6 +434,9 @@ pub fn pair(
     }
 
     // Deltas, parents first (a child's proof of deletion may come from its parent's).
+    let unreadable_somewhere = entries
+        .iter()
+        .any(|entry| matches!(entry.kind, LocalEntryKind::Folder(Completeness::Unknown(_))));
     let mut local_delta: Vec<Delta> = Vec::with_capacity(nodes.len());
     let mut remote_delta: Vec<Delta> = Vec::with_capacity(nodes.len());
     for (position, node) in nodes.iter().enumerate() {
@@ -459,22 +491,32 @@ pub fn pair(
                 },
             }
         } else {
-            let set_aside = matches!(
+            let vacant = matches!(
                 &node.kind,
                 SyncedKind::File(file) if file.local == LocalFileBinding::SetAside
+            ) || matches!(
+                node.kind,
+                SyncedKind::Folder {
+                    local: LocalFolderBinding::Vacant
+                }
             );
-            if set_aside {
-                Delta::SetAside
+            // Absent from a complete folder, the node may still be in a folder that cannot be
+            // read, moved there: no proof while one cannot (ticket 027).
+            let absent = if unreadable_somewhere {
+                Delta::Unknown(UnknownCause::AbsentWhileAFolderIsUnreadable)
+            } else {
+                Delta::Deleted(DeletionProof::AbsentFromCompleteFolder)
+            };
+            if vacant {
+                Delta::Vacant
             } else {
                 match parent_position {
-                    None => Delta::Deleted(DeletionProof::AbsentFromCompleteFolder),
+                    None => absent,
                     Some(parent_position) => {
                         match local_of_synced.get(parent_position).copied().flatten() {
                             Some(parent_index) => {
                                 match entries.get(parent_index).map(|e| &e.kind) {
-                                    Some(LocalEntryKind::Folder(Completeness::Complete)) => {
-                                        Delta::Deleted(DeletionProof::AbsentFromCompleteFolder)
-                                    }
+                                    Some(LocalEntryKind::Folder(Completeness::Complete)) => absent,
                                     _ => Delta::Unknown(UnknownCause::NotObserved),
                                 }
                             }
@@ -546,6 +588,7 @@ pub fn pair(
             }
             // Each node needs its own verdict (see `remote_gone` above).
             None => match remote.gone(&node.remote) {
+                Some(_) if node.remote_binding == RemoteBinding::Vacant => Delta::Vacant,
                 Some(gone) => Delta::Deleted(DeletionProof::Remote(gone)),
                 None => match remote
                     .position(&node.remote)

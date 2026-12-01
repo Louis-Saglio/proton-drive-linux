@@ -325,6 +325,39 @@ fn a_human_verification_shows_its_page_waits_for_enter_and_replays_once() {
     assert_eq!(world.keyring.pdrive_items().len(), 1);
 }
 
+/// A signed-out daemon takes the session's lock for a moment every minute, to look in the
+/// keyring for the session this very login stores: the login waits for it instead of telling
+/// the user to stop the daemon (review 025, A6).
+#[test]
+fn login_waits_for_a_lock_held_a_moment() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let world = World::new(&FakeLogin::new("alice", PASSWORD));
+    let folder = world.home.path().join("state/pdrive");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join("session.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(lock);
+    });
+
+    let output = world.login(&["alice", PASSWORD]);
+
+    release.join().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(world.keyring.pdrive_items().len(), 1);
+}
+
 #[test]
 fn login_is_refused_while_another_pdrive_holds_the_session() {
     let world = World::new(&FakeLogin::new("alice", PASSWORD));

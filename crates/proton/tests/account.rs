@@ -6,7 +6,9 @@
 mod common;
 
 use common::{CLIENT_UID, KEY_PASSPHRASE, alice, api, fast_policy};
-use fake_proton::{FakeAddress, FakeProton, FakeUser, address_key, legacy_address_key, user_key};
+use fake_proton::{
+    FakeAddress, FakeAddressKey, FakeProton, FakeUser, address_key, legacy_address_key, user_key,
+};
 use pdrive_proton::account::{
     AccountKeys, KeyUnlockFailure, UnlockAccountKeysError, UnlockAddressKeyError,
     UnlockKeyChainError, fetch_user_info, unlock_account_keys,
@@ -154,6 +156,47 @@ fn a_signature_over_another_token_is_invalid() {
             .as_str(),
         "first"
     );
+}
+
+/// The address key that signs is the active one flagged `Primary`, as go-proton-api reads it
+/// (`keyring.go:126-134`), wherever the API lists it; the first active key only when none is.
+#[test]
+fn the_address_key_flagged_primary_signs_even_when_it_is_not_listed_first() {
+    let (alice_key, material) =
+        user_key("fake-user-key-1", "alice@proton.test", KEY_PASSPHRASE).unwrap();
+    let account = |primary_flags: [bool; 3]| {
+        let mut user = alice();
+        user.user_keys = vec![alice_key.clone()];
+        let mut primary = address("fake-address-1", "alice@proton.test", 1, 1);
+        primary.keys = ["inactive", "older", "current"]
+            .into_iter()
+            .zip(primary_flags)
+            .map(|(id, flagged)| FakeAddressKey {
+                primary: flagged,
+                active: id != "inactive",
+                ..address_key(id, "alice@proton.test", &material, &material).unwrap()
+            })
+            .collect();
+        user.addresses = vec![primary];
+        unlock(user).unwrap()
+    };
+    let signing_key = |keys: &AccountKeys| {
+        keys.primary_address()
+            .unwrap()
+            .primary_key()
+            .unwrap()
+            .id()
+            .as_str()
+            .to_owned()
+    };
+
+    let flagged_second = account([false, false, true]);
+    // An inactive key flagged primary is not a candidate: it is never unlocked.
+    let flagged_inactive = account([true, false, false]);
+
+    assert_eq!(flagged_second.address_key_count(), 2);
+    assert_eq!(signing_key(&flagged_second), "current");
+    assert_eq!(signing_key(&flagged_inactive), "older");
 }
 
 #[test]

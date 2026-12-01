@@ -79,9 +79,45 @@ pub enum AcquireSessionLockError {
     },
 }
 
+/// How long `pdrive login` waits for the session's lock: a daemon that is signed out takes it
+/// for a round trip to the keyring (up to [`BUS_TIMEOUT`]) every minute, waiting for precisely
+/// this login. Refused at once, the login would advise to stop a daemon that does no harm.
+pub const LOGIN_LOCK_PATIENCE: Duration = Duration::from_secs(15);
+
+/// Between two attempts at a busy lock.
+const LOCK_RETRY: Duration = Duration::from_millis(250);
+
+/// What a busy lock is to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// An answer at once: the daemon (which tries again later anyway), and the commands that
+    /// would race a running daemon.
+    No,
+    /// Tried again for up to this long.
+    UpTo(Duration),
+}
+
+/// What to do about a busy lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyLock {
+    TryAgainIn(Duration),
+    GiveUp,
+}
+
+/// Pure: after a busy lock, `waited` since the first attempt.
+fn after_busy(wait: LockWait, waited: Duration) -> BusyLock {
+    match wait {
+        LockWait::UpTo(patience) if waited < patience => {
+            BusyLock::TryAgainIn(LOCK_RETRY.min(patience.saturating_sub(waited)))
+        }
+        LockWait::No | LockWait::UpTo(_) => BusyLock::GiveUp,
+    }
+}
+
 impl SessionLock {
     /// `session.lock` in `state_folder` (created 0700 if needed); the file itself holds nothing.
-    pub fn acquire(state_folder: &Path) -> Result<Self, AcquireSessionLockError> {
+    /// Held by another process, it is waited for as `wait` says.
+    pub fn acquire(state_folder: &Path, wait: LockWait) -> Result<Self, AcquireSessionLockError> {
         let path = state_folder.join("session.lock");
         let io = |source| AcquireSessionLockError::Io {
             path: path.clone(),
@@ -99,10 +135,16 @@ impl SessionLock {
             .mode(0o600)
             .open(&path)
             .map_err(io)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(AcquireSessionLockError::Busy),
-            Err(TryLockError::Error(source)) => Err(io(source)),
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => match after_busy(wait, started.elapsed()) {
+                    BusyLock::TryAgainIn(pause) => std::thread::sleep(pause),
+                    BusyLock::GiveUp => return Err(AcquireSessionLockError::Busy),
+                },
+                Err(TryLockError::Error(source)) => return Err(io(source)),
+            }
         }
     }
 }
@@ -479,4 +521,54 @@ pub fn remove(
     } else {
         Removal::Removed
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_lock_is_tried_again_only_within_the_patience() {
+        let patience = LockWait::UpTo(Duration::from_secs(15));
+        assert_eq!(
+            after_busy(patience, Duration::ZERO),
+            BusyLock::TryAgainIn(LOCK_RETRY)
+        );
+        assert_eq!(
+            after_busy(patience, Duration::from_millis(14_900)),
+            BusyLock::TryAgainIn(Duration::from_millis(100))
+        );
+        assert_eq!(
+            after_busy(patience, Duration::from_secs(15)),
+            BusyLock::GiveUp
+        );
+        assert_eq!(after_busy(LockWait::No, Duration::ZERO), BusyLock::GiveUp);
+    }
+
+    /// A signed-out daemon holds the lock a few seconds while it looks in the keyring for the
+    /// session `pdrive login` is about to store: the login waits instead of telling the user to
+    /// stop it (review 025, A6).
+    #[test]
+    fn a_lock_released_meanwhile_is_taken_and_one_kept_is_refused() {
+        let state = tempfile::tempdir().unwrap();
+        let held = SessionLock::acquire(state.path(), LockWait::No).unwrap();
+        assert!(matches!(
+            SessionLock::acquire(state.path(), LockWait::No),
+            Err(AcquireSessionLockError::Busy)
+        ));
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            SessionLock::acquire(state.path(), LockWait::UpTo(Duration::from_millis(300))),
+            Err(AcquireSessionLockError::Busy)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        let taken = SessionLock::acquire(state.path(), LockWait::UpTo(Duration::from_secs(10)));
+        release.join().unwrap();
+        assert!(taken.is_ok());
+    }
 }

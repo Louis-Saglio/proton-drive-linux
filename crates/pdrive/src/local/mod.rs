@@ -7,8 +7,8 @@
 //!   (`renameat2(RENAME_NOREPLACE)`, `mkdirat`), a file is replaced only by an exchange
 //!   (`RENAME_EXCHANGE`) whose outgoing version is checked afterwards, what goes away goes to the
 //!   XDG trash. The only removals are of pdrive's own files in `.pdrive/tmp/`: a download not
-//!   published, or a version that left by exchange and was exactly the synced one (which Proton
-//!   keeps in the file's history);
+//!   published, or a version that left by exchange and was exactly the synced one, signature and
+//!   SHA-1 (which Proton keeps in the file's history);
 //! - **preconditions checked just before the effect**: identity and signature of what an action
 //!   moves or trashes, whole content of a folder sent to the trash;
 //! - **paths resolved by descriptors**, from the root, never through a symbolic link nor into
@@ -30,11 +30,56 @@ use std::path::{Path, PathBuf};
 
 use pdrive_engine::{
     ConflictLabel, ConflictTime, LocalEntryKind, LocalExpectation, LocalFileState, LocalIdentity,
-    LocalName, LocalObservation, LocalPath, NodeName, RESERVED_ROOT_NAME,
+    LocalName, LocalObservation, LocalPath, NodeName, RESERVED_ROOT_NAME, Sha1Digest,
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 
 use scan::{HashPolicy, LocalScan, ScanError};
+
+// =============================================================================================
+// Test seam: the disk failing after the fact
+// =============================================================================================
+
+/// A step of an effect on the disk that the unit tests make fail, as a full or failing disk
+/// would: what goes wrong after a rename that already happened cannot be provoked on a healthy
+/// disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskStep {
+    /// The `fsync` of the folders a rename touched.
+    Flush,
+    /// The `statx` of the version a replacement exchanged out.
+    Examine,
+    /// The `RENAME_EXCHANGE` of a replacement.
+    Exchange,
+    /// The removal of a file of `.pdrive/tmp/`.
+    RemoveTemporary,
+}
+
+/// Outside the unit tests, nothing is injected.
+#[cfg(not(test))]
+pub(crate) fn injected_failure(_step: DiskStep) -> Option<Errno> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread: the tests run in parallel.
+    static FAILING: std::cell::RefCell<Vec<DiskStep>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn injected_failure(step: DiskStep) -> Option<Errno> {
+    FAILING
+        .with(|failing| failing.borrow().contains(&step))
+        .then_some(Errno::IO)
+}
+
+/// From now on, on this thread, these steps fail with `EIO`.
+#[cfg(test)]
+pub(crate) fn fail_on_this_thread(steps: &[DiskStep]) {
+    FAILING.with(|failing| *failing.borrow_mut() = steps.to_vec());
+}
 
 // =============================================================================================
 // The port
@@ -189,21 +234,64 @@ pub struct Trashed {
     pub trashed_as: PathBuf,
 }
 
+/// The synced version a replacement expects to exchange out: only that version, proved by its
+/// content, is removed (ARCHITECTURE § 8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncedVersion {
+    pub state: LocalFileState,
+    /// Its content as `synced` records it. `None`: nothing proves the version that leaves
+    /// unchanged, and it is kept like an edited one.
+    pub sha1: Option<Sha1Digest>,
+}
+
 /// What became of the version a replacement exchanged out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviousVersion {
-    /// It was exactly the synced version, which Proton keeps in the file's history: removed.
+    /// It was exactly the synced version (signature and SHA-1), which Proton keeps in the
+    /// file's history: removed.
     Removed,
-    /// It was edited meanwhile: kept beside the file under a conflict-copy name.
-    KeptAsConflictCopy {
-        copy: LocalPath,
-        identity: LocalIdentity,
-    },
+    /// It was exactly the synced version, but its removal failed, for this reason: left in
+    /// `.pdrive/tmp/`, where the next startup cleanup sends it to the XDG trash.
+    UnchangedLeftInTemporaries { reason: String },
+    /// It was edited meanwhile (or could not be proved unchanged): kept beside the file under a
+    /// conflict-copy name.
+    KeptAsConflictCopy { copy: LocalPath },
     /// It was edited meanwhile and no conflict copy could be made: in the XDG trash.
     Trashed(Trashed),
-    /// Neither could be done (or the removal failed), for this reason: left in `.pdrive/tmp/`,
-    /// where the next startup cleanup sends it to the XDG trash.
+    /// It was edited meanwhile and neither could be done, for this reason: left in
+    /// `.pdrive/tmp/`, where the next startup cleanup sends it to the XDG trash.
     LeftInTemporaries { reason: String },
+}
+
+/// Whether an effect that happened is known to survive a power cut. Once a rename has taken
+/// place, a failed `fsync` no longer undoes anything: the effect is reported done, with this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Durability {
+    Durable,
+    /// The `fsync` of a folder it touched failed, for this reason: a power cut could still undo
+    /// the rename.
+    Unconfirmed {
+        reason: String,
+    },
+}
+
+impl Durability {
+    /// The first doubt of the two.
+    #[must_use]
+    pub fn and(self, then: Self) -> Self {
+        match self {
+            Self::Durable => then,
+            Self::Unconfirmed { .. } => self,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The file as written, before it took its name: an edit made right after the publication
+    /// differs from it, and is seen as an edit.
+    pub state: LocalFileState,
+    pub durability: Durability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +300,7 @@ pub struct Replaced {
     /// differs from it, and is seen as an edit.
     pub state: LocalFileState,
     pub previous: PreviousVersion,
+    pub durability: Durability,
 }
 
 /// A leftover of `.pdrive/tmp/` sent to the XDG trash at startup.
@@ -432,22 +521,25 @@ pub trait LocalFs {
     fn discard_temp(&mut self, temp: Self::Temp);
 
     /// Gives a verified download its name, which must be free: a file that took it meanwhile is
-    /// never replaced. Consumes the temporary file, published or removed.
+    /// never replaced. Consumes the temporary file, published or removed. Once published, it is
+    /// never an error: a failed `fsync` is said in [`Published::durability`].
     fn publish_new(
         &mut self,
         temp: Self::Temp,
         target: &LocalPath,
-    ) -> Result<LocalFileState, PublishNewError>;
+    ) -> Result<Published, PublishNewError>;
 
     /// Replaces the file at `target` by a verified download, by an exchange of the two names;
-    /// the version that left is then compared with `expected` (the synced one): equal, it is
-    /// removed; different (edited during the download), it is kept as a conflict copy named
-    /// with `label`. Consumes the temporary file.
+    /// the version that left is then compared with `expected` (the synced one): the same
+    /// signature and the same SHA-1, it is removed; otherwise (edited during the download, or
+    /// not provably unchanged), it is kept as a conflict copy named with `label`. Consumes the
+    /// temporary file. Once exchanged, it is never an error: a failed `fsync` is said in
+    /// [`Replaced::durability`].
     fn replace(
         &mut self,
         temp: Self::Temp,
         target: &LocalPath,
-        expected: &LocalFileState,
+        expected: &SyncedVersion,
         label: &ConflictLabel,
     ) -> Result<Replaced, ReplaceError>;
 
@@ -576,8 +668,9 @@ impl PartFile {
     /// Gives the part file its target's name, durably: `fsync` of the content, then
     /// `renameat2(RENAME_NOREPLACE)`, which fails rather than replace a file that took the name
     /// meanwhile, then `fsync` of the folder so that the rename itself survives a crash. On any
-    /// failure the part file is removed.
-    pub(crate) fn publish(self) -> Result<(), PublishError> {
+    /// failure before the rename the part file is removed; after it, the download is in place
+    /// and a failed `fsync` of the folder is only a doubt, returned.
+    pub(crate) fn publish(self) -> Result<Durability, PublishError> {
         if let Err(error) = self.file.sync_all() {
             self.discard();
             return Err(PublishError::Sync(error));
@@ -601,9 +694,16 @@ impl PartFile {
             _ => PathBuf::from("."),
         };
         // The content is already under its name; only a crash right now could lose the rename.
-        File::open(&folder)
-            .and_then(|folder| folder.sync_all())
-            .map_err(PublishError::Sync)
+        let flushed = match injected_failure(DiskStep::Flush) {
+            Some(error) => Err(std::io::Error::from(error)),
+            None => File::open(&folder).and_then(|folder| folder.sync_all()),
+        };
+        Ok(match flushed {
+            Ok(()) => Durability::Durable,
+            Err(error) => Durability::Unconfirmed {
+                reason: error.to_string(),
+            },
+        })
     }
 }
 
@@ -621,6 +721,27 @@ mod tests {
 
         part.publish().unwrap();
 
+        assert_eq!(std::fs::read(&target).unwrap(), b"verified");
+        assert!(!directory.path().join("report.pdf.pdrive-part").exists());
+    }
+
+    #[test]
+    fn a_failed_flush_after_the_rename_is_a_doubt_not_a_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("report.pdf");
+        let mut part = PartFile::create(&target).unwrap();
+        part.writer().write_all(b"verified").unwrap();
+        fail_on_this_thread(&[DiskStep::Flush]);
+
+        let published = part.publish();
+        fail_on_this_thread(&[]);
+
+        // In place, under its name: an error would make a second `pdrive get` refuse a target
+        // that exists.
+        assert!(
+            matches!(published, Ok(Durability::Unconfirmed { .. })),
+            "{published:?}"
+        );
         assert_eq!(std::fs::read(&target).unwrap(), b"verified");
         assert!(!directory.path().join("report.pdf.pdrive-part").exists());
     }

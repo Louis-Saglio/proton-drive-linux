@@ -257,10 +257,33 @@ pub enum SyncedParent {
 pub enum LocalFileBinding {
     /// The local file that held the synced content, as it was then.
     Bound(LocalFileState),
-    /// pdrive itself renamed the local version away as a conflict copy: the place is vacant by
-    /// pdrive's doing, which is never a deletion by the user (note 12 B19) — the remote version
-    /// is fetched again.
+    /// The place is vacant by pdrive's doing, which is never a deletion by the user (note 12
+    /// B19): pdrive renamed the local version away as a conflict copy, or it is putting back a
+    /// folder this file was in (ticket 027). The remote version is fetched again.
     SetAside,
+}
+
+/// The local side of a synced folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFolderBinding {
+    /// The local folder that was synced.
+    Bound(LocalIdentity),
+    /// Deleted locally, and being put back by pdrive (the remote side moved it, or it was in
+    /// such a folder): its absence is pdrive's doing, never a deletion (ticket 027). Only a
+    /// folder in this state is recognized by its place alone, as the one pdrive created there.
+    Vacant,
+}
+
+/// The remote side of a synced node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteBinding {
+    /// The row's link is the node (or was: its delta says what became of it).
+    Bound,
+    /// The link was deleted remotely, and pdrive is putting the node back there (the local side
+    /// moved it, or it was in such a folder): its absence is pdrive's doing, never a deletion
+    /// (ticket 027). Only a remote folder at the local place of a row in this state is
+    /// recognized by its place alone, as the one pdrive created there.
+    Vacant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +295,7 @@ pub struct SyncedFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncedKind {
-    Folder { local: LocalIdentity },
+    Folder { local: LocalFolderBinding },
     File(SyncedFile),
 }
 
@@ -283,6 +306,7 @@ pub struct SyncedNode {
     pub parent: SyncedParent,
     pub name: NodeName,
     pub remote: LinkId,
+    pub remote_binding: RemoteBinding,
     pub kind: SyncedKind,
 }
 
@@ -298,12 +322,17 @@ impl SyncedNode {
     #[must_use]
     pub fn local_identity(&self) -> Option<LocalIdentity> {
         match &self.kind {
-            SyncedKind::Folder { local } => Some(*local),
+            SyncedKind::Folder {
+                local: LocalFolderBinding::Bound(identity),
+            } => Some(*identity),
             SyncedKind::File(SyncedFile {
                 local: LocalFileBinding::Bound(state),
                 ..
             }) => Some(state.identity),
-            SyncedKind::File(SyncedFile {
+            SyncedKind::Folder {
+                local: LocalFolderBinding::Vacant,
+            }
+            | SyncedKind::File(SyncedFile {
                 local: LocalFileBinding::SetAside,
                 ..
             }) => None,

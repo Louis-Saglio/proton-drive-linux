@@ -8,7 +8,7 @@
 //! The watcher runs on its own thread so that the kernel's queue is drained while the daemon's
 //! control thread is busy (a long transfer): events pile up in the channel, not in the kernel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
@@ -44,6 +44,14 @@ pub enum Coverage {
     /// The watch limit (`/proc/sys/fs/inotify/max_user_watches`) is reached: some folders
     /// change unseen.
     LimitReached { watched: usize },
+    /// The kernel refused the watch of these folders, for another reason than the limit
+    /// (`EACCES`, `ENOMEM`…): they change unseen, and are tried again every minute. `first` and
+    /// its `reason`, to say which.
+    FoldersUnwatched {
+        folders: usize,
+        first: PathBuf,
+        reason: Errno,
+    },
     /// The root itself is not watched (missing, unmounted, replaced): tried again every second.
     RootUnwatched,
     /// inotify cannot be used at all.
@@ -67,6 +75,10 @@ const EVENTS: WatchFlags = WatchFlags::CREATE
 /// How long the watcher waits for events before it looks at the root again, when lost.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often the folders refused a watch are tried again: a `chmod` gives no event to the
+/// watcher of a folder it cannot read.
+const UNWATCHED_RETRY: Duration = Duration::from_mins(1);
+
 /// One event as read, its name copied out of the reading buffer.
 struct Event {
     watch: i32,
@@ -78,8 +90,10 @@ struct Event {
 enum Refused {
     /// The watch limit: no more watches for anyone.
     Limit,
-    /// This folder only (gone meanwhile, unreadable, not a folder any more).
-    Folder,
+    /// Gone meanwhile, or not a folder any more: nothing to watch there.
+    Gone,
+    /// The folder is there, but the kernel refused its watch (`EACCES`, `ENOMEM`…).
+    Folder(Errno),
 }
 
 struct Watches {
@@ -90,7 +104,12 @@ struct Watches {
     root_watch: Option<i32>,
     /// Test seam: at most this many watches, as if `max_user_watches` were that low.
     limit: Option<usize>,
+    /// The watch limit and the root; the folders refused one by one are in `unwatched`
+    /// ([`Watches::coverage`] says both).
     coverage: Coverage,
+    /// Folders the kernel refused to watch, by path, with why: they and what is below them
+    /// change unseen until [`Watches::watch_again`] succeeds.
+    unwatched: BTreeMap<PathBuf, Errno>,
 }
 
 impl Watches {
@@ -104,19 +123,33 @@ impl Watches {
         match inotify::add_watch(&self.inotify, self.root.join(relative), EVENTS) {
             Ok(watch) => Ok(watch),
             Err(Errno::NOSPC) => Err(Refused::Limit),
-            Err(_) => Err(Refused::Folder),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Err(Refused::Gone),
+            Err(error) => Err(Refused::Folder(error)),
+        }
+    }
+
+    /// What is watched, as the daemon is told: a folder refused its watch makes it partial.
+    fn coverage(&self) -> Coverage {
+        match (&self.coverage, self.unwatched.first_key_value()) {
+            (Coverage::Complete, Some((first, reason))) => Coverage::FoldersUnwatched {
+                folders: self.unwatched.len(),
+                first: first.clone(),
+                reason: *reason,
+            },
+            (coverage, _) => coverage.clone(),
         }
     }
 
     /// Watches `start` and every folder below it (on the root's file system, never through a
     /// link); returns the files and folders found, for the daemon to treat as just written.
-    /// Stops at the watch limit.
+    /// Stops at the watch limit; a folder refused its watch is remembered, not walked.
     fn add_tree(&mut self, start: &Path, root_device: u64) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let mut pending = vec![start.to_path_buf()];
         while let Some(folder) = pending.pop() {
             match self.add(&folder) {
                 Ok(watch) => {
+                    self.unwatched.remove(&folder);
                     self.paths.insert(watch, folder.clone());
                 }
                 Err(Refused::Limit) => {
@@ -125,7 +158,11 @@ impl Watches {
                     };
                     return found;
                 }
-                Err(Refused::Folder) => continue,
+                Err(Refused::Gone) => continue,
+                Err(Refused::Folder(reason)) => {
+                    self.unwatched.insert(folder, reason);
+                    continue;
+                }
             }
             let Ok(entries) = std::fs::read_dir(self.root.join(&folder)) else {
                 continue;
@@ -166,6 +203,7 @@ impl Watches {
         };
         let previous: HashSet<i32> = self.paths.keys().copied().collect();
         self.paths.clear();
+        self.unwatched.clear();
         self.coverage = Coverage::Complete;
         self.add_tree(Path::new(""), root_device);
         self.root_watch = self
@@ -188,7 +226,34 @@ impl Watches {
             let _ = inotify::remove_watch(&self.inotify, *watch);
         }
         self.paths.clear();
+        self.unwatched.clear();
         self.root_watch = None;
+    }
+
+    /// The folders refused a watch, tried again: a `chmod +r` gives no event. Those watched now
+    /// come with what they hold (themselves included), which may have changed unseen.
+    fn watch_again(&mut self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        if self.coverage != Coverage::Complete || self.unwatched.is_empty() {
+            return found;
+        }
+        let Ok(root_device) = std::fs::metadata(&self.root).map(|metadata| metadata.dev()) else {
+            return found;
+        };
+        let folders: Vec<PathBuf> = self.unwatched.keys().cloned().collect();
+        for folder in folders {
+            if self.coverage != Coverage::Complete {
+                break;
+            }
+            self.unwatched.remove(&folder);
+            let watched = self.paths.len();
+            let below = self.add_tree(&folder, root_device);
+            if self.paths.len() > watched {
+                found.push(folder);
+                found.extend(below);
+            }
+        }
+        found
     }
 
     /// What a batch of events says; the watches follow the folders that appeared, moved or
@@ -326,12 +391,14 @@ pub fn spawn(
                 root_watch: None,
                 limit: max_watches,
                 coverage: Coverage::Complete,
+                unwatched: BTreeMap::new(),
             };
             watches.rewalk();
-            let mut told = watches.coverage.clone();
+            let mut told = watches.coverage();
             if !send(WatchSignal::Coverage(told.clone())) {
                 return;
             }
+            let mut tried_again = std::time::Instant::now();
             // Room for a few hundred events per read; the kernel never splits one.
             let mut buffer = vec![MaybeUninit::<u8>::uninit(); 64 * 1024];
             let timeout = Timespec {
@@ -365,8 +432,12 @@ pub fn spawn(
                     // Whatever happened while the root was away was not seen.
                     lost = watches.coverage != Coverage::RootUnwatched;
                 }
-                if watches.coverage != told {
-                    told = watches.coverage.clone();
+                if tried_again.elapsed() >= UNWATCHED_RETRY {
+                    tried_again = std::time::Instant::now();
+                    changed.extend(watches.watch_again());
+                }
+                if watches.coverage() != told {
+                    told = watches.coverage();
                     if !send(WatchSignal::Coverage(told.clone())) {
                         return;
                     }
@@ -379,4 +450,74 @@ pub fn spawn(
                 }
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn watches(root: &Path) -> Watches {
+        Watches {
+            inotify: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap(),
+            root: root.to_path_buf(),
+            paths: HashMap::new(),
+            root_watch: None,
+            limit: None,
+            coverage: Coverage::Complete,
+            unwatched: BTreeMap::new(),
+        }
+    }
+
+    /// A folder the kernel refuses to watch (here `EACCES`) is not called watched, and is
+    /// watched once it can be: before, it stayed unwatched with a `Complete` coverage, its
+    /// changes seen only by the scan of every 6 hours (review 025, B6).
+    #[test]
+    fn a_folder_refused_a_watch_is_said_unwatched_and_watched_again_later() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir_all(root.join("locked/inner")).unwrap();
+        std::fs::create_dir(root.join("open")).unwrap();
+        let locked = root.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Running as root: permissions refuse nothing, the case cannot be made.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let mut watches = watches(&root);
+
+        watches.rewalk();
+        let coverage = watches.coverage();
+        // Nothing to retry while it stays refused.
+        let found = watches.watch_again();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            coverage,
+            Coverage::FoldersUnwatched {
+                folders: 1,
+                first: PathBuf::from("locked"),
+                reason: Errno::ACCESS,
+            }
+        );
+        assert!(found.is_empty(), "{found:?}");
+        let found = watches.watch_again();
+        assert_eq!(watches.coverage(), Coverage::Complete);
+        assert_eq!(
+            found,
+            vec![PathBuf::from("locked"), PathBuf::from("locked/inner")]
+        );
+        // Watched indeed: a file written below it is an event.
+        std::fs::write(root.join("locked/inner/new.txt"), b"x").unwrap();
+        let mut buffer = vec![MaybeUninit::<u8>::uninit(); 64 * 1024];
+        let events = read_events(&watches.inotify, &mut buffer).unwrap();
+        let (changed, lost) = watches.digest(events);
+        assert!(!lost);
+        assert!(
+            changed.contains(&PathBuf::from("locked/inner/new.txt")),
+            "{changed:?}"
+        );
+    }
 }

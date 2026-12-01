@@ -18,8 +18,8 @@ use sha1::Digest as _;
 
 use super::{
     DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, SeenFile, UnexpectedLink,
-    UnlockedFolder, check_sandbox, decode_node_keeping_file_key, own_public_keys, present,
-    read_links,
+    UnlockedFolder, check_sandbox, classify_link, decode_node_keeping_file_key, own_public_keys,
+    present, read_links,
 };
 use crate::account::ByteCount;
 use crate::api::{
@@ -535,8 +535,7 @@ impl DriveClient<'_> {
             .as_ref()
             .and_then(|raw| raw.active_revision.as_ref())
             .map(|raw| &raw.revision_id);
-        if current.link.kind != 2
-            || current.link.state != 1
+        if classify_link(current) != Ok((NodeKind::File, NodeState::Active))
             || current.link.parent_link_id.as_ref() != Some(&parent.link_id)
             || current_revision != Some(&revision)
         {

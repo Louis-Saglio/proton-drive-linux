@@ -38,6 +38,7 @@ use super::{
     ReadPlacementsError, RemoteDrive, RemotePlace, TrashError, UploadError, UploadRevisionError,
     UploadedFile, UploadedRevision,
 };
+use crate::local::fs::TornRead;
 use crate::state::EventCursor;
 
 /// How long a read by ID may lag behind a write on Proton (note 10 § 8.2, I6: the web client
@@ -45,8 +46,13 @@ use crate::state::EventCursor;
 /// fake server of the tests has no replicas.
 const PROTON_READ_DELAY: DelaySeconds = DelaySeconds(3);
 
-/// Longest chain of folders not yet unlocked that is unlocked to decrypt one node.
-const MAX_UNLOCK_DEPTH: usize = 64;
+/// Parents read by one batch of the walk up from a folder not yet unlocked.
+const UNLOCK_BATCH: usize = 64;
+
+/// Batches of the walk at most: 4096 folders, more than a local path can hold (`PATH_MAX`, 4096
+/// bytes, is at most 2048 components). Only a server that kept inventing parents reaches it; a
+/// chain that loops is stopped as soon as a folder comes back.
+const MAX_UNLOCK_BATCHES: usize = 64;
 
 /// Whether a folder is below the synced root, its key now at hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,9 +254,17 @@ fn proton_time(modified: ModificationTime) -> Option<proton_drive::ModificationT
     proton_drive::ModificationTime::from_unix(modified.seconds(), modified.nanoseconds())
 }
 
-/// Whether the local file stopped matching what was announced while it was read.
+/// Whether the local file stopped matching what was announced while it was read: more bytes
+/// than its size, or the torn read [`DiskSource`](crate::local::fs::DiskSource) detects. Any
+/// other read error (`EIO`…) is a failure of its own, not a change to replan for.
 fn source_changed(cause: &AbortCause) -> bool {
-    matches!(cause, AbortCause::SizeChanged { .. } | AbortCause::Read(_))
+    match cause {
+        AbortCause::SizeChanged { .. } => true,
+        AbortCause::Read(error) => error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<TornRead>),
+        _ => false,
+    }
 }
 
 impl<'a> ProtonDrive<'a> {
@@ -355,33 +369,38 @@ impl UnlockError {
 impl ProtonDrive<'_> {
     /// Makes the key of `folder` available if it is below the synced root: reads its chain of
     /// parents up to a folder already unlocked, then decrypts it downwards. `outside` remembers,
-    /// for one read, the folders found not to be below it.
+    /// for one read, the folders found not to be below it. The chain is read by batches of
+    /// [`UNLOCK_BATCH`] until it ends: cut after one batch, a node deeper than that below the
+    /// synced root would read as elsewhere on the volume, at every call (review 025, B8).
     fn unlock(
         &mut self,
         folder: &ids::LinkId,
         outside: &mut HashSet<ids::LinkId>,
     ) -> Result<Reach, UnlockError> {
         let mut chain: Vec<ids::LinkId> = Vec::new();
+        let mut walked: HashSet<ids::LinkId> = HashSet::new();
         let mut current = folder.clone();
         let mut reached = false;
-        for _ in 0..MAX_UNLOCK_DEPTH {
-            if self.folder_key(&current).is_some() {
-                reached = true;
-                break;
-            }
-            if outside.contains(&current) {
-                break;
-            }
-            chain.push(current.clone());
-            let placement =
-                read_link_states(self.client, self.my_files, std::slice::from_ref(&current))
-                    .map_err(UnlockError::Placement)?;
-            match placement
-                .get(&current)
-                .and_then(|state| state.parent.clone())
-            {
-                Some(parent) => current = parent,
-                None => break,
+        'walk: for _ in 0..MAX_UNLOCK_BATCHES {
+            for _ in 0..UNLOCK_BATCH {
+                if self.folder_key(&current).is_some() {
+                    reached = true;
+                    break 'walk;
+                }
+                if outside.contains(&current) || !walked.insert(current.clone()) {
+                    break 'walk;
+                }
+                chain.push(current.clone());
+                let placement =
+                    read_link_states(self.client, self.my_files, std::slice::from_ref(&current))
+                        .map_err(UnlockError::Placement)?;
+                match placement
+                    .get(&current)
+                    .and_then(|state| state.parent.clone())
+                {
+                    Some(parent) => current = parent,
+                    None => break 'walk,
+                }
             }
         }
         if !reached {
@@ -1152,5 +1171,146 @@ mod tests {
         assert_eq!(read.iter().map(engine_link).collect::<Vec<_>>(), [valid]);
         let both = [engine_link(&read[0]), invalid];
         assert!(proton_links(&both).is_err());
+    }
+
+    /// A new process has no folder key below the synced root but the root's: a node read by ID
+    /// is decrypted by walking up its parents. Cut after one batch of them, a node deeper than
+    /// that read as one elsewhere on the volume, at every call (review 025, B8).
+    #[test]
+    fn a_node_deeper_than_one_batch_of_parents_is_decrypted() {
+        use fake_proton::{DriveBuilder, FakeProton, FakeUser, FileSpec};
+        use pdrive_proton::api::{ApiBase, ApiClient, NetworkPolicy};
+        use pdrive_proton::sandbox::Sandbox;
+        use pdrive_proton::session::{
+            AccessToken, ClientUid, KeyPassphrase, MemorySessionStore, RefreshToken, Session, Uid,
+        };
+
+        const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
+        let (user, address_key) =
+            FakeUser::generated_with_address_key("alice", "alice@proton.test", KEY_PASSPHRASE)
+                .unwrap();
+        let mut builder =
+            DriveBuilder::new(&address_key, "fake-address-1", "alice@proton.test").unwrap();
+        let mut parent = builder.root();
+        for _ in 0..UNLOCK_BATCH + 6 {
+            parent = builder.folder(&parent, "d").unwrap();
+        }
+        let file = builder
+            .file(
+                &parent,
+                "f.txt",
+                &FileSpec {
+                    size: 3,
+                    sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
+                    modification_time: "2026-11-20T08:00:00.000Z".to_owned(),
+                },
+            )
+            .unwrap();
+        let fake = FakeProton::start(FakeUser {
+            drive: Some(builder.build()),
+            ..user
+        })
+        .unwrap();
+        let tokens = fake.open_session();
+        let session = Session::new(
+            Uid::new(tokens.uid.clone()),
+            AccessToken::new(tokens.access_token.clone()),
+            RefreshToken::new(tokens.refresh_token.clone()),
+            KeyPassphrase::new(KEY_PASSPHRASE.to_vec()),
+            ClientUid::new("pdrive-test-client".to_owned()).unwrap(),
+        );
+        let policy = NetworkPolicy {
+            requests_per_second: std::num::NonZeroU32::new(1_000_000).unwrap(),
+            burst: std::num::NonZeroU32::new(1_000).unwrap(),
+            ..NetworkPolicy::PRODUCTION
+        };
+        let client = AuthenticatedClient::new(
+            ApiClient::new(ApiBase::loopback(fake.base_url()).unwrap(), policy),
+            Box::new(MemorySessionStore::new(session)),
+        )
+        .unwrap();
+        let info = pdrive_proton::account::fetch_user_info(&client).unwrap();
+        let account = pdrive_proton::account::unlock_account_keys(&client, &info.keys).unwrap();
+        let my_files = proton_drive::open_my_files(&client, &account).unwrap();
+        let mut drive = ProtonDrive::new(
+            &client,
+            &account,
+            &my_files,
+            DriveClient::new(&client, &account, &my_files, Sandbox::Unrestricted),
+            Resolved::Root(&my_files),
+        );
+
+        let file = LinkId(file.into());
+        let read = drive.read_nodes(std::slice::from_ref(&file)).unwrap();
+
+        assert!(
+            matches!(
+                &read[&file].state,
+                ReadState::Active {
+                    name: MirrorName::Decrypted(name),
+                    kind: MirrorKind::File(_),
+                } if name == "f.txt"
+            ),
+            "{:?}",
+            read[&file]
+        );
+    }
+
+    /// A disk that fails to read is not a file that keeps changing: replanned three times, it
+    /// would end as "it kept changing" instead of the error it is.
+    #[test]
+    fn only_a_torn_read_is_a_source_that_changed() {
+        use std::io::{Read as _, Write as _};
+
+        let failing = AbortCause::Read(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+        assert!(!source_changed(&failing));
+        let unrelated =
+            AbortCause::Read(std::io::Error::other("the file changed while it was read"));
+        assert!(!source_changed(&unrelated));
+
+        // The torn read as `DiskSource` reports it.
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"version one, the whole of it").unwrap();
+        let mut disk = crate::local::fs::DiskFs::open(&root, &scratch.path().join("data")).unwrap();
+        let scan =
+            crate::local::LocalFs::scan(&disk, &crate::local::scan::HashPolicy::default()).unwrap();
+        let entry = scan
+            .observation
+            .entries()
+            .iter()
+            .find(|entry| {
+                matches!(&entry.name, pdrive_engine::LocalName::Valid(name) if name.as_str() == "a.txt")
+            })
+            .unwrap();
+        let pdrive_engine::LocalEntryKind::File(file) = &entry.kind else {
+            panic!("{entry:?}")
+        };
+        let state = pdrive_engine::LocalFileState {
+            identity: entry.identity,
+            signature: file.signature,
+        };
+        let path = pdrive_engine::LocalPath::new(vec![
+            pdrive_engine::NodeName::new("a.txt".to_owned()).unwrap(),
+        ])
+        .unwrap();
+        let mut source = crate::local::LocalFs::open_source(&mut disk, &path, &state).unwrap();
+        let mut start = [0_u8; 4];
+        source.read_exact(&mut start).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("a.txt"))
+            .unwrap()
+            .write_all(b"VERSION TWO")
+            .unwrap();
+        let torn = source.read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(source_changed(&AbortCause::Read(torn)));
+        assert!(source_changed(&AbortCause::SizeChanged {
+            declared: ByteCount::new(1),
+            read: ByteCount::new(2),
+        }));
     }
 }

@@ -10,7 +10,7 @@ use pdrive_engine::guards::{
     RemoteRootObservation, RemoteRootRecord, RemoteRootStatus, RootMarker, RootProblem,
     check_roots, hold_deletions,
 };
-use pdrive_engine::{LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
+use pdrive_engine::{ActionId, LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
 
 const ROOT_IDENTITY: LocalIdentity = LocalIdentity {
     device: 1,
@@ -369,4 +369,41 @@ fn what_needs_a_held_deletion_is_held_too() {
             .iter()
             .any(|held| matches!(held.cause, HoldCause::DependsOnHeld(_)))
     );
+}
+
+/// Ticket 027 (review E3): a node to trash that sits where another must go is parked under a
+/// hidden name first; while its trash waits, so does the parking, or the user's folder would
+/// stay hidden under `.pdrive-swap-…` for as long as the deletion waits.
+#[test]
+fn the_parking_of_a_held_trash_is_held_too() {
+    let mut world = many_files(20);
+    world.synced_folder("A");
+    world.synced_file("A/A", "v3");
+    world.synced_folder("c");
+    world.remote_move("A", "c/a");
+    world.remote_move("c/a/A", "A");
+    world.remote_trash("c");
+    assert_eq!(
+        world.describe(&world.plan()),
+        [
+            "trash-local c",
+            "move-local A -> .pdrive-swap-1-A",
+            "move-local .pdrive-swap-1-A/A -> A",
+            "trash-local .pdrive-swap-1-A",
+        ]
+    );
+    for mode in [RemoteMode::Bootstrap, RemoteMode::Resync] {
+        let (kept, causes, _) = guarded(&world, mode, DeletionAllowance::Confirmed);
+        assert_eq!(kept, Vec::<String>::new(), "{mode:?}");
+        assert_eq!(
+            causes,
+            [
+                HoldCause::RemoteNotSteady,
+                HoldCause::RemoteNotSteady,
+                HoldCause::DependsOnHeld(ActionId(1)),
+                HoldCause::RemoteNotSteady,
+            ],
+            "{mode:?}"
+        );
+    }
 }

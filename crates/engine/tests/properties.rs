@@ -42,8 +42,8 @@ use pdrive_engine::guards::{
     hold_deletions,
 };
 use pdrive_engine::{
-    Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalIdentity, Plan, PlannedAction,
-    RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
+    Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalFolderBinding, LocalIdentity,
+    Plan, PlannedAction, RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -1222,7 +1222,12 @@ impl Run {
     fn row_identity(&self, id: SyncedId) -> Option<LocalIdentity> {
         let row = self.world.synced.get(&id.0)?;
         match &row.kind {
-            SyncedKind::Folder { local } => Some(*local),
+            SyncedKind::Folder {
+                local: LocalFolderBinding::Bound(local),
+            } => Some(*local),
+            SyncedKind::Folder {
+                local: LocalFolderBinding::Vacant,
+            } => None,
             SyncedKind::File(file) => match file.local {
                 LocalFileBinding::Bound(state) => Some(state.identity),
                 LocalFileBinding::SetAside => None,
@@ -1279,7 +1284,7 @@ impl Run {
                     .world
                     .synced
                     .values()
-                    .find(|row| matches!(row.kind, SyncedKind::Folder { local } if local == node.identity))
+                    .find(|row| matches!(row.kind, SyncedKind::Folder { local: LocalFolderBinding::Bound(local) } if local == node.identity))
                 {
                     frozen_rows.push((row.id, None));
                 }

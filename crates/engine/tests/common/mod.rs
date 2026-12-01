@@ -14,11 +14,11 @@ use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, Completeness, ConflictLabel, ConflictTime, ContentSignature, DeviceName,
     FileSize, HardLinks, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalExpectation,
-    LocalFile, LocalFileBinding, LocalFileState, LocalIdentity, LocalName, LocalObservation,
-    ModificationTime, NodeName, Plan, RecordKind, RemoteFile, RemoteFolderRef, RemoteGone,
-    RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId, RowRef, Sha1Digest, Subject,
-    SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedParentRef, SyncedTree,
-    UnknownReason, UnsupportedKind, reconcile,
+    LocalFile, LocalFileBinding, LocalFileState, LocalFolderBinding, LocalIdentity, LocalName,
+    LocalObservation, ModificationTime, NodeName, Plan, RecordKind, RemoteBinding, RemoteFile,
+    RemoteFolderRef, RemoteGone, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId,
+    RowRef, Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent,
+    SyncedParentRef, SyncedTree, UnknownReason, UnsupportedKind, reconcile,
 };
 
 pub const ROOT: &str = "ROOT";
@@ -232,7 +232,10 @@ impl World {
                 parent,
                 name: name(&leaf),
                 remote: LinkId(link.into()),
-                kind: SyncedKind::Folder { local: identity },
+                remote_binding: RemoteBinding::Bound,
+                kind: SyncedKind::Folder {
+                    local: LocalFolderBinding::Bound(identity),
+                },
             },
         );
     }
@@ -282,6 +285,7 @@ impl World {
                 parent,
                 name: name(&leaf),
                 remote: LinkId(link.into()),
+                remote_binding: RemoteBinding::Bound,
                 kind: SyncedKind::File(SyncedFile {
                     local: LocalFileBinding::Bound(LocalFileState {
                         identity,
@@ -1140,6 +1144,8 @@ impl World {
                 skipped.insert(planned.id);
                 continue;
             }
+            // Written with the intent, before the effect: whatever becomes of the effect.
+            self.mark_vacant(&planned.action);
             match mishaps.get(&planned.id) {
                 None => {
                     if self.run_one(planned, &mut rows, &mut links) == Effect::Refused {
@@ -1174,6 +1180,29 @@ impl World {
         done
     }
 
+    /// What the executor writes with the intent of a folder creation (ARCHITECTURE § 9): the
+    /// rows it puts back, marked vacant on that side.
+    fn mark_vacant(&mut self, action: &Action) {
+        let (vacates, local) = match action {
+            Action::CreateLocalFolder { vacates, .. } => (vacates, true),
+            Action::CreateRemoteFolder { vacates, .. } => (vacates, false),
+            _ => return,
+        };
+        for id in vacates {
+            let Some(row) = self.synced.get_mut(&id.0) else {
+                continue;
+            };
+            if local {
+                match &mut row.kind {
+                    SyncedKind::Folder { local } => *local = LocalFolderBinding::Vacant,
+                    SyncedKind::File(file) => file.local = LocalFileBinding::SetAside,
+                }
+            } else {
+                row.remote_binding = RemoteBinding::Vacant;
+            }
+        }
+    }
+
     fn run_one(
         &mut self,
         planned: &pdrive_engine::PlannedAction,
@@ -1197,7 +1226,9 @@ impl World {
                         RowRef::Existing(id) => id.0,
                     };
                     let kind = match &record.kind {
-                        RecordKind::Folder { local } => SyncedKind::Folder { local: *local },
+                        RecordKind::Folder { local } => SyncedKind::Folder {
+                            local: LocalFolderBinding::Bound(*local),
+                        },
                         RecordKind::File {
                             local,
                             sha1,
@@ -1216,6 +1247,7 @@ impl World {
                             parent,
                             name: record.place.name.clone(),
                             remote: record.remote.clone(),
+                            remote_binding: RemoteBinding::Bound,
                             kind,
                         },
                     );
@@ -1267,6 +1299,7 @@ impl World {
                             parent,
                             name: place.name.clone(),
                             remote: LinkId(link.clone().into()),
+                            remote_binding: RemoteBinding::Bound,
                             kind: SyncedKind::File(SyncedFile {
                                 local: LocalFileBinding::Bound(*expected),
                                 sha1: digest(&content),
@@ -1358,6 +1391,7 @@ impl World {
                             parent,
                             name: place.name.clone(),
                             remote: link.clone(),
+                            remote_binding: RemoteBinding::Bound,
                             kind: SyncedKind::File(SyncedFile {
                                 local: LocalFileBinding::Bound(LocalFileState {
                                     identity,
@@ -1418,6 +1452,7 @@ impl World {
                     link,
                     destination,
                     place,
+                    vacates: _,
                 } => {
                     let key = Self::local_key(destination);
                     self.assert_local_parent(&key);
@@ -1442,7 +1477,10 @@ impl World {
                             parent,
                             name: place.name.clone(),
                             remote: link.clone(),
-                            kind: SyncedKind::Folder { local: identity },
+                            remote_binding: RemoteBinding::Bound,
+                            kind: SyncedKind::Folder {
+                                local: LocalFolderBinding::Bound(identity),
+                            },
                         },
                     );
                     rows.insert(planned.id, id);
@@ -1453,6 +1491,7 @@ impl World {
                     identity,
                     destination,
                     place,
+                    vacates: _,
                 } => {
                     let key = Self::local_key(source);
                     self.check_local(&key, &LocalExpectation::Folder(*identity));
@@ -1482,7 +1521,10 @@ impl World {
                             parent,
                             name: place.name.clone(),
                             remote: LinkId(link.clone().into()),
-                            kind: SyncedKind::Folder { local: *identity },
+                            remote_binding: RemoteBinding::Bound,
+                            kind: SyncedKind::Folder {
+                                local: LocalFolderBinding::Bound(*identity),
+                            },
                         },
                     );
                     rows.insert(planned.id, id);

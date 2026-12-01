@@ -217,6 +217,30 @@ pub(crate) fn address_key_with_material(
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct InactiveAddressKeyError(#[from] AddressKeyWithMaterialError);
+
+/// A former address key, as a password reset leaves it: inactive, no longer primary, its token
+/// encrypted to `encrypt_to` and signed by `sign_with` (the user key of that time, normally
+/// inactive too, or gone). With its unlocked key, to sign what it signed back then.
+pub fn inactive_address_key(
+    id: &str,
+    email: &str,
+    encrypt_to: &KeyMaterial,
+    sign_with: &KeyMaterial,
+) -> Result<(FakeAddressKey, KeyMaterial), InactiveAddressKeyError> {
+    let (key, material) = address_key_with_material(id, email, encrypt_to, sign_with)?;
+    Ok((
+        FakeAddressKey {
+            primary: false,
+            active: false,
+            ..key
+        },
+        material,
+    ))
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum LegacyAddressKeyError {
     #[error("cannot make the address key")]
     Key(#[from] GenerateKeyError),

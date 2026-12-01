@@ -3,8 +3,9 @@
 //! nodes, with an XDG trash that keeps what it receives. Hooks reproduce what the disk cannot be
 //! made to do on demand: something changing between an effect's precondition and the effect
 //! itself ([`MemoryFs::interfere_before_next_effect`]), an effect that fails
-//! ([`MemoryFs::fail_next_effect`]), and a trash that fails after its move
-//! ([`MemoryFs::fail_after_next_trash`]).
+//! ([`MemoryFs::fail_next_effect`]), a trash that fails after its move
+//! ([`MemoryFs::fail_after_next_trash`]), and a rename whose `fsync` fails after it
+//! ([`MemoryFs::unconfirm_next_rename`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -22,10 +23,11 @@ use sha1::Digest;
 use super::scan::{HashPolicy, LocalScan, ScanError};
 use super::trash::trash_candidate;
 use super::{
-    CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, FolderSnapshot, LocalFs,
-    MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
-    RenameToConflictCopyError, ReplaceError, Replaced, SnapshotEntry, TEMPORARY_FOLDER, TrashError,
-    TrashExpectation, Trashed, TrashedLeftover, is_reserved, swapped_name,
+    CleanTemporariesError, Cleanup, CreateDirError, CreateTempError, Durability, FolderSnapshot,
+    LocalFs, MoveError, OpenSourceError, PARTIAL_PREFIX, PreviousVersion, PublishNewError,
+    Published, RenameToConflictCopyError, ReplaceError, Replaced, SnapshotEntry, SyncedVersion,
+    TEMPORARY_FOLDER, TrashError, TrashExpectation, Trashed, TrashedLeftover, is_reserved,
+    swapped_name,
 };
 
 /// Every node of the memory tree is on this device, as the root.
@@ -145,6 +147,7 @@ pub struct MemoryFs {
     interference: Option<Interference>,
     fail_next: bool,
     fail_after_next_trash: bool,
+    unconfirm_next_rename: bool,
 }
 
 impl Default for MemoryFs {
@@ -184,6 +187,7 @@ impl MemoryFs {
             interference: None,
             fail_next: false,
             fail_after_next_trash: false,
+            unconfirm_next_rename: false,
         }
     }
 
@@ -363,6 +367,27 @@ impl MemoryFs {
         state
     }
 
+    /// Writes over a file the same number of bytes and puts its modification time back, as
+    /// `cp -p` or `touch -r` would: the signature does not change, only the content. `None` if
+    /// it is not a file of that size.
+    pub fn overwrite_keeping_signature(
+        &mut self,
+        path: &LocalPath,
+        content: &[u8],
+    ) -> Option<LocalFileState> {
+        let Some(MemoryNode::File {
+            content: current, ..
+        }) = self.nodes.get_mut(path.components())
+        else {
+            return None;
+        };
+        if current.len() != content.len() {
+            return None;
+        }
+        content.clone_into(current);
+        self.file_state(path)
+    }
+
     /// Saves a file the atomic way (a new inode renamed over the old one), as many editors do.
     pub fn save_file_atomically(
         &mut self,
@@ -483,6 +508,22 @@ impl MemoryFs {
     pub fn fail_after_next_trash(&mut self) {
         self.fail_after_next_trash = true;
     }
+
+    /// The next publication or replacement takes place, then its `fsync` fails: what the disk
+    /// does when it fills up or errs right after the rename.
+    pub fn unconfirm_next_rename(&mut self) {
+        self.unconfirm_next_rename = true;
+    }
+
+    fn durability_after_effect(&mut self) -> Durability {
+        if std::mem::take(&mut self.unconfirm_next_rename) {
+            Durability::Unconfirmed {
+                reason: "injected failure after the rename".to_owned(),
+            }
+        } else {
+            Durability::Durable
+        }
+    }
 }
 
 impl LocalFs for MemoryFs {
@@ -597,7 +638,7 @@ impl LocalFs for MemoryFs {
         &mut self,
         temp: MemoryTemp,
         target: &LocalPath,
-    ) -> Result<LocalFileState, PublishNewError> {
+    ) -> Result<Published, PublishNewError> {
         let io = |source: std::io::Error| PublishNewError::Io {
             path: target.clone(),
             source,
@@ -630,14 +671,17 @@ impl LocalFs for MemoryFs {
             return Err(PublishNewError::Taken(target.clone()));
         }
         self.nodes.insert(key, node);
-        Ok(state)
+        Ok(Published {
+            state,
+            durability: self.durability_after_effect(),
+        })
     }
 
     fn replace(
         &mut self,
         temp: MemoryTemp,
         target: &LocalPath,
-        expected: &LocalFileState,
+        expected: &SyncedVersion,
         label: &ConflictLabel,
     ) -> Result<Replaced, ReplaceError> {
         let io = |source: std::io::Error| ReplaceError::Io {
@@ -674,14 +718,22 @@ impl LocalFs for MemoryFs {
         // The exchange: whatever holds the name now leaves, with what is below it.
         let previous = self.take_subtree(&key);
         self.nodes.insert(key.clone(), new);
+        let durability = self.durability_after_effect();
+        // As on the disk: removed only if signature and content are the synced ones.
         let unchanged = previous.len() == 1
-            && previous
-                .get(&Vec::new())
-                .is_some_and(|node| node.matches(&LocalExpectation::File(*expected)));
+            && previous.get(&Vec::new()).is_some_and(|node| {
+                node.matches(&LocalExpectation::File(expected.state))
+                    && matches!(
+                        (node, expected.sha1),
+                        (MemoryNode::File { content, .. }, Some(recorded))
+                            if Sha1Digest(sha1::Sha1::digest(content).into()) == recorded
+                    )
+            });
         if unchanged {
             return Ok(Replaced {
                 state,
                 previous: PreviousVersion::Removed,
+                durability,
             });
         }
         let kind = match previous.get(&Vec::new()) {
@@ -702,23 +754,28 @@ impl LocalFs for MemoryFs {
             return Ok(Replaced {
                 state,
                 previous: PreviousVersion::Trashed(trashed),
+                durability,
             });
         };
         let mut copy_key = parent.to_vec();
         copy_key.push(copy_name);
-        let identity = previous
-            .get(&Vec::new())
-            .map_or(self.root, MemoryNode::identity);
+        let Some(copy) = LocalPath::new(copy_key.clone()) else {
+            let trashed = self.put_in_trash(target.clone(), name.as_str(), previous, label.time);
+            return Ok(Replaced {
+                state,
+                previous: PreviousVersion::Trashed(trashed),
+                durability,
+            });
+        };
         for (relative, node) in previous {
             let mut placed = copy_key.clone();
             placed.extend(relative);
             self.nodes.insert(placed, node);
         }
-        let copy =
-            LocalPath::new(copy_key).ok_or_else(|| io(std::io::Error::other("an empty path")))?;
         Ok(Replaced {
             state,
-            previous: PreviousVersion::KeptAsConflictCopy { copy, identity },
+            previous: PreviousVersion::KeptAsConflictCopy { copy },
+            durability,
         })
     }
 

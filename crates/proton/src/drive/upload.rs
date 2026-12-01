@@ -31,8 +31,9 @@ use sha1::Digest as _;
 
 use super::{
     BatchResponse, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError, NodeKind,
-    ReadLinksError, RemoteNode, SeenFile, Sha1Digest, UnexpectedLink, UnlockedFolder, api_failure,
-    check_sandbox, decode_node_keeping_file_key, present, read_links, share_signer,
+    NodeState, ReadLinksError, RemoteNode, SeenFile, Sha1Digest, UnexpectedLink, UnlockedFolder,
+    api_failure, check_sandbox, classify_link, decode_node_keeping_file_key, present, read_links,
+    share_signer,
 };
 use crate::account::ByteCount;
 use crate::api::{
@@ -1002,10 +1003,10 @@ impl DriveClient<'_> {
 
     /// Deletes a draft file of this installation (the one this upload created, or an earlier
     /// run's leftover named by a conflict), best effort: only if the server still describes it
-    /// as a draft file without any active revision, in `parent`. `delete_multiple` deletes for
-    /// good and is meant for drafts only (`driveTypes.ts:585-590`); reading the node first means
-    /// that even a server that would not enforce it never sees pdrive ask to delete anything
-    /// else.
+    /// as a draft file ([`classify_link`]: never one with an active revision), in `parent`.
+    /// `delete_multiple` deletes for good and is meant for drafts only (`driveTypes.ts:585-590`);
+    /// reading the node first means that even a server that would not enforce it never sees
+    /// pdrive ask to delete anything else.
     fn delete_own_draft(&self, link_id: &LinkId, parent: &LinkId) -> DraftCleanup {
         let fresh = match read_links(
             self.client,
@@ -1018,13 +1019,8 @@ impl DriveClient<'_> {
         let Some(current) = fresh.get(link_id) else {
             return DraftCleanup::AlreadyGone;
         };
-        let is_draft = current.link.kind == 2
-            && current.link.state == 0
-            && current.link.parent_link_id.as_ref() == Some(parent)
-            && current
-                .file
-                .as_ref()
-                .is_some_and(|file| file.active_revision.is_none());
+        let is_draft = classify_link(current) == Ok((NodeKind::File, NodeState::Draft))
+            && current.link.parent_link_id.as_ref() == Some(parent);
         if !is_draft {
             return DraftCleanup::Kept(KeptReason::NotADraft);
         }
@@ -1155,10 +1151,14 @@ impl DriveClient<'_> {
             .as_ref()
             .and_then(|file| file.active_revision.as_ref())
             .map(|revision| &revision.revision_id);
-        match (current.link.state, active, previous) {
-            (1, Some(active), _) if active == revision_id => Ok(()),
-            (0, None, None) => Err(CommitReadBack::NotCommitted),
-            (1, Some(active), Some(previous)) if active == previous => {
+        match (classify_link(current), active, previous) {
+            (Ok((NodeKind::File, NodeState::Active)), Some(active), _) if active == revision_id => {
+                Ok(())
+            }
+            (Ok((NodeKind::File, NodeState::Draft)), _, None) => Err(CommitReadBack::NotCommitted),
+            (Ok((NodeKind::File, NodeState::Active)), Some(active), Some(previous))
+                if active == previous =>
+            {
                 Err(CommitReadBack::NotCommitted)
             }
             _ => Err(CommitReadBack::Unknown(UnknownCommit::OtherState)),
@@ -1371,8 +1371,7 @@ impl DriveClient<'_> {
             .get(link_id)
             .ok_or(UploadRevisionSeenError::Vanished)?;
         // A rename does not matter; a move does (the file's key is unlocked with its parent's).
-        if current.link.kind != 2
-            || current.link.state != 1
+        if classify_link(current) != Ok((NodeKind::File, NodeState::Active))
             || current.link.parent_link_id.as_ref() != Some(&parent.link_id)
         {
             return Err(UploadRevisionSeenError::Changed);

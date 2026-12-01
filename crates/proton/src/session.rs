@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::{ApiClient, ApiCode, Auth, BlockUrl, FailureKind, Route, SendError, StorageToken};
 
@@ -301,7 +301,10 @@ pub struct FileSessionStore {
     path: PathBuf,
     /// Open handle whose `flock` is the lock; also the handle we `fsync` after a rename.
     directory: File,
-    /// The whole JSON object, so that fields we do not know survive a rewrite.
+    /// The JSON object without the session's own fields, so that the fields we do not know
+    /// survive a rewrite. The tokens and the key passphrase are never kept here, where nothing
+    /// would wipe them: they live in `session` alone, and go back only into the copy that is
+    /// written ([`write_session`]).
     document: serde_json::Map<String, serde_json::Value>,
     session: Session,
 }
@@ -388,34 +391,39 @@ impl FileSessionStore {
                 path: path.clone(),
                 source,
             })?;
-        let serde_json::Value::Object(document) = value else {
+        let serde_json::Value::Object(mut document) = value else {
             return Err(OpenSessionFileError::NotAnObject { path });
         };
-        let text_field = |field: &'static str| match document.get(field) {
-            Some(serde_json::Value::String(text)) if !text.is_empty() => Ok(text.clone()),
-            _ => Err(OpenSessionFileError::MissingField {
-                path: path.clone(),
-                field,
-            }),
+        // The session's fields are all taken out of the document at once, each secret into a
+        // type that wipes it when dropped, whatever error follows: the document the store keeps
+        // holds none of them.
+        let uid = take_text(&mut document, FIELD_UID).map(Uid::new);
+        let access_token = take_text(&mut document, FIELD_ACCESS_TOKEN).map(AccessToken::new);
+        let refresh_token = take_text(&mut document, FIELD_REFRESH_TOKEN).map(RefreshToken::new);
+        let encoded_passphrase = take_text(&mut document, FIELD_KEY_PASSPHRASE).map(Zeroizing::new);
+        let recorded_client_uid = document.remove(FIELD_DRAFT_CLIENT_UID);
+        let missing = |field: &'static str| OpenSessionFileError::MissingField {
+            path: path.clone(),
+            field,
         };
-        let uid = Uid::new(text_field(FIELD_UID)?);
-        let access_token = AccessToken::new(text_field(FIELD_ACCESS_TOKEN)?);
-        let refresh_token = RefreshToken::new(text_field(FIELD_REFRESH_TOKEN)?);
-        let encoded_passphrase = Zeroizing::new(text_field(FIELD_KEY_PASSPHRASE)?);
+        let uid = uid.ok_or_else(|| missing(FIELD_UID))?;
+        let access_token = access_token.ok_or_else(|| missing(FIELD_ACCESS_TOKEN))?;
+        let refresh_token = refresh_token.ok_or_else(|| missing(FIELD_REFRESH_TOKEN))?;
+        let encoded_passphrase = encoded_passphrase.ok_or_else(|| missing(FIELD_KEY_PASSPHRASE))?;
         // Canonical padding is required, so re-encoding on save rewrites the very same text.
         let key_passphrase =
             KeyPassphrase::new(BASE64.decode(encoded_passphrase.as_bytes()).map_err(|_| {
                 OpenSessionFileError::KeyPassphraseNotBase64 { path: path.clone() }
             })?);
-        let mut document = document;
-        let client_uid = match document.get(FIELD_DRAFT_CLIENT_UID) {
+        let session = match recorded_client_uid {
             Some(serde_json::Value::String(text)) => {
-                ClientUid::new(text.clone()).map_err(|error| {
+                let client_uid = ClientUid::new(text).map_err(|error| {
                     OpenSessionFileError::InvalidClientUid {
                         path: path.clone(),
                         error,
                     }
-                })?
+                })?;
+                Session::new(uid, access_token, refresh_token, key_passphrase, client_uid)
             }
             Some(_) => {
                 return Err(OpenSessionFileError::InvalidClientUid {
@@ -428,16 +436,13 @@ impl FileSessionStore {
             None => {
                 let client_uid =
                     ClientUid::generate().map_err(OpenSessionFileError::ClientUidUnavailable)?;
-                document.insert(
-                    FIELD_DRAFT_CLIENT_UID.to_owned(),
-                    serde_json::Value::String(client_uid.as_str().to_owned()),
-                );
-                write_document(&directory, &path, &document)
+                let session =
+                    Session::new(uid, access_token, refresh_token, key_passphrase, client_uid);
+                write_session(&directory, &path, &document, &session)
                     .map_err(OpenSessionFileError::SaveClientUid)?;
-                client_uid
+                session
             }
         };
-        let session = Session::new(uid, access_token, refresh_token, key_passphrase, client_uid);
         Ok(Self {
             path,
             directory,
@@ -458,29 +463,44 @@ impl SessionStore for FileSessionStore {
     }
 
     fn save(&mut self, session: &Session) -> Result<(), SaveSessionError> {
-        let mut document = self.document.clone();
-        let mut set = |field: &str, value: String| {
-            document.insert(field.to_owned(), serde_json::Value::String(value));
-        };
-        set(FIELD_UID, session.uid.expose().to_owned());
-        set(FIELD_ACCESS_TOKEN, session.access_token.expose().to_owned());
-        set(
-            FIELD_REFRESH_TOKEN,
-            session.refresh_token.expose().to_owned(),
-        );
-        set(
-            FIELD_KEY_PASSPHRASE,
-            BASE64.encode(session.key_passphrase.expose()),
-        );
-        set(
-            FIELD_DRAFT_CLIENT_UID,
-            session.client_uid.as_str().to_owned(),
-        );
-        write_document(&self.directory, &self.path, &document)
+        write_session(&self.directory, &self.path, &self.document, session)
             .map_err(|error| SaveSessionError(Box::new(error)))?;
-        self.document = document;
         self.session = session.clone();
         Ok(())
+    }
+}
+
+/// The text of `field`, taken out of `document`, if it is a non-empty one. A value of another
+/// type is taken out all the same: the caller refuses the file then.
+fn take_text(
+    document: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Option<String> {
+    match document.remove(field) {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+/// The fields of the session file that are secrets: wiped from the copy that was written.
+const SECRET_FIELDS: [&str; 4] = [
+    FIELD_UID,
+    FIELD_ACCESS_TOKEN,
+    FIELD_REFRESH_TOKEN,
+    FIELD_KEY_PASSPHRASE,
+];
+
+/// The session file's JSON object as it is about to be written, the session's fields included:
+/// their texts are wiped when it is dropped, on every path.
+struct WrittenDocument(serde_json::Map<String, serde_json::Value>);
+
+impl Drop for WrittenDocument {
+    fn drop(&mut self) {
+        for field in SECRET_FIELDS {
+            if let Some(serde_json::Value::String(text)) = self.0.get_mut(field) {
+                text.zeroize();
+            }
+        }
     }
 }
 
@@ -493,14 +513,39 @@ pub enum WriteDocumentError {
     Write(WriteSessionFileError),
 }
 
-/// The session file's JSON object, pretty-printed as rclone writes it, replaced atomically.
-fn write_document(
+/// The session file: the fields `document` kept, and those of `session` put back into a copy of
+/// it, pretty-printed as rclone writes it, replaced atomically. The copy is wiped once written,
+/// whatever the outcome.
+fn write_session(
     directory: &File,
     path: &Path,
     document: &serde_json::Map<String, serde_json::Value>,
+    session: &Session,
 ) -> Result<(), WriteDocumentError> {
-    let mut bytes =
-        Zeroizing::new(serde_json::to_vec_pretty(document).map_err(WriteDocumentError::Serialize)?);
+    let mut written = WrittenDocument(document.clone());
+    for (field, value) in [
+        (FIELD_UID, session.uid.expose().to_owned()),
+        (FIELD_ACCESS_TOKEN, session.access_token.expose().to_owned()),
+        (
+            FIELD_REFRESH_TOKEN,
+            session.refresh_token.expose().to_owned(),
+        ),
+        (
+            FIELD_KEY_PASSPHRASE,
+            BASE64.encode(session.key_passphrase.expose()),
+        ),
+        (
+            FIELD_DRAFT_CLIENT_UID,
+            session.client_uid.as_str().to_owned(),
+        ),
+    ] {
+        written
+            .0
+            .insert(field.to_owned(), serde_json::Value::String(value));
+    }
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(&written.0).map_err(WriteDocumentError::Serialize)?,
+    );
     bytes.push(b'\n');
     write_atomically(directory, path, &bytes).map_err(WriteDocumentError::Write)
 }
@@ -934,5 +979,79 @@ impl AuthenticatedClient {
         };
         saved.map_err(RequestError::SaveSession)?;
         Ok(credentials)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session file in rclone's format, with fields pdrive does not know about.
+    fn session_file(directory: &Path) -> PathBuf {
+        let path = directory.join("live-session.json");
+        let document = serde_json::json!({
+            "client_uid": "uid-secret",
+            "client_access_token": "access-secret",
+            "client_refresh_token": "refresh-secret",
+            "client_salted_key_pass": BASE64.encode(b"key-passphrase-secret"),
+            "username": "alice",
+            "written_by": { "tool": "hermes", "notes": [1, 2, 3] },
+        });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        path
+    }
+
+    /// What the store keeps of the document between saves: never a secret, every unknown field;
+    /// the secrets go back only into the copy that is written.
+    #[test]
+    fn the_kept_document_holds_no_secret_and_every_unknown_field() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = session_file(directory.path());
+        let mut store = FileSessionStore::open(&path).unwrap();
+        let unknown = |document: &serde_json::Map<String, serde_json::Value>| {
+            (
+                document.get("username").cloned(),
+                document.get("written_by").cloned(),
+            )
+        };
+        let expected = (
+            Some(serde_json::json!("alice")),
+            Some(serde_json::json!({ "tool": "hermes", "notes": [1, 2, 3] })),
+        );
+        let secrets = [
+            FIELD_UID,
+            FIELD_ACCESS_TOKEN,
+            FIELD_REFRESH_TOKEN,
+            FIELD_KEY_PASSPHRASE,
+        ];
+
+        let opened = store.document.clone();
+        let refreshed = Session {
+            access_token: AccessToken::new("new-access-secret".to_owned()),
+            refresh_token: RefreshToken::new("new-refresh-secret".to_owned()),
+            ..store.load().unwrap()
+        };
+        store.save(&refreshed).unwrap();
+
+        for document in [&opened, &store.document] {
+            for field in secrets {
+                assert!(document.get(field).is_none(), "{field} kept");
+            }
+            assert_eq!(unknown(document), expected);
+        }
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["client_uid"], "uid-secret");
+        assert_eq!(written["client_access_token"], "new-access-secret");
+        assert_eq!(written["client_refresh_token"], "new-refresh-secret");
+        assert_eq!(
+            written["client_salted_key_pass"],
+            BASE64.encode(b"key-passphrase-secret")
+        );
+        assert_eq!(written["pdrive_client_uid"], refreshed.client_uid.as_str());
+        assert_eq!(written["username"], "alice");
+        assert_eq!(written["written_by"]["notes"], serde_json::json!([1, 2, 3]));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

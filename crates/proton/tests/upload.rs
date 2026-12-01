@@ -530,6 +530,40 @@ fn a_commit_lost_before_it_happened_is_reported_as_not_committed() {
     assert_eq!(opened.count(is_draft_deletion), 0);
 }
 
+/// Read back after a lost commit answer, a file still without an active revision is a draft
+/// whatever its `State` says (the listing's rule): not committed, rather than unknown.
+#[test]
+fn a_commit_lost_before_it_happened_is_not_committed_whatever_the_draft_state_says() {
+    let opened = open_with(|_| {}, short_timeouts());
+    opened
+        .fake
+        .change_drive_before(is_commit, |drive| {
+            for link in &mut drive.links {
+                if link.is_draft() {
+                    link.state = 1;
+                }
+            }
+        })
+        .unwrap();
+    opened
+        .fake
+        .fault_matching(is_commit, Fault::Delay(Duration::from_secs(4)))
+        .unwrap();
+
+    let error = opened.upload("late.txt", b"late").unwrap_err();
+
+    match &error {
+        UploadError::CommitUnconfirmed { read_back, .. } => {
+            assert!(
+                matches!(read_back, CommitReadBack::NotCommitted),
+                "{read_back:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.count(is_draft_deletion), 0);
+}
+
 #[test]
 fn an_expired_storage_url_is_renewed_once() {
     let opened = open(|_| {});

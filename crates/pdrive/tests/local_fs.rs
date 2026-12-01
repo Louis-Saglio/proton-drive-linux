@@ -16,12 +16,13 @@ use pdrive::local::fs::DiskFs;
 use pdrive::local::memory::{MemoryFs, MemoryNode};
 use pdrive::local::scan::HashPolicy;
 use pdrive::local::{
-    CreateDirError, LocalFs, MoveError, OpenSourceError, PreviousVersion, PublishNewError,
-    RenameToConflictCopyError, ReplaceError, TrashError, TrashExpectation,
+    CreateDirError, Durability, LocalFs, MoveError, OpenSourceError, PreviousVersion,
+    PublishNewError, RenameToConflictCopyError, ReplaceError, SyncedVersion, TrashError,
+    TrashExpectation,
 };
 use pdrive_engine::{
     ConflictLabel, ConflictTime, DeviceName, LocalEntryKind, LocalExpectation, LocalFileState,
-    LocalIdentity, LocalName, LocalPath, NodeName,
+    LocalIdentity, LocalName, LocalPath, NodeName, Sha1Digest,
 };
 
 fn path(text: &str) -> LocalPath {
@@ -62,6 +63,9 @@ trait World {
     fn write(&mut self, path: &str, content: &[u8]);
     /// Saves the way many editors do: a new inode renamed over the file.
     fn save_atomically(&mut self, path: &str, content: &[u8]);
+    /// Writes as many bytes over the file in place and puts its modification time back, as
+    /// `cp -p` or `touch -r` do: only the content changes.
+    fn overwrite_keeping_signature(&mut self, path: &str, content: &[u8]);
     fn symlink_away(&mut self, path: &str);
     fn read(&self, path: &str) -> Option<Vec<u8>>;
     /// Sorted names of a folder (`""` for the root), `.pdrive` left out.
@@ -145,6 +149,18 @@ impl World for Disk {
         let saved = self.away.join("editor-save");
         std::fs::write(&saved, content).unwrap();
         std::fs::rename(&saved, self.at(path)).unwrap();
+    }
+
+    fn overwrite_keeping_signature(&mut self, path: &str, content: &[u8]) {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.at(path))
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert_eq!(before.len(), content.len() as u64);
+        file.write_all(content).unwrap();
+        // `utimensat`, to the nanosecond, as `touch -r` does.
+        file.set_modified(before.modified().unwrap()).unwrap();
     }
 
     fn symlink_away(&mut self, path: &str) {
@@ -252,6 +268,12 @@ impl World for Memory {
 
     fn save_atomically(&mut self, text: &str, content: &[u8]) {
         self.fs.save_file_atomically(&path(text), content).unwrap();
+    }
+
+    fn overwrite_keeping_signature(&mut self, text: &str, content: &[u8]) {
+        self.fs
+            .overwrite_keeping_signature(&path(text), content)
+            .unwrap();
     }
 
     fn symlink_away(&mut self, text: &str) {
@@ -379,6 +401,17 @@ fn folder_identity<W: World>(world: &mut W, text: &str) -> LocalIdentity {
     observed(world)[text].0
 }
 
+/// The file as `synced` would record it: its state and the SHA-1 of its content.
+fn synced_version<W: World>(world: &mut W, text: &str) -> SyncedVersion {
+    use sha1::Digest as _;
+    SyncedVersion {
+        state: file_state(world, text),
+        sha1: Some(Sha1Digest(
+            sha1::Sha1::digest(world.read(text).unwrap()).into(),
+        )),
+    }
+}
+
 fn download<W: World>(world: &mut W, content: &[u8]) -> <W::Fs as LocalFs>::Temp {
     let mut temp = world.fs().create_temp().unwrap();
     temp.write_all(content).unwrap();
@@ -392,12 +425,13 @@ fn download<W: World>(world: &mut W, content: &[u8]) -> <W::Fs as LocalFs>::Temp
 fn a_download_takes_a_free_name_as_written<W: World>(world: &mut W) {
     world.mkdir("docs");
     let temp = download(world, b"remote content");
-    let state = world
+    let published = world
         .fs()
         .publish_new(temp, &path("docs/report.pdf"))
         .unwrap();
+    assert_eq!(published.durability, Durability::Durable);
     assert_eq!(world.read("docs/report.pdf").unwrap(), b"remote content");
-    assert_eq!(file_state(world, "docs/report.pdf"), state);
+    assert_eq!(file_state(world, "docs/report.pdf"), published.state);
     assert!(world.temporaries().is_empty());
 }
 
@@ -444,13 +478,14 @@ fn a_download_is_never_written_through_a_link_nor_into_a_missing_folder<W: World
 
 fn a_replacement_of_the_synced_version_leaves_nothing_behind<W: World>(world: &mut W) {
     world.write("a.txt", b"synced version");
-    let expected = file_state(world, "a.txt");
+    let expected = synced_version(world, "a.txt");
     let temp = download(world, b"new remote version");
     let replaced = world
         .fs()
         .replace(temp, &path("a.txt"), &expected, &label())
         .unwrap();
     assert_eq!(replaced.previous, PreviousVersion::Removed);
+    assert_eq!(replaced.durability, Durability::Durable);
     assert_eq!(world.read("a.txt").unwrap(), b"new remote version");
     assert_eq!(file_state(world, "a.txt"), replaced.state);
     assert_eq!(world.names(""), vec!["a.txt"]);
@@ -461,7 +496,7 @@ fn a_replacement_of_the_synced_version_leaves_nothing_behind<W: World>(world: &m
 fn an_edit_made_during_the_download_is_kept_as_a_conflict_copy<W: World>(world: &mut W) {
     world.mkdir("d");
     world.write("d/a.txt", b"synced version");
-    let expected = file_state(world, "d/a.txt");
+    let expected = synced_version(world, "d/a.txt");
     // Prepared (downloaded, verified), then the user edits before the exchange.
     let temp = download(world, b"new remote version");
     world.write("d/a.txt", b"edited during the download");
@@ -470,11 +505,15 @@ fn an_edit_made_during_the_download_is_kept_as_a_conflict_copy<W: World>(world: 
         .replace(temp, &path("d/a.txt"), &expected, &label())
         .unwrap();
     let copy_name = "a (conflicted copy laptop 2026-11-28 143005).txt";
-    let PreviousVersion::KeptAsConflictCopy { copy, identity } = &replaced.previous else {
+    let PreviousVersion::KeptAsConflictCopy { copy } = &replaced.previous else {
         panic!("{:?}", replaced.previous)
     };
     assert_eq!(copy, &path(&format!("d/{copy_name}")));
-    assert_eq!(*identity, expected.identity, "the edited inode is the copy");
+    assert_eq!(
+        file_state(world, &format!("d/{copy_name}")).identity,
+        expected.state.identity,
+        "the edited inode is the copy"
+    );
     assert_eq!(world.read("d/a.txt").unwrap(), b"new remote version");
     assert_eq!(
         world.read(&format!("d/{copy_name}")).unwrap(),
@@ -491,7 +530,7 @@ fn an_atomic_save_during_the_download_is_kept_as_a_conflict_copy<W: World>(world
         "a (conflicted copy laptop 2026-11-28 143005).txt",
         b"older copy",
     );
-    let expected = file_state(world, "a.txt");
+    let expected = synced_version(world, "a.txt");
     let temp = download(world, b"new remote version");
     world.save_atomically("a.txt", b"saved by an editor");
     let replaced = world
@@ -514,14 +553,69 @@ fn an_atomic_save_during_the_download_is_kept_as_a_conflict_copy<W: World>(world
     assert_eq!(world.read("a.txt").unwrap(), b"new remote version");
 }
 
+/// Same size, mtime put back (`cp -p`, `touch -r`): only the content tells the edit from the
+/// synced version, which alone may be removed (review 025, ARCHITECTURE § 8.2).
+fn an_edit_that_keeps_size_and_mtime_is_kept_as_a_conflict_copy<W: World>(world: &mut W) {
+    world.write("a.txt", b"synced version");
+    let expected = synced_version(world, "a.txt");
+    let temp = download(world, b"new remote version");
+    world.overwrite_keeping_signature("a.txt", b"SYNCED VERSION");
+    assert_eq!(file_state(world, "a.txt"), expected.state);
+    let replaced = world
+        .fs()
+        .replace(temp, &path("a.txt"), &expected, &label())
+        .unwrap();
+    let copy_name = "a (conflicted copy laptop 2026-11-28 143005).txt";
+    assert!(
+        matches!(&replaced.previous, PreviousVersion::KeptAsConflictCopy { copy } if *copy == path(copy_name)),
+        "{:?}",
+        replaced.previous
+    );
+    assert_eq!(world.read(copy_name).unwrap(), b"SYNCED VERSION");
+    assert_eq!(world.read("a.txt").unwrap(), b"new remote version");
+    assert!(world.temporaries().is_empty());
+}
+
+/// Without the recorded content, nothing proves the version that leaves unchanged: kept.
+fn a_version_without_a_recorded_digest_is_kept_as_a_conflict_copy<W: World>(world: &mut W) {
+    world.write("a.txt", b"synced version");
+    let expected = SyncedVersion {
+        sha1: None,
+        ..synced_version(world, "a.txt")
+    };
+    let temp = download(world, b"new remote version");
+    let replaced = world
+        .fs()
+        .replace(temp, &path("a.txt"), &expected, &label())
+        .unwrap();
+    assert!(
+        matches!(
+            replaced.previous,
+            PreviousVersion::KeptAsConflictCopy { .. }
+        ),
+        "{:?}",
+        replaced.previous
+    );
+    assert_eq!(
+        world
+            .read("a (conflicted copy laptop 2026-11-28 143005).txt")
+            .unwrap(),
+        b"synced version"
+    );
+}
+
 fn a_replacement_whose_target_went_away_changes_nothing<W: World>(world: &mut W) {
     world.write("a.txt", b"synced version");
-    let expected = file_state(world, "a.txt");
+    let expected = synced_version(world, "a.txt");
     let temp = download(world, b"new");
     assert!(
         world
             .fs()
-            .trash(&path("a.txt"), &TrashExpectation::File(expected), now())
+            .trash(
+                &path("a.txt"),
+                &TrashExpectation::File(expected.state),
+                now()
+            )
             .is_ok()
     );
     let refused = world
@@ -855,6 +949,8 @@ on_disk_and_in_memory!(
     a_replacement_of_the_synced_version_leaves_nothing_behind,
     an_edit_made_during_the_download_is_kept_as_a_conflict_copy,
     an_atomic_save_during_the_download_is_kept_as_a_conflict_copy,
+    an_edit_that_keeps_size_and_mtime_is_kept_as_a_conflict_copy,
+    a_version_without_a_recorded_digest_is_kept_as_a_conflict_copy,
     a_replacement_whose_target_went_away_changes_nothing,
     a_trashed_file_keeps_its_place_and_content_in_the_trash,
     two_trashed_files_of_the_same_name_never_overwrite_each_other,
@@ -970,7 +1066,7 @@ fn a_crash_between_the_exchange_and_its_check_leaves_the_users_version_to_the_tr
 fn an_edit_between_the_check_and_the_exchange_is_kept_as_a_conflict_copy() {
     let mut world = Memory::new();
     world.write("a.txt", b"synced version");
-    let expected = file_state(&mut world, "a.txt");
+    let expected = synced_version(&mut world, "a.txt");
     let temp = download(&mut world, b"new remote version");
     world.fs.interfere_before_next_effect(|fs| {
         fs.write_file(&path("a.txt"), b"edited at the last moment")

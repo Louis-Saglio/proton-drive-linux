@@ -104,7 +104,7 @@ fn seen(link: &FakeLink) -> Seen {
         parent: link.parent_link_id.clone(),
         state: link.state,
         name_hash: link.name_hash.clone(),
-        draft: link.state == 0 || (link.file.is_some() && revision.is_none()),
+        draft: link.is_draft(),
         revision,
     }
 }
@@ -122,7 +122,7 @@ fn unchanged(old: &Seen, link: &FakeLink) -> bool {
         && old.parent.as_deref() == link.parent_link_id.as_deref()
         && old.name_hash.as_deref() == link.name_hash.as_deref()
         && old.revision.as_deref() == revision
-        && old.draft == (link.state == 0 || (link.file.is_some() && revision.is_none()))
+        && old.draft == link.is_draft()
 }
 
 impl Journal {

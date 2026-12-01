@@ -20,7 +20,7 @@ use pdrive::local::memory::{MemoryFs, MemoryNode};
 use pdrive::remote::memory::{MEMORY_VOLUME, MemoryDrive, RemoteContent};
 use pdrive::state::{Settings, StateDb, UnixSeconds};
 use pdrive::sync::{
-    Boundary, Clock, Interrupt, Now, Outcome, Proceed, Report, SyncError, SyncOptions,
+    Boundary, Clock, Interrupt, Now, Outcome, Problem, Proceed, Report, SyncError, SyncOptions,
     Uninterrupted, recover, sync_once,
 };
 use pdrive_engine::guards::{DeletionAllowance, LocalRootRecord, RemoteRootRecord, RootMarker};
@@ -361,6 +361,11 @@ enum Mishap {
 /// Runs `perturb` on a fresh base, then the first run with `mishap`, then settles and checks.
 /// Returns whether the mishap happened (beyond the last boundary of the run, it does not).
 fn trial(name: &str, perturb: Perturbation, mishap: Mishap) -> bool {
+    trial_world(name, perturb, mishap).0
+}
+
+/// [`trial`], with the settled world.
+fn trial_world(name: &str, perturb: Perturbation, mishap: Mishap) -> (bool, World) {
     let mut world = base();
     perturb(&mut world);
     let written = world.written();
@@ -389,7 +394,58 @@ fn trial(name: &str, perturb: Perturbation, mishap: Mishap) -> bool {
     };
     world.settle(&context);
     check(&mut world, &written, &context);
-    happened
+    (happened, world)
+}
+
+/// Ticket 027: a folder moved on one side and deleted on the other comes back with everything it
+/// held, whatever stops the run that puts it back (a crash at any boundary, a write refused or
+/// whose answer is lost): nothing it held passes through either trash. Before, a run stopped
+/// once the folder itself was recreated trashed what it held on the other side.
+#[test]
+fn a_folder_put_back_never_sends_what_it_held_to_a_trash() {
+    let scenarios: [(&str, Perturbation); 2] = [
+        ("moved here, trashed there", |world| {
+            assert!(world.local.rename(&path("docs"), &path("archive")));
+            assert!(world.remote.trash_at(&["docs"]));
+        }),
+        ("deleted here, moved there", |world| {
+            world.local.remove(&path("docs"));
+            assert!(world.remote.move_at(&["docs"], &["docs2"]));
+        }),
+    ];
+    for (name, perturb) in scenarios {
+        let trashed_by_the_user: BTreeSet<LinkId> = {
+            let mut world = base();
+            perturb(&mut world);
+            trashed_links(&world)
+        };
+        let mut mishaps = vec![Mishap::FailingWrite, Mishap::LostAnswer];
+        mishaps.extend((1..200).map(Mishap::Crash));
+        for mishap in mishaps {
+            let (happened, world) = trial_world(name, perturb, mishap);
+            let context = format!("{name}, {mishap:?}");
+            assert!(world.local.trashed().is_empty(), "{context}: XDG trash");
+            assert_eq!(
+                trashed_links(&world),
+                trashed_by_the_user,
+                "{context}: Proton's trash"
+            );
+            if !happened {
+                break;
+            }
+        }
+    }
+}
+
+/// The remote nodes put in the trash themselves (not those under a trashed folder).
+fn trashed_links(world: &World) -> BTreeSet<LinkId> {
+    world
+        .remote
+        .nodes()
+        .iter()
+        .filter(|(_, node)| node.trashed)
+        .map(|(link, _)| link.clone())
+        .collect()
 }
 
 #[test]
@@ -605,6 +661,36 @@ fn random_perturbations_converge_from_a_crash_at_every_boundary() {
             at += 1;
         }
     }
+}
+
+/// A download in place whose `fsync` failed afterwards is done, not failed: recorded (the next
+/// run has nothing to do), and the doubt said (review 025, B2).
+#[test]
+fn a_download_whose_flush_fails_after_its_rename_is_recorded_and_said() {
+    let mut world = base();
+    world.remote_write("b.txt", "b2");
+    world.local.unconfirm_next_rename();
+
+    let (outcome, reports) = world.run(&mut Uninterrupted, DeletionAllowance::Confirmed);
+
+    assert_eq!(outcome.unwrap(), Outcome::UpToDate, "{reports:?}");
+    assert!(
+        reports.iter().any(|report| matches!(
+            report,
+            Report::Problem(Problem::NotDurable { path: doubted, .. }) if *doubted == path("b.txt")
+        )),
+        "{reports:?}"
+    );
+    assert_eq!(world.local_tree(), world.remote_tree());
+
+    let (outcome, reports) = world.run(&mut Uninterrupted, DeletionAllowance::Confirmed);
+    assert_eq!(outcome.unwrap(), Outcome::UpToDate, "{reports:?}");
+    assert!(
+        !reports
+            .iter()
+            .any(|report| matches!(report, Report::Done(_))),
+        "{reports:?}"
+    );
 }
 
 #[test]

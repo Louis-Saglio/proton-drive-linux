@@ -344,6 +344,39 @@ fn a_new_or_restored_node_inside_is_inserted_a_folder_with_its_content_still_to_
     assert_eq!(node.kind, file_kind("r1", None));
 }
 
+/// Ticket 027 (review E6): Proton is not expected to turn a file's link into a folder; if it
+/// did, the folder is a new node whose children nobody listed, never a complete empty one.
+#[test]
+fn a_known_file_read_back_as_a_folder_is_a_new_folder_to_list() {
+    let file = known(
+        "thing",
+        "root",
+        file_kind("r1", None),
+        MirrorPresence::Active,
+    );
+    assert_eq!(
+        run(
+            &line("thing", DirtyReason::Updated),
+            Some(&file),
+            Some(&active("root", "thing", folder_kind())),
+            &Scope::Inside
+        ),
+        Decision::Upsert {
+            node: MirrorNode {
+                link: link("thing"),
+                parent: link("root"),
+                name: MirrorName::Decrypted("thing".to_owned()),
+                kind: MirrorKind::Folder(Completeness::Unknown(UnknownReason(
+                    LISTING_PENDING.to_owned(),
+                ))),
+                presence: MirrorPresence::Active,
+                seen_generation: GENERATION,
+            },
+            scan: Some(ScanDepth::Deep)
+        }
+    );
+}
+
 #[test]
 fn a_known_node_as_the_mirror_has_it_is_only_seen_which_is_how_the_echo_is_absorbed() {
     let node = known(

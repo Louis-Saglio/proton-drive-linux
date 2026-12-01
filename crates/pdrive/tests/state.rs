@@ -14,15 +14,15 @@ use pdrive::state::{
     AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, DATABASE_FILE,
     EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
     MirrorPresence, OpenStateError, RecordAuditError, RecordedLocal, RetrySubject, SCHEMA_VERSION,
-    Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
+    Settings, StateDb, UnixSeconds, VacantSide, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, LinkId, LocalFileBinding, LocalFileState,
-    LocalIdentity, LocalPath, ModificationTime, NameDefect, NodeName, RemoteFile, RemoteGone,
-    RemoteKind, RemoteName, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode,
-    SyncedParent, UnknownReason, VolumeId,
+    LocalFolderBinding, LocalIdentity, LocalPath, ModificationTime, NameDefect, NodeName,
+    RemoteBinding, RemoteFile, RemoteGone, RemoteKind, RemoteName, RevisionId, Sha1Digest,
+    SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, UnknownReason, VolumeId,
 };
 use pdrive_proton::drive::DisplayPath;
 use pdrive_proton::ids::ShareId;
@@ -291,10 +291,10 @@ fn every_table_round_trips_and_survives_a_reopening() {
             &name("Documents"),
             &link("a-folder"),
             &SyncedKind::Folder {
-                local: LocalIdentity {
+                local: LocalFolderBinding::Bound(LocalIdentity {
                     device: 3,
                     inode: 100,
-                },
+                }),
             },
         )
         .unwrap();
@@ -337,11 +337,12 @@ fn every_table_round_trips_and_survives_a_reopening() {
             parent: SyncedParent::Root,
             name: name("Documents"),
             remote: link("a-folder"),
+            remote_binding: RemoteBinding::Bound,
             kind: SyncedKind::Folder {
-                local: LocalIdentity {
+                local: LocalFolderBinding::Bound(LocalIdentity {
                     device: 3,
                     inode: 100,
-                },
+                }),
             },
         },
         SyncedNode {
@@ -349,6 +350,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             parent: SyncedParent::Node(documents),
             name: name("report.pdf"),
             remote: link("c-file"),
+            remote_binding: RemoteBinding::Bound,
             kind: file(bound(3, u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
         },
         SyncedNode {
@@ -356,6 +358,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             parent: SyncedParent::Node(documents),
             name: name("notes.txt"),
             remote: link("n-file"),
+            remote_binding: RemoteBinding::Bound,
             kind: file(LocalFileBinding::SetAside, 2, "r7"),
         },
     ];
@@ -402,7 +405,9 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
             SyncedParent::Root,
             &name("a"),
             &link("a"),
-            &SyncedKind::Folder { local: folder },
+            &SyncedKind::Folder {
+                local: LocalFolderBinding::Bound(folder),
+            },
         )
         .unwrap();
     transaction
@@ -459,12 +464,103 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
     );
 }
 
+/// Ticket 027: the rows of a folder pdrive puts back, and of what comes back with it, are
+/// marked vacant on that side with the intent; they load as such, the daemon sees a vacant
+/// folder as news, and a rewrite of the row (the node recorded on both sides) clears the mark.
+#[test]
+fn rows_marked_vacant_load_as_such_until_rewritten() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let transaction = state.begin().unwrap();
+    let folder = transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("a"),
+            &link("a"),
+            &SyncedKind::Folder {
+                local: LocalFolderBinding::Bound(LocalIdentity {
+                    device: 1,
+                    inode: 1,
+                }),
+            },
+        )
+        .unwrap();
+    let inside = transaction
+        .insert_synced(
+            SyncedParent::Node(folder),
+            &name("f"),
+            &link("f"),
+            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rf"),
+        )
+        .unwrap();
+    let remote = transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("g"),
+            &link("g"),
+            &file(bound(1, 3, 10, 1_700_000_000, 5), 4, "rg"),
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    let transaction = state.begin().unwrap();
+    transaction.mark_vacant(folder, VacantSide::Local).unwrap();
+    transaction.mark_vacant(inside, VacantSide::Local).unwrap();
+    transaction.mark_vacant(remote, VacantSide::Remote).unwrap();
+    // A row gone since has nothing to put back.
+    transaction
+        .mark_vacant(SyncedId(999), VacantSide::Remote)
+        .unwrap();
+    transaction.commit().unwrap();
+
+    let loaded = state.load_synced().unwrap();
+    let row = |id| loaded.get(id).unwrap().clone();
+    assert_eq!(
+        row(folder).kind,
+        SyncedKind::Folder {
+            local: LocalFolderBinding::Vacant
+        }
+    );
+    assert_eq!(row(folder).remote_binding, RemoteBinding::Bound);
+    assert_eq!(row(inside).kind, file(LocalFileBinding::SetAside, 3, "rf"));
+    assert_eq!(row(remote).remote_binding, RemoteBinding::Vacant);
+    assert_eq!(
+        row(remote).kind,
+        file(bound(1, 3, 10, 1_700_000_000, 5), 4, "rg")
+    );
+    assert_eq!(
+        state.recorded_along(&path(&["a", "f"])).unwrap(),
+        [
+            RecordedLocal::VacantFolder,
+            RecordedLocal::File(LocalFileBinding::SetAside)
+        ]
+    );
+
+    let transaction = state.begin().unwrap();
+    transaction
+        .replace_synced(&SyncedNode {
+            remote_binding: RemoteBinding::Bound,
+            ..row(remote)
+        })
+        .unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(
+        state
+            .load_synced()
+            .unwrap()
+            .get(remote)
+            .unwrap()
+            .remote_binding,
+        RemoteBinding::Bound
+    );
+}
+
 #[test]
 fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
     let folder = |inode| SyncedKind::Folder {
-        local: LocalIdentity { device: 1, inode },
+        local: LocalFolderBinding::Bound(LocalIdentity { device: 1, inode }),
     };
 
     let transaction = state.begin().unwrap();
@@ -487,6 +583,7 @@ fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
         parent: SyncedParent::Root,
         name: name("b2"),
         remote: link("b"),
+        remote_binding: RemoteBinding::Bound,
         kind: file(bound(1, 20, 11, 1_700_000_001, 6), 4, "rb2"),
     };
     let transaction = state.begin().unwrap();
@@ -532,7 +629,7 @@ fn the_database_refuses_rows_that_break_the_synced_invariants() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
     let folder = |inode| SyncedKind::Folder {
-        local: LocalIdentity { device: 1, inode },
+        local: LocalFolderBinding::Bound(LocalIdentity { device: 1, inode }),
     };
     let transaction = state.begin().unwrap();
     let a = transaction
@@ -631,10 +728,10 @@ fn a_transaction_that_is_not_committed_writes_nothing() {
                 &name("a"),
                 &link("a"),
                 &SyncedKind::Folder {
-                    local: LocalIdentity {
+                    local: LocalFolderBinding::Bound(LocalIdentity {
                         device: 1,
                         inode: 1,
-                    },
+                    }),
                 },
             )
             .unwrap();
@@ -849,10 +946,10 @@ fn a_database_whose_pages_are_damaged_is_refused() {
                     &name(&format!("folder-{index:05}")),
                     &link(&format!("l{index}")),
                     &SyncedKind::Folder {
-                        local: LocalIdentity {
+                        local: LocalFolderBinding::Bound(LocalIdentity {
                             device: 1,
                             inode: index,
-                        },
+                        }),
                     },
                 )
                 .unwrap();
@@ -1105,10 +1202,10 @@ fn verdicts_no_synced_row_names_are_pruned_and_the_others_kept() {
             &name("kept"),
             &link("h-left"),
             &SyncedKind::Folder {
-                local: LocalIdentity {
+                local: LocalFolderBinding::Bound(LocalIdentity {
                     device: 1,
                     inode: 1,
-                },
+                }),
             },
         )
         .unwrap();

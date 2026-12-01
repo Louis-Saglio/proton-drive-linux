@@ -63,7 +63,7 @@ pub enum KeyState {
     Inactive,
 }
 
-/// `Primary` of a user key.
+/// `Primary` of a user or address key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRole {
     Primary,
@@ -157,11 +157,7 @@ fn read_user_info(body: &[u8]) -> Result<UserInfo, ReadUserInfoError> {
             .map(|key| LockedUserKey {
                 id: KeyId(key.id),
                 private_key: LockedPrivateKey::from_armored(key.private_key),
-                role: if key.primary == 1 {
-                    KeyRole::Primary
-                } else {
-                    KeyRole::Secondary
-                },
+                role: key_role(key.primary),
                 state: key_state(key.active),
             })
             .collect(),
@@ -184,14 +180,22 @@ pub fn fetch_user_info(client: &AuthenticatedClient) -> Result<UserInfo, FetchUs
     read_user_info(&body).map_err(FetchUserInfoError::Read)
 }
 
-/// The key the official clients encrypt and sign with, whose unlocking proves the key
-/// passphrase: the first active key marked primary, or else the first active one.
-fn primary_user_key(keys: &[LockedUserKey]) -> Option<&LockedUserKey> {
-    let mut active = keys.iter().filter(|key| key.state == KeyState::Active);
+/// The key the official clients encrypt and sign with: the first active key flagged `Primary`
+/// (go-proton-api `keyring.go:126-134`), or else the first active one (the web client's order,
+/// `keys.ts:22-31`; both coincide on a sound account). `flags` gives a key's role and state.
+fn primary_among<K>(keys: &[K], flags: impl Fn(&K) -> (KeyRole, KeyState)) -> Option<&K> {
+    let mut active = keys
+        .iter()
+        .filter(|key| matches!(flags(key), (_, KeyState::Active)));
     active
         .clone()
-        .find(|key| key.role == KeyRole::Primary)
+        .find(|key| matches!(flags(key), (KeyRole::Primary, _)))
         .or_else(|| active.next())
+}
+
+/// The user key whose unlocking proves the key passphrase.
+fn primary_user_key(keys: &[LockedUserKey]) -> Option<&LockedUserKey> {
+    primary_among(keys, |key| (key.role, key.state))
 }
 
 fn key_state(active: i64) -> KeyState {
@@ -199,6 +203,14 @@ fn key_state(active: i64) -> KeyState {
         KeyState::Active
     } else {
         KeyState::Inactive
+    }
+}
+
+fn key_role(primary: i64) -> KeyRole {
+    if primary == 1 {
+        KeyRole::Primary
+    } else {
+        KeyRole::Secondary
     }
 }
 
@@ -252,6 +264,7 @@ struct LockedAddressKey {
     id: KeyId,
     private_key: LockedPrivateKey,
     protection: AddressKeyProtection,
+    role: KeyRole,
     state: KeyState,
 }
 
@@ -292,6 +305,9 @@ struct RawAddressKey {
     token: Option<String>,
     #[serde(default)]
     signature: Option<String>,
+    // Absent: no key is flagged, and the first active one is the primary.
+    #[serde(default)]
+    primary: i64,
     active: i64,
 }
 
@@ -328,6 +344,7 @@ fn locked_addresses(raw: Vec<RawAddress>) -> Vec<LockedAddress> {
                             (Some(_), None) => AddressKeyProtection::UnsignedToken,
                             (None, _) => AddressKeyProtection::KeyPassphrase,
                         },
+                        role: key_role(key.primary),
                         state: key_state(key.active),
                     }
                 })
@@ -379,8 +396,12 @@ pub struct UnlockedAddress {
     email: EmailAddress,
     status: AddressStatus,
     keys: Vec<UnlockedAddressKey>,
-    /// The first active key of the address, whether or not it could be unlocked: signing with
-    /// another key than the one the official clients would choose is not an option.
+    /// The public parts of its keys, inactive and locked ones included: see
+    /// [`UnlockedAddress::verification_keys`].
+    verification_keys: Vec<PublicKey>,
+    /// The active key flagged primary (else the first active one), whether or not it could be
+    /// unlocked: signing with another key than the one the official clients would choose is not
+    /// an option.
     primary_key_id: Option<KeyId>,
 }
 
@@ -403,6 +424,17 @@ impl UnlockedAddress {
     #[must_use]
     pub fn keys(&self) -> &[UnlockedAddressKey] {
         &self.keys
+    }
+
+    /// What verifies a signature by this address: the public part of each of its keys, in the
+    /// API's order. Inactive ones included, never unlocked but still the signers of what was
+    /// written before they were retired (a password reset leaves the old keys inactive and
+    /// locked for good), as the web client verifies with every key of an own address
+    /// (`drive/internal/useAccount.ts:82-105`). Left out: a key whose public part cannot be
+    /// read, and an active key whose token signature does not verify (it may be planted).
+    #[must_use]
+    pub fn verification_keys(&self) -> &[PublicKey] {
+        &self.verification_keys
     }
 
     /// The key that signs for this address, if it could be unlocked.
@@ -542,18 +574,25 @@ fn unlock_key_chain(
     .collect();
     let decryption_keys: Vec<&UnlockedPrivateKey> =
         user_keys.iter().map(|user_key| &user_key.key).collect();
-    let verification_keys: Vec<&PublicKey> =
+    let user_public_keys: Vec<&PublicKey> =
         decryption_keys.iter().map(|key| key.public_key()).collect();
     let addresses = addresses
         .iter()
         .map(|address| {
-            let active_keys = address
+            let primary_key_id =
+                primary_among(&address.keys, |key| (key.role, key.state)).map(|key| key.id.clone());
+            let mut verification_keys = Vec::new();
+            let keys = address
                 .keys
                 .iter()
-                .filter(|key| key.state == KeyState::Active);
-            let primary_key_id = active_keys.clone().next().map(|key| key.id.clone());
-            let keys = active_keys
                 .filter_map(|key| {
+                    if key.state == KeyState::Inactive {
+                        // Never unlocked, but its public part verifies what it signed. One
+                        // that cannot be read verifies nothing: a signature only it made reads
+                        // `NoKey`, which is reported where that signature matters.
+                        verification_keys.extend(key.private_key.public_part().ok());
+                        return None;
+                    }
                     let unlocked = match &key.protection {
                         AddressKeyProtection::Token { token, signature } => {
                             decrypt_message(token, &decryption_keys)
@@ -565,7 +604,7 @@ fn unlock_key_chain(
                                     match verify_detached(
                                         passphrase.expose(),
                                         signature,
-                                        &verification_keys,
+                                        &user_public_keys,
                                         now,
                                     ) {
                                         VerificationResult::Valid => key
@@ -585,11 +624,20 @@ fn unlock_key_chain(
                             .map_err(UnlockAddressKeyError::Key),
                     };
                     match unlocked {
-                        Ok(unlocked) => Some(UnlockedAddressKey {
-                            id: key.id.clone(),
-                            key: unlocked,
-                        }),
+                        Ok(unlocked) => {
+                            verification_keys.push(unlocked.public_key().clone());
+                            Some(UnlockedAddressKey {
+                                id: key.id.clone(),
+                                key: unlocked,
+                            })
+                        }
                         Err(error) => {
+                            // A token whose signature does not verify may have been planted
+                            // with its key: trusted for nothing. Any other failure leaves the
+                            // key what the server says it is, its public part included.
+                            if !matches!(error, UnlockAddressKeyError::TokenSignature(_)) {
+                                verification_keys.extend(key.private_key.public_part().ok());
+                            }
                             failures.push(KeyUnlockFailure::AddressKey {
                                 address_id: address.id.clone(),
                                 key_id: key.id.clone(),
@@ -605,6 +653,7 @@ fn unlock_key_chain(
                 email: address.email.clone(),
                 status: address.status,
                 keys,
+                verification_keys,
                 primary_key_id,
             }
         })
@@ -729,6 +778,7 @@ mod tests {
                     "/address_key/signature",
                 )),
             },
+            role: KeyRole::Primary,
             state: KeyState::Active,
         }
     }
@@ -742,6 +792,7 @@ mod tests {
                 "/token_user_key/private_key",
             )),
             protection: AddressKeyProtection::KeyPassphrase,
+            role: KeyRole::Primary,
             state: KeyState::Active,
         }
     }

@@ -850,6 +850,56 @@ fn our_draft_that_cannot_be_deleted_is_reported_and_nothing_else_happens() {
     );
 }
 
+/// A draft is a file without an active revision, whatever its `State` says (the JS SDK's rule,
+/// the listing's): one of ours shown with `State` 1 is ours to delete all the same, and the
+/// upload goes ahead, instead of stopping on a draft the listing itself calls a draft.
+#[test]
+fn our_draft_without_an_active_revision_is_deleted_whatever_its_state_says() {
+    let mut draft = String::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            draft = builder.draft(&root, "report.pdf").unwrap();
+        },
+        fast_policy(),
+    );
+    let target = draft.clone();
+    opened
+        .fake
+        .change_drive(|drive| {
+            let link = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == target)
+                .unwrap();
+            link.state = 1;
+            let file = link.file.as_mut().unwrap();
+            file.draft.as_mut().unwrap().client_uid = Some(CLIENT_UID.to_owned());
+        })
+        .unwrap();
+    let listed = opened.node(&draft);
+    assert_eq!(listed.state, pdrive_proton::drive::NodeState::Draft);
+
+    let uploaded = opened
+        .drive()
+        .upload_new(
+            opened.root(),
+            &NewName::new("report.pdf".to_owned()).unwrap(),
+            &mut &b"x"[..],
+            ByteCount::new(1),
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(
+        opened.count(|request| request.path.ends_with("/delete_multiple")),
+        1
+    );
+    let drive = opened.fake.drive().unwrap();
+    assert!(drive.links.iter().all(|link| link.link_id != draft));
+    assert_eq!(opened.download(uploaded.link_id.as_str()), b"x");
+}
+
 #[test]
 fn the_version_history_lists_every_revision_with_its_state_and_uploader() {
     let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());

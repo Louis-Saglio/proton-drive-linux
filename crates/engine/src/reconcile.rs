@@ -28,10 +28,10 @@ use crate::delta::{Anchoring, Delta, Pairing, UnknownCause, pair};
 use crate::exclusion::Exclusions;
 use crate::model::{
     Completeness, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
-    LocalFileState, LocalIdentity, LocalName, LocalObservation, LocalPath, NameDefect, NodeKind,
-    NodeName, RESERVED_ROOT_NAME, RemoteKind, RemoteName, RemoteNode, RemoteObservation,
-    RevisionId, Sha1Digest, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree,
-    UnsupportedKind,
+    LocalFileState, LocalFolderBinding, LocalIdentity, LocalName, LocalObservation, LocalPath,
+    NameDefect, NodeKind, NodeName, RESERVED_ROOT_NAME, RemoteBinding, RemoteKind, RemoteName,
+    RemoteNode, RemoteObservation, RevisionId, Sha1Digest, SyncedId, SyncedKind, SyncedNode,
+    SyncedParent, SyncedTree, UnsupportedKind,
 };
 
 // =============================================================================================
@@ -153,6 +153,9 @@ pub enum UnsyncableReason {
     /// Deleted on one side, but the other side holds, below it, what pdrive cannot see or
     /// move: nothing is trashed.
     DeletionBlocked,
+    /// Gone from its local folder while a local folder cannot be read: it may have been moved
+    /// there, so it is not deleted in Proton Drive until every folder can be read.
+    AbsentWhileAFolderIsUnreadable,
     /// No conflict-copy name could be built (not expected to happen).
     NoConflictName,
     /// No order could be found for this node's actions (not expected to happen).
@@ -203,18 +206,27 @@ pub enum Action {
         destination: LocalPath,
         expected: LocalFileState,
     },
+    /// With `vacates`, the rows the executor marks vacant locally ([`LocalFolderBinding::Vacant`],
+    /// [`LocalFileBinding::SetAside`]) in the transaction that journals the intent, before the
+    /// effect: the row of a folder put back where it was deleted, and those of everything below
+    /// it that comes back with it. Once this folder exists and its row is rewritten, their
+    /// absence stays pdrive's doing until they are put back too, whatever stops the run in
+    /// between (ticket 027): never a deletion.
     CreateLocalFolder {
         row: RowRef,
         link: LinkId,
         destination: LocalPath,
         place: RowPlace,
+        vacates: Vec<SyncedId>,
     },
+    /// With `vacates`, the same on the remote side ([`RemoteBinding::Vacant`]).
     CreateRemoteFolder {
         row: RowRef,
         source: LocalPath,
         identity: LocalIdentity,
         destination: RemotePlace,
         place: RowPlace,
+        vacates: Vec<SyncedId>,
     },
     MoveLocal {
         node: SyncedId,
@@ -406,7 +418,9 @@ enum ContentFrom {
 enum RestoreCause {
     Moved,
     Edited,
-    SetAside,
+    /// Absent by pdrive's doing ([`Delta::Vacant`]): a conflict copy renamed away, or a node
+    /// pdrive started to put back.
+    Vacant,
     /// Inside a folder restored because it moved: restored with it.
     Inherited,
     /// A folder that holds, on the other side, something that changed.
@@ -990,6 +1004,9 @@ impl<'a> Planner<'a> {
             UnknownCause::KindChanged => self
                 .synced_subject(ix)
                 .map(|subject| (subject, UnsyncableReason::KindChanged)),
+            UnknownCause::AbsentWhileAFolderIsUnreadable => self
+                .synced_subject(ix)
+                .map(|subject| (subject, UnsyncableReason::AbsentWhileAFolderIsUnreadable)),
         };
         if let Some((subject, reason)) = report {
             self.report(subject, reason);
@@ -1202,8 +1219,8 @@ impl<'a> Planner<'a> {
 
     fn decide_synced(&mut self, ix: Ix) -> Option<Fate> {
         let (local_delta, remote_delta) = self.deltas(ix)?;
-        let local_absent = matches!(local_delta, Delta::Deleted(_) | Delta::SetAside);
-        let remote_absent = matches!(remote_delta, Delta::Deleted(_));
+        let local_absent = matches!(local_delta, Delta::Deleted(_) | Delta::Vacant);
+        let remote_absent = matches!(remote_delta, Delta::Deleted(_) | Delta::Vacant);
         if local_absent && remote_absent {
             return Some(Fate::Forgotten);
         }
@@ -1225,20 +1242,16 @@ impl<'a> Planner<'a> {
                 naming: Naming::Original,
             })
         };
-        if local_delta == Delta::SetAside {
-            return Some(live(
-                ContentFrom::Remote,
-                Some(Restore {
-                    on: Side::Local,
-                    cause: RestoreCause::SetAside,
-                }),
-            ));
-        }
+        // What moved or changed on the other side since is still the cause when it is (a folder
+        // restored because it moved passes that on to what it held); a vacant place is a cause
+        // of its own, never a deletion.
         if local_absent {
             let cause = if remote_delta.moved() {
                 Some(RestoreCause::Moved)
             } else if remote_delta.edited() {
                 Some(RestoreCause::Edited)
+            } else if local_delta == Delta::Vacant {
+                Some(RestoreCause::Vacant)
             } else {
                 None
             };
@@ -1261,6 +1274,8 @@ impl<'a> Planner<'a> {
                 Some(RestoreCause::Moved)
             } else if local_delta.edited() {
                 Some(RestoreCause::Edited)
+            } else if remote_delta == Delta::Vacant {
+                Some(RestoreCause::Vacant)
             } else {
                 None
             };
@@ -1332,7 +1347,7 @@ impl<'a> Planner<'a> {
             content: ContentFrom::Remote,
             restore: Some(Restore {
                 on: Side::Local,
-                cause: RestoreCause::SetAside,
+                cause: RestoreCause::Vacant,
             }),
             naming: Naming::Original,
         }))
@@ -1451,6 +1466,46 @@ impl<'a> Planner<'a> {
             current = self.target(parent).and_then(|target| target.parent);
         }
         depth
+    }
+
+    /// The rows a folder put back on `side` marks vacant there before it is created (ticket
+    /// 027): its own; and, when it comes back because it moved (or with a folder that did),
+    /// those of every synced node below it that is not on that side — in that folder now, or
+    /// not known yet. Once the folder's row is rewritten, nothing else would remember that their
+    /// absence is no deletion: a run stopped before they are put back too would trash them on
+    /// the other side.
+    fn vacated_by(&self, ix: Ix, side: Side) -> Vec<SyncedId> {
+        let Some(node) = self.synced_node(ix) else {
+            return Vec::new();
+        };
+        let Some(restore) = self
+            .live(ix)
+            .and_then(|live| live.restore)
+            .filter(|restore| restore.on == side)
+        else {
+            return Vec::new();
+        };
+        let mut vacated = vec![node.id];
+        if !matches!(restore.cause, RestoreCause::Moved | RestoreCause::Inherited) {
+            return vacated;
+        }
+        let paired = match side {
+            Side::Local => &self.pairing.local_of_synced,
+            Side::Remote => &self.pairing.remote_of_synced,
+        };
+        let mut below: HashSet<SyncedId> = HashSet::from([node.id]);
+        // Parents come first: a row's parent is known to be below before the row is looked at.
+        for (position, row) in self.synced.nodes().iter().enumerate() {
+            if let SyncedParent::Node(parent) = row.parent
+                && below.contains(&parent)
+            {
+                below.insert(row.id);
+                if paired.get(position).copied().flatten().is_none() {
+                    vacated.push(row.id);
+                }
+            }
+        }
+        vacated
     }
 
     /// Settles every candidate deletion (§ 6.3, deletion of a folder; note 12 B211, B214).
@@ -2211,9 +2266,13 @@ impl<'a> Scheduler<'a> {
         (Some(&record) != self.current_record(ix).as_ref()).then_some(record)
     }
 
-    /// The row of a synced item as it is, if it is a complete one (not set aside).
+    /// The row of a synced item as it is, if it is a complete one (bound on both sides: a row
+    /// marked vacant on one side and found there is rewritten, which clears the mark).
     fn current_record(&self, ix: Ix) -> Option<SyncedRecord> {
         let synced = self.planner.synced_node(ix)?;
+        if synced.remote_binding == RemoteBinding::Vacant {
+            return None;
+        }
         Some(SyncedRecord {
             place: RowPlace {
                 parent: synced_parent_ref(synced.parent),
@@ -2221,7 +2280,12 @@ impl<'a> Scheduler<'a> {
             },
             remote: synced.remote.clone(),
             kind: match &synced.kind {
-                SyncedKind::Folder { local } => RecordKind::Folder { local: *local },
+                SyncedKind::Folder {
+                    local: LocalFolderBinding::Bound(local),
+                } => RecordKind::Folder { local: *local },
+                SyncedKind::Folder {
+                    local: LocalFolderBinding::Vacant,
+                } => return None,
                 SyncedKind::File(file) => match file.local {
                     LocalFileBinding::Bound(state) => RecordKind::File {
                         local: state,
@@ -2836,6 +2900,7 @@ impl Scheduler<'_> {
                         link: self.planner.node(ix).ok_or(Blocked::Waiting)?.link.clone(),
                         destination: self.local.path_of(&target).ok_or(Blocked::Waiting)?,
                         place,
+                        vacates: self.planner.vacated_by(ix, side),
                     },
                     (Side::Local, false) => Action::Download {
                         row,
@@ -2855,6 +2920,7 @@ impl Scheduler<'_> {
                         identity: self.planner.entry(ix).ok_or(Blocked::Waiting)?.identity,
                         destination: self.remote_place_ref(&target).ok_or(Blocked::Waiting)?,
                         place,
+                        vacates: self.planner.vacated_by(ix, side),
                     },
                     (Side::Remote, false) => Action::Upload {
                         row,

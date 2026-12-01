@@ -367,7 +367,13 @@ fn session_stamp(source: &SessionSource, environment: &Environment) -> SessionSt
         SessionSource::Keyring => SessionStamp::Keyring(
             crate::state_folder(environment)
                 .ok()
-                .and_then(|folder| crate::secret_store::SessionLock::acquire(&folder).ok())
+                .and_then(|folder| {
+                    crate::secret_store::SessionLock::acquire(
+                        &folder,
+                        crate::secret_store::LockWait::No,
+                    )
+                    .ok()
+                })
                 .and_then(|lock| {
                     crate::secret_store::stored(&lock, environment.secret_service, Prompting::Never)
                         .ok()
@@ -783,6 +789,18 @@ impl Control {
                          fs.inotify.max_user_watches to watch them all)",
                         self.schedule.timings().unwatched_rescan.as_secs()
                     )),
+                    Coverage::FoldersUnwatched {
+                        folders,
+                        first,
+                        reason,
+                    } => Log::warn(&format!(
+                        "{folders} local folder(s) cannot be watched ({}: {}): changes in them \
+                         are found by a full scan every {} s; watching them is tried again \
+                         every minute",
+                        first.display(),
+                        std::io::Error::from(*reason),
+                        self.schedule.timings().unwatched_rescan.as_secs()
+                    )),
                     Coverage::RootUnwatched => {
                         Log::warn("The local folder cannot be watched (missing or unmounted)");
                         // Looked at now, not at the next periodic scan: the root guard stops
@@ -798,6 +816,7 @@ impl Control {
                 self.schedule.set_watching(match coverage {
                     Coverage::Complete => Watching::Complete,
                     Coverage::LimitReached { .. }
+                    | Coverage::FoldersUnwatched { .. }
                     | Coverage::RootUnwatched
                     | Coverage::Unavailable(_) => Watching::Partial,
                 });
