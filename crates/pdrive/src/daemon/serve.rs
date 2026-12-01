@@ -97,8 +97,9 @@ impl Snapshot {
         })
     }
 
+    /// The status as `pdrive status` shows it; `local_root` is the synced folder.
     #[must_use]
-    pub fn view(&self) -> StatusView {
+    pub fn view(&self, local_root: &Path) -> StatusView {
         let headline = self.headline();
         let reason = match &headline {
             Headline::Offline(reason)
@@ -119,6 +120,14 @@ impl Snapshot {
                     path: problem.path.as_ref().map(ToString::to_string),
                     problem: problem.line.clone(),
                 })
+                .collect(),
+            local_root: local_root.to_str().map(str::to_owned),
+            // Both sets are sorted: their union, in path order, is the start of what is left.
+            in_progress: self
+                .noticed
+                .union(&self.planned)
+                .take(ipc::IN_PROGRESS_SHOWN)
+                .map(ToString::to_string)
                 .collect(),
         }
     }
@@ -256,7 +265,11 @@ fn answer(request: Request, context: &Context) -> Reply {
         message: "the daemon is stopping".to_owned(),
     };
     match request {
-        Request::Status | Request::Subscribe => Reply::Status(context.shared.read(Snapshot::view)),
+        Request::Status | Request::Subscribe => Reply::Status(
+            context
+                .shared
+                .read(|snapshot| snapshot.view(&context.local_root)),
+        ),
         Request::Filestatus { paths } => {
             let reader = std::cell::OnceCell::new();
             let files = paths
@@ -506,7 +519,7 @@ fn subscribe(writer: &mut UnixStream, context: &Context) {
                     published = context.shared.lock();
                 }
             }
-            (published.0, published.1.view())
+            (published.0, published.1.view(&context.local_root))
         };
         seen = version;
         if last.as_ref() != Some(&view) {
@@ -577,7 +590,42 @@ mod tests {
         assert!(snapshot.is_pending(Some(&path("b.txt"))));
         assert!(!snapshot.is_pending(Some(&path("c.txt"))));
         snapshot.paused = true;
-        assert_eq!(snapshot.view().state, StatusState::Paused);
-        assert_eq!(snapshot.view().syncing, 4);
+        let root = Path::new("/home/alice/ProtonDrive");
+        assert_eq!(snapshot.view(root).state, StatusState::Paused);
+        assert_eq!(snapshot.view(root).syncing, 4);
+    }
+
+    #[test]
+    fn the_status_names_the_synced_folder_and_the_first_files_in_progress() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut snapshot = Snapshot {
+            activity: Activity::Running,
+            ..Snapshot::starting()
+        };
+        let root = Path::new("/home/alice/Proton Drive");
+        let view = snapshot.view(root);
+        assert_eq!(view.local_root.as_deref(), Some("/home/alice/Proton Drive"));
+        assert!(view.in_progress.is_empty());
+
+        // Noticed and planned, each path once, in path order, at most IN_PROGRESS_SHOWN; the
+        // count has them all.
+        for index in 0..8 {
+            snapshot.noticed.insert(path(&format!("n/{index:02}.txt")));
+            snapshot.planned.insert(path(&format!("p/{index:02}.txt")));
+        }
+        snapshot.planned.insert(path("n/00.txt"));
+        snapshot.planned.insert(path("a/first.txt"));
+        let view = snapshot.view(root);
+        assert_eq!(view.syncing, 17);
+        assert_eq!(view.in_progress.len(), ipc::IN_PROGRESS_SHOWN);
+        assert_eq!(view.in_progress[0], "a/first.txt");
+        assert_eq!(view.in_progress[1], "n/00.txt");
+        assert_eq!(view.in_progress[8], "n/07.txt");
+        assert_eq!(view.in_progress[9], "p/00.txt");
+
+        // A folder whose path is not UTF-8 is not named rather than named wrong.
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/home/alice/Drive\xff"));
+        assert_eq!(snapshot.view(odd).local_root, None);
     }
 }

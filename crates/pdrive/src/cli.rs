@@ -59,8 +59,17 @@ fn unexpected(reply: &Reply) -> String {
     format!("Error: unexpected reply from the daemon: {reply:?}")
 }
 
+/// How `pdrive status` prints the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rendering {
+    /// For a person: [`render_status`].
+    Text,
+    /// One JSON object on one line (`--json`).
+    Json,
+}
+
 /// `pdrive status` as text: the headline, then why it is offline, then the problems of the last
-/// run, indented. Also the waybar module's tooltip.
+/// run, indented.
 pub(crate) fn render_status(view: &StatusView) -> String {
     let mut lines = vec![view.text.clone()];
     if view.state == StatusState::Offline
@@ -80,12 +89,12 @@ pub(crate) fn render_status(view: &StatusView) -> String {
     lines.join("\n")
 }
 
-fn json_line(value: &impl serde::Serialize) -> String {
+pub(crate) fn json_line(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
 }
 
 pub fn status(
-    json: bool,
+    rendering: Rendering,
     environment: &Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -96,10 +105,9 @@ pub fn status(
         Ok(Some(reply)) => return fail(stderr, &unexpected(&reply)),
         Err(message) => return fail(stderr, &message),
     };
-    if json {
-        out(stdout, &json_line(&view))?;
-    } else {
-        out(stdout, &render_status(&view))?;
+    match rendering {
+        Rendering::Json => out(stdout, &json_line(&view))?,
+        Rendering::Text => out(stdout, &render_status(&view))?,
     }
     Ok(exit)
 }
@@ -632,6 +640,8 @@ mod tests {
                     problem: format!("f{index}: unsyncable (why)"),
                 })
                 .collect(),
+            local_root: None,
+            in_progress: Vec::new(),
         }
     }
 

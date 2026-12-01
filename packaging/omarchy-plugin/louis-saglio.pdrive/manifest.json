@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "louis-saglio.pdrive",
+  "name": "pdrive",
+  "version": "0.1.0",
+  "author": "Louis Saglio",
+  "license": "UNLICENSED",
+  "description": "Status of pdrive, a Proton Drive sync client for Linux (third-party, not supported by Proton): an icon per state, details and actions in a panel.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "pdrive (Proton Drive)",
+    "description": "Sync status of the pdrive daemon; pause, resume, start, open the synced folder or Proton Drive.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "binary": "pdrive" },
+    "schema": [
+      { "key": "binary", "type": "string", "label": "pdrive program",
+        "description": "Path to pdrive, or a name looked up in PATH. A leading ~/ is your home folder.",
+        "defaultValue": "pdrive" }
+    ]
+  }
+}

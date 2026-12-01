@@ -18,7 +18,7 @@ synchronisé dans les deux sens avec **un dossier de « Mes fichiers »** (la ra
 le client Dropbox : détection locale en direct (inotify), détection distante par les événements Drive,
 copies de conflit sans perte, suppressions vers les corbeilles, reprise après coupure, veille, crash.
 Une CLI (`pdrive status`, `filestatus`, `exclude`, `start`/`stop`, `login`…) parle au démon par un
-socket Unix ; un sous-commande `pdrive waybar` alimente un module waybar.
+socket Unix ; `pdrive status --json --follow` alimente un greffon de la barre Omarchy (Quickshell).
 
 Principes directeurs, dans l'ordre où ils tranchent les conflits :
 
@@ -114,7 +114,7 @@ crates/
   pdrive/       pdrive          Application : CLI, démon, base d'état SQLite, système de fichiers
                                 local (scan, inotify, écritures atomiques, corbeille XDG),
                                 orchestrateur de synchronisation (ports LocalFs / RemoteDrive),
-                                IPC, Secret Service, module waybar.
+                                IPC, Secret Service, état suivi pour la barre.
 ```
 
 Dépendances entre crates : `pdrive → pdrive-engine`, `pdrive → pdrive-proton`,
@@ -1549,12 +1549,11 @@ binaire : aucune compatibilité ascendante à maintenir).
 | `pdrive login [--username NAME]` / `logout` / `whoami` | § 4.3. `login` : `Signed in as alice. The session is kept in the system keyring (never your password).` ; `logout` : `Signed out of alice: the session is revoked and removed from the system keyring.` ou `Not signed in.` |
 | `pdrive start` / `stop` | `systemctl --user start/stop pdrive.service` (affiche le résultat, à la Dropbox). |
 | `pdrive daemon` | Le démon lui-même (lancé par systemd). |
-| `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json`. |
+| `pdrive status` | `Up to date` / `Syncing N files` / `Paused` / `Offline` / `Error: …` / `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` / `Not running`. Option `--json` ; `--follow` : le réimprime à chaque changement (§ 12). |
 | `pdrive filestatus [chemin…]` | `chemin: up to date | syncing | unsyncable (raison) | excluded | conflict | unwatched`, une ligne par chemin, alignées comme Dropbox. |
 | `pdrive exclude [list]|add|remove <dossier…>` | § 6.5 ; sorties calquées sur Dropbox (`Excluded:`, `No directories are being excluded.`, `No longer excluded:`), refus sur la sortie d'erreur et code 1. Démon en marche : par le socket ; arrêté : directement sur la base. |
 | `pdrive pause` / `resume [--allow-deletions]` | Suspendre / reprendre ; confirmer des suppressions retenues. |
 | `pdrive reset` | Oublie l'état synchronisé et refusionne (sortie non destructive d'un garde-fou). |
-| `pdrive waybar` | § 12. |
 | `pdrive ls`, `get`, `put`, `mkdir`, `mv`, `rm` | Outils de diagnostic directs sur le distant (démon arrêté), utiles aux essais réels. `ls [--long] [/chemin]` (ticket 003) : un nom par ligne, dossiers suffixés de `/`, tri par octets, entrée indéchiffrable affichée `<name cannot be decrypted>` et expliquée sur stderr ; `--long` ajoute type, taille réelle, date (UTC), SHA-1, révision, état des signatures, et les brouillons. `mkdir /chemin`, `mv <source> <destination>` (comme mv(1) : dans un dossier existant en gardant le nom, sinon vers le nouveau nom ; même dossier = renommage), `rm <chemin…>` (corbeille de Proton, jamais de suppression) — ticket 005, sorties `Created folder …`, `Moved … to …`, `Moved to trash: …`. Avec une session importée (seule connexion possible avant le ticket 020), ces écritures sont **confinées au dossier de test** (`Sandbox::TestFolder`), et `mkdir /proton-drive-linux-tests` est la seule écriture permise à la racine. `put <fichier local> </destination>` (ticket 007) : comme cp(1), dans un dossier existant sous le nom du fichier, sinon sous le nouveau nom ; jamais sur un nom pris ; lecture depuis le descripteur ouvert, `fstat` avant et après (taille, mtime, ctime) : un fichier modifié pendant l'envoi est signalé ; sortie `Uploaded <local> to </distant> (10 KiB)`. Un fichier existant n'est remplacé qu'avec `put --replace` (ticket 008) : nouvelle révision sur celle vue à l'instant (le nom pris est appris du refus du serveur, sans recherche préalable, ou du chemin qui désigne le fichier), refusée si le fichier change ailleurs entre-temps ; sans l'option, `already exists (pass --replace to upload a new version of a file)`. Le `ClientUID` est celui de la session (champ `pdrive_client_uid` du fichier de session). |
 
 Codes de sortie : 0 succès, 1 erreur, 2 usage ; `status` (et `filestatus`, `pause`, `resume`)
@@ -1678,42 +1677,83 @@ Posé au ticket 014 :
 
 ---
 
-## 12. Module waybar
+## 12. État dans la barre (greffon Omarchy)
 
-`pdrive waybar` reste connecté au démon (`subscribe`) et imprime une ligne JSON par changement
-(`{"text": "…", "alt": "up_to_date|syncing|paused|offline|attention|error|stopped", "tooltip": "…",
-"class": […]}`), sans sondage. Si le démon ne tourne pas, il imprime l'état `stopped` et réessaie
-toutes les 5 s. Configuration à ajouter par Louis : `packaging/waybar-module.jsonc` (bloc
-`custom/pdrive` commenté, sans `interval`, `restart-interval: 5`, icônes Unicode, clic gauche :
-`pdrive status` en notification, droit : `pause`, milieu : `resume`).
+La barre de Louis n'est pas waybar mais celle d'Omarchy : un processus Quickshell
+(`quickshell -p /usr/share/omarchy/shell`) qui charge des greffons QML. L'état y est montré par un
+greffon `bar-widget`, `packaging/omarchy-plugin/louis-saglio.pdrive/` (ticket 023a), l'équivalent
+de l'icône Dropbox de la zone de notification ; il lit une seule commande longue durée.
 
-Posé au ticket 021 (`crates/pdrive/src/waybar.rs`) :
+**Source : `pdrive status --json --follow`** (`crates/pdrive/src/follow.rs`, ticket 021 sous le nom
+`pdrive waybar`, renommé et généralisé au ticket 023a). Elle reste connectée au démon
+(`subscribe`) et imprime, à chaque changement de ce qu'elle montre, la ligne même de
+`pdrive status --json` (sans `--json` : le texte de `pdrive status`), sans sondage :
 
-- **Ligne** : fonction pure `waybar::line(&Shown) -> String` (`Shown` : vue du démon, `Stopped`,
-  `Unreachable(raison)`), un objet `serde_json::Value` de chaînes affiché par `Display` (une seule
-  ligne, `\n` échappé, infaillible). `text` court pour la barre (`Up to date`, `Syncing 3 files`,
-  `Paused`, `Offline`, `Waiting: 12 deletions`, `Synced, except 2 problems`, `Needs attention`,
-  `Error`, `Not running`) ; `tooltip` = ce qu'imprime `pdrive status` (titre, raison, 10 problèmes
-  au plus). `alt` regroupe : `starting` → `syncing` ; `waiting`, `incomplete`, `attention` →
-  `attention` ; `class` = `[alt]` suivi de l'état précis quand il est plus fin (`["attention",
-  "waiting"]`, `["syncing", "starting"]`, `["error", "unreachable"]`), pour la feuille de style.
-  `text` et `tooltip` sont **échappés pour Pango** (`&`, `<`, `>`, guillemets) : waybar les lit
-  comme du balisage, et un nom de fichier à `&` ou `<` casserait l'étiquette entière.
-- **Boucle** : `Client::connect` → `subscribe` → bloqué sur le socket ; une ligne n'est imprimée
-  que si elle diffère de la précédente. Démon qui raccroche (arrêt, redémarrage) ou réponse qui
-  n'est pas un état → `stopped` tout de suite, puis nouvel essai 5 s plus tard ; socket introuvable
-  pour une autre raison (pas de `XDG_RUNTIME_DIR`, erreur d'E/S) → `error`/`unreachable` avec la
-  raison dans l'infobulle, même rythme. Rien d'autre sur la sortie standard, rien sur la sortie
-  d'erreur.
-- **Waybar parti** : l'attente est un `poll(2)` sur le socket **et** sur la sortie standard du
+- **Format** : `StatusView` sérialisé (`state`, `text`, `reason`, `syncing`, `held_deletions`,
+  `problems`, `local_root`, `in_progress`), une ligne, `\n` échappé par JSON. Aucun échappement de
+  balisage : les textes vont tels quels au greffon, qui les montre en texte brut. `local_root` (le
+  dossier synchronisé, absolu, s'il est UTF-8 ; absent quand aucun démon ne répond) et
+  `in_progress` (les `IN_PROGRESS_SHOWN` = 10 premiers chemins avec du travail restant, union
+  triée de `noticed` et `planned` ; `syncing` les compte tous) ont été ajoutés au protocole pour
+  le panneau : le dossier à ouvrir est dit par le démon, jamais deviné.
+- **Sans démon** : la ligne de `StatusView::not_running()` (`not_running`), nouvel essai toutes
+  les 5 s ; socket injoignable pour une autre raison (pas de `XDG_RUNTIME_DIR`, erreur d'E/S) :
+  un état `error` dont la raison est le message. Démon qui raccroche (arrêt, redémarrage) :
+  `not_running` tout de suite. Une ligne n'est imprimée que si elle diffère de la précédente.
+- **Lecteur parti** : l'attente est un `poll(2)` sur le socket **et** sur la sortie standard du
   processus (aucun événement demandé : le noyau signale de lui-même `POLLERR` sur un tube dont le
-  lecteur a fermé, `POLLHUP` sur un terminal raccroché, rien sur un fichier ou `/dev/null`). Le
-  module se termine dès que waybar n'est plus là, au lieu d'attendre le prochain changement d'état
-  (qui peut ne jamais venir) en gardant un fil du démon. `Client::has_buffered` évite de dormir sur
-  une ligne déjà lue dans le tampon.
-- **État typé** : `ipc::StatusState` (enum `serde` en `snake_case`, mêmes noms sur le fil) remplace
-  la chaîne de `StatusView.state` et `Headline::kind()` ; la correspondance `waybar` est un `match`
-  exhaustif : un nouvel état du démon ne compile pas sans son icône.
+  lecteur a fermé, `POLLHUP` sur un terminal raccroché). La commande se termine dès que la barre
+  n'est plus là, au lieu d'attendre le prochain changement d'état en gardant un fil du démon.
+  `Client::has_buffered` évite de dormir sur une ligne déjà lue dans le tampon.
+- **Une seule commande** : `pdrive waybar` et `packaging/waybar-module.jsonc` ont été retirés
+  (Louis n'a pas waybar ; son format `{text, alt, tooltip, class}` échappé pour Pango ne portait
+  ni la racine ni les fichiers en cours, et garder les deux aurait fait deux formats à tenir).
+  Un futur module waybar pourrait lire la même commande par un petit adaptateur.
+
+**Greffon** (`Panel.qml`, `Model.js`, `i18n/{en,fr}.json`, `manifest.json`) :
+
+- `Model.js` (`.pragma library`, pur) : `parse` vérifie chaque champ (état connu, compteurs
+  entiers positifs, listes de textes) et rejette le reste ; les textes sont bornés (240
+  caractères, caractères de contrôle et de bidirectionnalité retirés, sauts de ligne en espaces,
+  coupe par point de code : le moteur JavaScript de Qt découpe `Array.from` par unité UTF-16),
+  listes coupées à 10 avec leur longueur gardée ; seule une racine absolue est ouverte (une
+  racine `--help` serait lue comme une option par xdg-open). États → 7 icônes (glyphes Material
+  Design de la police de la barre) : `up_to_date` ; `syncing` (aussi `starting`) ; `paused` ;
+  `offline` ; `attention` (`waiting`, `incomplete`, `attention`) ; `error` ; `stopped`
+  (`not_running`, pdrive introuvable). Teinte : `attention`/`error` en couleur `urgent` du thème
+  (`active` de `BarIconButton`), `stopped`/`paused`/`offline` atténués (`dimmed`), sinon la couleur
+  de la barre ; aucune couleur codée en dur. Pas d'animation de synchronisation (une pulsation
+  permanente dans la barre distrait, et les règles d'Omarchy limitent les animations à < 300 ms).
+- `Panel.qml` : `Panel` + `BarIconButton` (infobulle : l'en-tête traduit, puis la raison) +
+  `KeyboardPanel` au contenu paresseux (en-tête, raison, fichiers en cours, problèmes non
+  synchronisés, actions au clavier et à la souris, mention « application tierce »). Actions :
+  `pause`/`resume`/`start` (`pdrive …`), ouvrir le dossier (`xdg-open <local_root>`), ouvrir
+  `https://drive.proton.me` ; rien de destructeur (`reset`, `--allow-deletions` restent dans la
+  CLI). Toute commande est une liste d'arguments (`Quickshell.execDetached`), jamais une ligne de
+  shell ; chaque `Text` est en `Text.PlainText`.
+- **Commande suivie** : un `Process` + `SplitParser` ; à sa fin, relance après 2, 5, 10 puis 30 s
+  (remis à 2 s dès qu'un état est lu), état effacé (périmé) ; jamais démarrée → « pdrive
+  introuvable ». Le programme est le réglage `binary` du manifeste (`pdrive` dans le `PATH` par
+  défaut, `~/` développé, aucun shell) ; le changer relance la commande.
+- **Traductions** : `Commons.Translations` sur `i18n/` ; en-têtes reconstruits depuis l'état et les
+  compteurs (pluriels par `strings.tn`, nombres par `I18n.formatNumber`) ; les raisons et les
+  problèmes viennent de pdrive, en anglais.
+
+**Tests** (`crates/pdrive/tests/omarchy_plugin.rs`, dans la gate, ~9 s) : manifeste, fichiers du
+greffon (sans lien), clés de traduction utilisées = clés de `en.json` = clés de `fr.json`
+(pluriels et `%1` compris), chaque bloc `Text` en `PlainText`, aucune commande par un shell, liste
+des états de `Model.js` = `StatusState::ALL`. Puis Quickshell lui-même (`qs`, hors écran :
+`QT_QPA_PLATFORM=offscreen`, environnement vidé, dossiers temporaires) charge le vrai `Panel.qml`
+dans une copie privée de `Commons`/`Ui` d'Omarchy, et `packaging/omarchy-plugin/tests/harness.qml`
+le pilote : vérifications de `Model.js` (`model-checks.js`, dont la première ligne du vrai
+`pdrive status --json --follow`), pdrive introuvable, lignes d'un faux pdrive (lignes rejetées,
+noms et racine hostiles), fin et relance après ≥ 2 s, actions (faux pdrive et faux xdg-open qui
+notent leurs arguments : la racine `… $(touch pwned); rm -rf ~` arrive en un seul argument),
+panneau ouvert dont chaque texte venu de pdrive est en texte brut ; aucun avertissement QML.
+`KeyboardPanel` est le seul composant remplacé, dans la copie privée seulement, par un double sans
+fenêtre (`tests/KeyboardPanel.qml` : une `PanelWindow` layer-shell ne peut exister hors écran) ;
+un test vérifie que chacun de ses membres existe dans le vrai `KeyboardPanel` et que tout ce que
+`Panel.qml` lui donne y est.
 
 Icône SNI et emblèmes Nautilus : hors première version (§ 16) ; la même requête `filestatus` les
 servira.

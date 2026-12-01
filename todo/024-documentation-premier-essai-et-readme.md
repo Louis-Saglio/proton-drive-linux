@@ -20,14 +20,14 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
      /proton-drive-linux-tests`, `pdrive sync --once`, scénario guidé (créer, éditer, conflit,
      supprimer, retrouver dans la corbeille Proton et dans la corbeille de Nautilus) et ce qu'il faut
      vérifier dans l'application web (fichiers `a-verifier-par-louis/`, SHA-256) ;
-   - étape 4, démon : unité systemd, `pdrive status`, module waybar ;
+   - étape 4, démon : unité systemd, `pdrive status`, greffon de la barre Omarchy ;
    - étape 5 seulement ensuite : synchronisation de tout « Mes fichiers » vers `~/ProtonDrive`
      (fusion, rien n'est supprimé ; ce qu'il faut regarder), avec la sauvegarde
      `~/Backups/proton-drive/` comme filet ;
    - comment arrêter, revenir en arrière, signaler un problème (journal :
      `journalctl --user -u pdrive`), `pdrive reset`.
 2. `README.md` (en français) : ce que fait `pdrive` et ce qu'il ne fait pas, mention « application
-   tierce, non prise en charge par Proton », installation, configuration, commandes, waybar,
+   tierce, non prise en charge par Proton », installation, configuration, commandes, greffon de la barre Omarchy,
    sécurité (ce qui est stocké où), limites connues, liens vers `ARCHITECTURE.md`, `RESEARCH.md`.
 3. Relire `ARCHITECTURE.md` et le mettre en accord avec ce qui a été réellement construit.
 
@@ -76,17 +76,18 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
   endroit a été créé par erreur par un test le 28/11 (corrigé : les tests du binaire n'ont plus
   accès au vrai `HOME`) ; il est inoffensif et c'est de toute façon celui que pdrive utilisera.
 
-## Hérité du ticket 021
+## Hérité du ticket 021, revu par le ticket 023a
 
-- Le README doit renvoyer à `packaging/waybar-module.jsonc` (bloc `custom/pdrive` à coller dans la
-  configuration de waybar, puis `custom/pdrive` dans une liste `modules-*`, puis `pkill -SIGUSR2
-  waybar`) ; le fichier commente lui-même les classes CSS (`attention` + `waiting`/`incomplete`,
-  etc.). Le ticket 021 l'a laissé faute de README.
-- Étape 4 de `docs/premier-essai.md` : waybar n'était pas trouvé sur la machine de développement
-  (`missing_tools.md`) et Omarchy pourrait avoir une autre barre : à vérifier par Louis. Le module
-  n'a jamais tourné sous un vrai waybar ; sa sortie est testée ligne à ligne. Points à regarder la
-  première fois : `~/.cargo/bin/pdrive` est bien le chemin installé, l'infobulle s'affiche sur
-  plusieurs lignes, les icônes Unicode s'affichent avec la police de la barre.
+- Le ticket 023a a **retiré** `pdrive waybar` et `packaging/waybar-module.jsonc` (Louis n'a pas
+  waybar) : la source d'état est `pdrive status --json --follow`, lue par le greffon
+  `packaging/omarchy-plugin/louis-saglio.pdrive/`. Le README et l'étape 4 renvoient à
+  `packaging/omarchy-plugin/README.md` (installation par lien symbolique, `omarchy-shell shell
+  rescanPlugins`, `omarchy plugin enable`, `omarchy bar move … --section right`, réglage `binary`
+  si `~/.cargo/bin` n'est pas dans le `PATH` de la session) ; waybar n'est plus cité.
+- Points à regarder à l'écran la première fois (jamais vus : le test charge le greffon hors
+  écran) : les sept glyphes (Material Design de la police de la barre) existent et se
+  distinguent, la teinte `urgent` pour attention/erreur, l'infobulle sur deux lignes, le panneau
+  (placement, défilement, actions au clavier : flèches puis Entrée), « Ouvrir le dossier ».
 
 ## Mise à jour du 01/12 (Hermes)
 

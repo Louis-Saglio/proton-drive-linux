@@ -79,7 +79,12 @@ pub struct ProblemView {
     pub problem: String,
 }
 
-/// The daemon's state, by name: what `pdrive status --json` and the waybar module tell apart.
+/// Files in progress named in a status (`StatusView::in_progress`); `syncing` counts them all.
+/// A bound, because a subscriber gets the whole status at every change, and a first sync can have
+/// tens of thousands of files to send.
+pub const IN_PROGRESS_SHOWN: usize = 10;
+
+/// The daemon's state, by name: what `pdrive status --json` and the bar's widget tell apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusState {
@@ -98,6 +103,21 @@ pub enum StatusState {
 }
 
 impl StatusState {
+    /// Every state, for what must know them all outside Rust (the bar's widget, checked by
+    /// `tests/omarchy_plugin.rs`); a test below keeps it whole.
+    pub const ALL: [Self; 10] = [
+        Self::NotRunning,
+        Self::Starting,
+        Self::UpToDate,
+        Self::Syncing,
+        Self::Paused,
+        Self::Offline,
+        Self::Waiting,
+        Self::Incomplete,
+        Self::Attention,
+        Self::Error,
+    ];
+
     #[must_use]
     pub fn of(headline: &Headline) -> Self {
         match headline {
@@ -128,6 +148,12 @@ pub struct StatusView {
     /// Deletions waiting for `pdrive resume --allow-deletions`.
     pub held_deletions: usize,
     pub problems: Vec<ProblemView>,
+    /// The synced folder, absolute, if its path is UTF-8: what the bar's widget opens. None when
+    /// no daemon answers (the folder is the daemon's to say, never guessed).
+    pub local_root: Option<String>,
+    /// The first files and folders with work left, relative to the synced folder, in path
+    /// order: at most [`IN_PROGRESS_SHOWN`].
+    pub in_progress: Vec<String>,
 }
 
 impl StatusView {
@@ -141,6 +167,8 @@ impl StatusView {
             syncing: 0,
             held_deletions: 0,
             problems: Vec::new(),
+            local_root: None,
+            in_progress: Vec::new(),
         }
     }
 }
@@ -435,7 +463,7 @@ impl Client {
     }
 }
 
-/// The socket, to wait for the daemon's next line along with something else (`pdrive waybar`).
+/// The socket, to wait for the daemon's next line along with something else (`pdrive status --follow`).
 impl std::os::fd::AsFd for Client {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.reader.get_ref().as_fd()
@@ -557,6 +585,26 @@ mod tests {
             let quoted = serde_json::to_string(name).unwrap();
             assert_eq!(serde_json::to_string(&state).unwrap(), quoted);
             assert_eq!(serde_json::from_str::<StatusState>(&quoted).unwrap(), state);
+        }
+    }
+
+    #[test]
+    fn every_state_is_in_the_list_of_all_once() {
+        // Exhaustive: a new state does not compile until it has its place in `ALL`.
+        let place = |state: StatusState| match state {
+            StatusState::NotRunning => 0,
+            StatusState::Starting => 1,
+            StatusState::UpToDate => 2,
+            StatusState::Syncing => 3,
+            StatusState::Paused => 4,
+            StatusState::Offline => 5,
+            StatusState::Waiting => 6,
+            StatusState::Incomplete => 7,
+            StatusState::Attention => 8,
+            StatusState::Error => 9,
+        };
+        for (index, state) in StatusState::ALL.into_iter().enumerate() {
+            assert_eq!(place(state), index, "{state:?}");
         }
     }
 

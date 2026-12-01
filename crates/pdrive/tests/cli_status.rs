@@ -1043,17 +1043,17 @@ fn the_socket_is_the_users_only_and_subscribers_hear_every_change() {
     daemon.terminate();
 }
 
-/// A running `pdrive waybar`, each line of its standard output parsed as it arrives, with when
-/// it arrived.
-struct Waybar {
+/// A running `pdrive status --json --follow` (what the bar's widget runs), each line of its
+/// standard output kept as it arrives, with when it arrived.
+struct Follow {
     child: Child,
     lines: Arc<Mutex<Vec<(Instant, String)>>>,
 }
 
-impl Waybar {
+impl Follow {
     fn start(world: &World) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
-        command.arg("waybar");
+        command.args(["status", "--json", "--follow"]);
         world.environment(&mut command, &world.session);
         let mut child = command
             .stdin(Stdio::null())
@@ -1083,11 +1083,11 @@ impl Waybar {
             .join("\n")
     }
 
-    /// The first line from `from` on whose `alt` is `alt`: its index, when it came, and it.
+    /// The first line from `from` on whose `state` is `state`: its index, when it came, and it.
     fn wait_for(
         &self,
         from: usize,
-        alt: &str,
+        state: &str,
         log: &dyn Fn() -> String,
     ) -> (usize, Instant, Value) {
         let mut found = None;
@@ -1102,15 +1102,15 @@ impl Waybar {
                 .map(|(index, (when, line))| {
                     (index, *when, serde_json::from_str::<Value>(line).unwrap())
                 })
-                .find(|(_, _, value)| value["alt"] == alt);
+                .find(|(_, _, value)| value["state"] == state);
             found.is_some()
         });
-        assert!(reached, "waited for {alt}\n{}\n{}", self.shown(), log());
+        assert!(reached, "waited for {state}\n{}\n{}", self.shown(), log());
         found.unwrap()
     }
 }
 
-impl Drop for Waybar {
+impl Drop for Follow {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1118,33 +1118,40 @@ impl Drop for Waybar {
 }
 
 #[test]
-fn waybar_shows_stopped_then_the_daemon_and_each_change_as_it_happens() {
+fn follow_shows_not_running_then_the_daemon_and_each_change_as_it_happens() {
     let world = World::new();
-    let waybar = Waybar::start(&world);
+    let follow = Follow::start(&world);
     let nothing = || String::new();
+    let root = world.local().to_str().unwrap().to_owned();
 
-    // No daemon: `stopped`, at once.
-    let (index, _, first) = waybar.wait_for(0, "stopped", &nothing);
+    // No daemon: `not_running`, at once, as `pdrive status --json` prints it.
+    let (index, _, first) = follow.wait_for(0, "not_running", &nothing);
     assert_eq!(index, 0);
     assert_eq!(first["text"], "Not running");
-    assert_eq!(first["class"], serde_json::json!(["stopped"]));
+    assert_eq!(first["local_root"], Value::Null);
+    let status = world.pdrive(&["status", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(&status.stdout)).unwrap(),
+        first
+    );
     // Tried again every 5 s, but the same state is not printed again.
     std::thread::sleep(Duration::from_secs(6));
-    assert_eq!(waybar.lines.lock().unwrap().len(), 1, "{}", waybar.shown());
+    assert_eq!(follow.lines.lock().unwrap().len(), 1, "{}", follow.shown());
 
-    // Started: the real state, within the 5 s of the next attempt.
+    // Started: the real state, within the 5 s of the next attempt, with the synced folder.
     let daemon = world.daemon(FAST);
     let log = || daemon.log();
-    let (index, _, up) = waybar.wait_for(1, "up_to_date", &log);
+    let (index, _, up) = follow.wait_for(1, "up_to_date", &log);
     assert_eq!(up["text"], "Up to date");
-    assert_eq!(up["tooltip"], "Up to date");
+    assert_eq!(up["local_root"], root.as_str());
+    assert_eq!(up["in_progress"], serde_json::json!([]));
 
-    // A change of state is a new line at once: pushed by the daemon, not polled (the module
-    // only polls while no daemon runs, every 5 s).
+    // A change of state is a new line at once: pushed by the daemon, not polled (only polled
+    // while no daemon runs, every 5 s).
     let output = world.pdrive(&["pause"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let asked = Instant::now();
-    let (index, when, paused) = waybar.wait_for(index + 1, "paused", &log);
+    let (index, when, paused) = follow.wait_for(index + 1, "paused", &log);
     assert!(
         when.saturating_duration_since(asked) < Duration::from_secs(2),
         "{:?}",
@@ -1152,19 +1159,23 @@ fn waybar_shows_stopped_then_the_daemon_and_each_change_as_it_happens() {
     );
     assert_eq!(paused["text"], "Paused");
     world.pdrive(&["resume"]);
-    let (index, _, _) = waybar.wait_for(index + 1, "up_to_date", &log);
+    let (index, _, _) = follow.wait_for(index + 1, "up_to_date", &log);
 
-    // A local change: `syncing` while it waits to settle, then up to date again.
-    world.write("from-the-bar.txt", b"watched by waybar");
-    let (index, _, syncing) = waybar.wait_for(index + 1, "syncing", &log);
+    // A local change: `syncing` while it waits to settle, naming the file, then up to date.
+    world.write("from-the-bar.txt", b"watched by the bar");
+    let (index, _, syncing) = follow.wait_for(index + 1, "syncing", &log);
     assert_eq!(syncing["text"], "Syncing 1 file");
-    let (index, _, _) = waybar.wait_for(index + 1, "up_to_date", &log);
-    assert!(world.remote_has("from-the-bar.txt", b"watched by waybar"));
+    assert_eq!(
+        syncing["in_progress"],
+        serde_json::json!(["from-the-bar.txt"])
+    );
+    let (index, _, _) = follow.wait_for(index + 1, "up_to_date", &log);
+    assert!(world.remote_has("from-the-bar.txt", b"watched by the bar"));
 
-    // Stopped: `stopped` as soon as the daemon is gone, then back when it starts again.
+    // Stopped: `not_running` as soon as the daemon is gone, then back when it starts again.
     daemon.terminate();
     let gone = Instant::now();
-    let (index, when, _) = waybar.wait_for(index + 1, "stopped", &nothing);
+    let (index, when, _) = follow.wait_for(index + 1, "not_running", &nothing);
     assert!(
         when.saturating_duration_since(gone) < Duration::from_secs(2),
         "{:?}",
@@ -1172,11 +1183,11 @@ fn waybar_shows_stopped_then_the_daemon_and_each_change_as_it_happens() {
     );
     let daemon = world.daemon(FAST);
     let log = || daemon.log();
-    waybar.wait_for(index + 1, "up_to_date", &log);
+    follow.wait_for(index + 1, "up_to_date", &log);
 
-    // Every line is one JSON object of waybar's four fields, never twice the same in a row, and
-    // nothing else was printed.
-    let lines: Vec<String> = waybar
+    // Every line is one status of `pdrive status --json`'s fields, never twice the same in a
+    // row, and nothing else was printed.
+    let lines: Vec<String> = follow
         .lines
         .lock()
         .unwrap()
@@ -1192,23 +1203,36 @@ fn waybar_shows_stopped_then_the_daemon_and_each_change_as_it_happens() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["alt", "class", "text", "tooltip"], "{line}");
+        assert_eq!(
+            keys,
+            [
+                "held_deletions",
+                "in_progress",
+                "local_root",
+                "problems",
+                "reason",
+                "state",
+                "syncing",
+                "text"
+            ],
+            "{line}"
+        );
     }
     assert!(
         lines.windows(2).all(|pair| pair[0] != pair[1]),
         "{}",
-        waybar.shown()
+        follow.shown()
     );
-    world.assert_no_secret(&waybar.shown());
+    world.assert_no_secret(&follow.shown());
     daemon.terminate();
 }
 
 #[test]
-fn waybar_ends_when_waybar_is_gone_whether_or_not_the_daemon_runs() {
+fn follow_ends_when_its_reader_is_gone_whether_or_not_the_daemon_runs() {
     let world = World::new();
     let start = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
-        command.arg("waybar");
+        command.args(["status", "--json", "--follow"]);
         world.environment(&mut command, &world.session);
         command
             .stdin(Stdio::null())
@@ -1217,8 +1241,8 @@ fn waybar_ends_when_waybar_is_gone_whether_or_not_the_daemon_runs() {
             .spawn()
             .unwrap()
     };
-    // Reads the first line, then closes the pipe as a waybar that went away would: the module
-    // ends at once, not at the next change.
+    // Reads the first line, then closes the pipe as a bar that went away would: it ends at once,
+    // not at the next change.
     let first_then_hang_up = |mut child: Child| {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -1242,12 +1266,12 @@ fn waybar_ends_when_waybar_is_gone_whether_or_not_the_daemon_runs() {
     };
 
     // Waiting to try again (no daemon).
-    assert_eq!(first_then_hang_up(start())["alt"], "stopped");
+    assert_eq!(first_then_hang_up(start())["state"], "not_running");
 
     // Subscribed, nothing changing.
     let daemon = world.daemon(FAST);
     world.wait_state(&daemon, "up_to_date");
-    assert_eq!(first_then_hang_up(start())["alt"], "up_to_date");
+    assert_eq!(first_then_hang_up(start())["state"], "up_to_date");
     daemon.terminate();
 }
 

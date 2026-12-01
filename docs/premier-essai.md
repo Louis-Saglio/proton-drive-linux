@@ -1,7 +1,7 @@
 # Premier essai de `pdrive` sur ton compte
 
 Document pour Louis. Il sera complété par le ticket 024 (connexion SRP + 2FA réelle, puis usage
-normal : `pdrive login`, `init`, démon, `status`, waybar). Pour l'instant, il dit ce qui a déjà été
+normal : `pdrive login`, `init`, démon, `status`, greffon de la barre Omarchy). Pour l'instant, il dit ce qui a déjà été
 vérifié sur ton vrai compte pendant la nuit, avec la session importée, et comment le refaire.
 
 ## Ce qui a été vérifié sur le vrai compte
