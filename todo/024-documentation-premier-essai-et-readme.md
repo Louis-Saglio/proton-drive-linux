@@ -1,6 +1,6 @@
 # 024 — Documentation : `docs/premier-essai.md` et `README.md`
 
-Depends on: 020, 021, 023
+Depends on: 020, 021, 023, 023a
 
 ## Objectif
 
@@ -87,3 +87,19 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
   n'a jamais tourné sous un vrai waybar ; sa sortie est testée ligne à ligne. Points à regarder la
   première fois : `~/.cargo/bin/pdrive` est bien le chemin installé, l'infobulle s'affiche sur
   plusieurs lignes, les icônes Unicode s'affichent avec la police de la barre.
+
+## Mise à jour du 01/12 (Hermes)
+
+- **La barre de Louis n'est pas waybar** mais la barre Omarchy (Quickshell). Le ticket 023a livre
+  un greffon Omarchy (`packaging/omarchy-plugin/`). Dans les deux documents, l'étape « module
+  d'état » décrit ce greffon (installation par lien symbolique dans `~/.config/omarchy/plugins/`,
+  `omarchy bar move …`), pas waybar ; waybar n'est cité que si 023a a gardé l'extrait.
+- **Invoque le skill `documentation` (outil Skill)** avant d'écrire, et applique-le. Les deux
+  livrables du ticket (`README.md`, `docs/premier-essai.md`) restent obligatoires : si le modèle du
+  skill (guide utilisateur / guide développeur, changelog) suggère une autre organisation, fais
+  coïncider les deux (par ex. README = guide utilisateur, ARCHITECTURE = guide développeur) et
+  dis-le dans les notes. Style : phrases simples, pas de remplissage, pas de tournures « IA ».
+- Louis fera la première vraie connexion lui-même (mot de passe + code 2FA) : la procédure doit
+  pouvoir être suivie sans aide, étape par étape, avec ce qu'il doit voir à chaque étape.
+- Ce qui reste de l'essai réel (connexion SRP jamais faite contre Proton) est dit clairement dans
+  les limites connues du README.
