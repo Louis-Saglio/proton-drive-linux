@@ -8,10 +8,8 @@
 #   systemctl --user enable --now pdrive.service
 #   journalctl --user -u pdrive -f          # its log
 #
-# Until the real sign-in exists (ticket 020), the daemon signs in with an imported session
-# file; tell it where with `systemctl --user edit pdrive.service`:
-#   [Service]
-#   Environment=PDRIVE_SESSION_FILE=%h/.config/pdrive/session.json
+# The daemon uses the session `pdrive login` stored in the system keyring. Signed out, or with
+# the keyring locked, it waits (`Needs attention`) and tries again every minute.
 
 [Unit]
 Description=pdrive: Proton Drive sync (third-party, not supported by Proton)

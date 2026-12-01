@@ -113,3 +113,61 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
   téléchargement est réglé au ticket 026 : ne plus le mentionner comme limite.)
 - `pdrive daemon --stats` (et `init --stats`) existent pour le diagnostic : ce que le démon a coûté
   à Proton, journalisé après chaque sondage et chaque exécution (`journalctl --user -u pdrive`).
+
+## Notes d'implémentation
+
+Fait le 01/12/2026.
+
+- **Organisation des documents** (skill `documentation` appliqué, accordé aux deux livrables du
+  ticket) : `README.md` est la page d'accueil (ce que pdrive fait et ne fait pas, « application
+  tierce », installation courte, sécurité, limites connues, liens) ; le détail de l'usage va dans
+  `docs/USER_GUIDE.md` (notions, installation, connexion, configuration, toutes les commandes
+  avec leurs sorties, barre Omarchy, problèmes courants, où sont les données) ;
+  `docs/premier-essai.md` est la procédure pas à pas (étapes 1 à 5, arrêter et revenir en
+  arrière, ce qui peut différer du faux serveur, annexe des essais réels déjà faits) ;
+  `docs/DEVELOPER_GUIDE.md` (carte du dépôt, gate et outils requis par les tests, essais réels,
+  déploiement, variables d'environnement, invariants, où changer quoi) renvoie à
+  `ARCHITECTURE.md`, qui reste la référence des décisions ; `CHANGELOG.md` (`Unreleased`). Le
+  README ne répète pas le guide : il résume et renvoie.
+- **Étape 5** : pdrive ne synchronise qu'un dossier et `init` refuse une seconde configuration ;
+  la procédure met l'ancienne de côté par `mv ~/.local/state/pdrive ~/.local/state/pdrive-essai`
+  (démon arrêté, rien supprimé, session gardée dans le trousseau), puis `init --remote /`. Pas de
+  commande dédiée (YAGNI) ; le test fait exactement ce `mv`.
+- **Test** `crates/pdrive/tests/premier_essai.rs` (~4 s, dans la gate) : la procédure dans
+  l'ordre, binaire contre le faux serveur et un trousseau privé : `--version`, `login` (TOTP),
+  `whoami`, `ls`, `ls --long`, `get` (354 o, dernière ligne « Version 2 », rien écrit dans le
+  Drive), `init`, `sync --once` et le scénario guidé (créer, éditer, renommer, fichier venu du
+  web, conflit des deux côtés, suppression ici → corbeille Proton, suppression sur le web →
+  corbeille XDG, exécution à vide, `--allow-deletions`, `--stats`), `start`/`stop` contre un faux
+  `systemctl`, `status`, `filestatus` (texte et JSON, copie de conflit → `conflict`), envoi et
+  téléchargement par le démon, outils directs refusés pendant qu'il tient la session,
+  `status --follow` et `--json --follow`, `pause`/`resume`/`resume --allow-deletions`,
+  `exclude list|add|remove`, `reset` en marche, `daemon --stats` à la main, étape 5, `reset`
+  arrêté, `logout`, `login --username`, `mkdir`/`put`/`put --replace`/`mv`/`rm`. L'application
+  web est jouée par une seconde session du compte (fichier importé, confiné au dossier de test).
+  Puis **chaque commande `pdrive` citée** dans `README.md`, `CHANGELOG.md`, `docs/*.md` et le
+  README du greffon (blocs de code, code en ligne, même sur plusieurs lignes) doit avoir été
+  lancée, avec la même sous-commande et au moins les options citées ; les seules exceptions sont
+  nommées (sorties citées : `pdrive will sync…`, `pdrive is…`, `pdrive isn't…`, `pdrive 0.1.0`, et
+  `pdrive → …` du graphe des crates). Un test unitaire fixe l'extraction.
+- Trousseau privé de `login.rs` déplacé dans `crates/pdrive/tests/common/mod.rs`, partagé.
+- **ARCHITECTURE.md relu** et accordé : liste des documents en tête, § 1 (le dossier local est
+  choisi par `init --local`, il n'a pas de défaut), § 12 (renvoi § 17), § 14 (Syncing après
+  téléchargement réglé au ticket 026), § 15 (4 ter : le nouveau test), § 18 (connexion réelle,
+  unité systemd et greffon jamais essayés). `packaging/pdrive.service` : commentaire d'avant le
+  ticket 020 (session importée) remplacé par le comportement actuel (trousseau).
+- Annexe de `docs/premier-essai.md` : le constat « Syncing ~3 s, à corriger » de 023 dit corrigé
+  (026) ; la façon de relancer les essais réels est passée dans le guide du développeur.
+
+Limites connues :
+
+- Ce que les documents disent de **l'écran** (sorties de la vraie connexion, fenêtre du
+  trousseau, page de vérification humaine, application web, Nautilus, greffon à l'écran) n'a pu
+  être vérifié que contre le faux serveur et hors écran ; c'est l'objet du premier essai de
+  Louis. Les noms de menus de l'application web sont décrits sans libellé exact.
+- Le test ne restaure pas un fichier depuis la corbeille Proton (action de l'application web,
+  sans commande pdrive) ; elle a été vérifiée en réel au ticket 016.
+- Les commandes non-pdrive citées (`systemctl`, `omarchy …`, `journalctl`, `cargo install`)
+  ne sont pas exécutées par le test (elles toucheraient la machine).
+
+Essais réels : aucun (ticket de documentation ; aucun appel à Proton).

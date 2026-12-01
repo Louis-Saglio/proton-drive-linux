@@ -4,6 +4,11 @@ Document de référence du projet. Écrit pendant la phase 0 (nuit du 27 au 28 n
 de `BRIEF.md` et de la recherche (`RESEARCH.md`, `docs/recherche/`). Tout ticket qui change une
 décision ci-dessous met ce document à jour dans le même commit.
 
+Les autres documents (ticket 024) : `README.md` (la page d'accueil), `docs/USER_GUIDE.md` (le guide
+d'utilisation), `docs/premier-essai.md` (la procédure du premier essai réel de Louis),
+`docs/DEVELOPER_GUIDE.md` (carte du code, tests, déploiement ; il renvoie ici pour les
+décisions), `CHANGELOG.md`. Ce document reste la référence des décisions et des algorithmes.
+
 Nom du produit : **`pdrive`** (binaire unique : démon + CLI). Le nom ne contient pas « Proton » : le
 SDK interdit aux applications tierces d'utiliser la marque (`refs/sdk/README.md`). L'aide et toute
 invite d'identifiants affichent : *« pdrive est une application tierce, non prise en charge par
@@ -13,8 +18,9 @@ Proton. »*
 
 ## 1. Ce qu'on construit
 
-Un démon `systemd --user` qui garde **un dossier local ordinaire** (`~/ProtonDrive` par défaut)
-synchronisé dans les deux sens avec **un dossier de « Mes fichiers »** (la racine par défaut), comme
+Un démon `systemd --user` qui garde **un dossier local ordinaire** (`~/ProtonDrive` chez Louis,
+choisi par `pdrive init --local`) synchronisé dans les deux sens avec **un dossier de « Mes
+fichiers »** (la racine par défaut), comme
 le client Dropbox : détection locale en direct (inotify), détection distante par les événements Drive,
 copies de conflit sans perte, suppressions vers les corbeilles, reprise après coupure, veille, crash.
 Une CLI (`pdrive status`, `filestatus`, `exclude`, `start`/`stop`, `login`…) parle au démon par un
@@ -1779,7 +1785,7 @@ fenêtre (`tests/KeyboardPanel.qml` : une `PanelWindow` layer-shell ne peut exis
 un test vérifie que chacun de ses membres existe dans le vrai `KeyboardPanel` et que tout ce que
 `Panel.qml` lui donne y est.
 
-Icône SNI et emblèmes Nautilus : hors première version (§ 16) ; la même requête `filestatus` les
+Icône SNI et emblèmes Nautilus : hors première version (§ 17) ; la même requête `filestatus` les
 servira.
 
 ---
@@ -1925,7 +1931,7 @@ de blocs en tout), 0 nouvelle tentative, aucun avertissement du démon, 213 s. L
 total que la répétition contre le faux serveur, qui compte exactement ce qu'il reçoit. Constat
 (réel comme faux) : les écritures locales de pdrive (téléchargement, déplacement, corbeille XDG)
 reviennent par inotify ; `status` dit `Syncing N files` ~3 s, et une exécution de plus (2
-requêtes) ne trouve rien à faire (`todo/026`).
+requêtes) ne trouve rien à faire (réglé au ticket 026, § 7.1).
 
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et
@@ -2008,6 +2014,17 @@ dossiers temporaires, le faux serveur et des magasins en mémoire.
    adressé par `DBUS_SESSION_BUS_ADDRESS` et `PDRIVE_TEST_KEYRING_BUS`. Les autres tests du binaire
    pointent `DBUS_SESSION_BUS_ADDRESS` vers un bus inexistant et `HOME` vers un dossier qui ne peut
    pas être créé : aucun test n'atteint le trousseau ni le dossier personnel du développeur.
+   Le trousseau privé est partagé par `crates/pdrive/tests/common/mod.rs` (ticket 024).
+4 ter. **Le premier essai de bout en bout** (ticket 024, `crates/pdrive/tests/premier_essai.rs`,
+   ~4 s) : les étapes 1 à 5 de `docs/premier-essai.md` dans l'ordre, avec le binaire, le faux
+   serveur et le trousseau privé (`pdrive login` avec code TOTP, `whoami`, `ls`, `get`, `init`,
+   `sync --once` et le scénario guidé, démon par `start`/`stop` contre un faux `systemctl`,
+   `status`, `--follow`, `filestatus`, `pause`, `resume`, `exclude`, `reset`, `daemon --stats`,
+   passage à tout « Mes fichiers », `logout`, outils directs) ; l'application web est jouée par une
+   seconde session du compte (fichier importé). Puis **chaque commande `pdrive` citée** dans
+   `README.md`, `CHANGELOG.md`, `docs/*.md` et `packaging/omarchy-plugin/README.md` (blocs de code
+   et code en ligne) doit avoir été lancée par ce test, avec la même sous-commande et au moins les
+   options citées : un document qui cite une commande jamais exécutée fait échouer la gate.
 4. **Faux serveur Proton** (`fake-proton`) : HTTP réel sur `127.0.0.1`, état en mémoire, ne déchiffre
    jamais rien (comme le vrai). Il reproduit le tableau 5.1 de la note 08 — **plus strict que le vrai
    serveur là où l'on doute** (jeton de vérification exigé, index de blocs consécutifs, manifeste non
@@ -2157,6 +2174,9 @@ Crypto v2 (à porter quand Proton la publiera dans le SDK).
 - **Acceptation de notre `x-pm-appversion`** et CAPTCHA : accepté en lecture et au rafraîchissement, sans CAPTCHA, au premier essai réel (28/11), pour les écritures de métadonnées (ticket 005), et pour l'envoi et le téléchargement de blocs (ticket 009, ~50 Mio dans chaque sens).
 - **Envoi essayé en réel** (ticket 009) : jetons de vérification acceptés, `BareURL` sur `*-storage.proton.me`, `delete_multiple` et `DELETE` de nos brouillons acceptés, fichiers relus identiques par pdrive. Reste à confirmer par Louis : **lisibilité dans l'application web** d'une clé v4 AEAD + contenu `SEIPDv2` (note 03 § 14), aperçu d'après le `MIMEType`, historique des versions (`docs/premier-essai.md`, dossier `a-verifier-par-louis/`).
 - **Rafraîchissement de la session importée** sous notre identifiant : accepté (§ 14, 28/11).
+- **Connexion réelle jamais essayée** (`pdrive login` : SRP, TOTP, 9001, scope `drive`), ni
+  l'unité systemd, ni le greffon de la barre à l'écran : c'est le premier essai de Louis,
+  `docs/premier-essai.md`, qui dit aussi ce qui peut différer du faux serveur (§ 4.3).
 - **Crypto v2** (2027) : confinée à `pdrive-proton/{crypto,drive}` ; suivre le SDK.
 - **`proton-rpgp` instable** (API cassante à chaque mineure) : version épinglée, montée par ticket.
 - **Limites inotify** sur de très grands arbres : repli sur scans périodiques, signalé.
