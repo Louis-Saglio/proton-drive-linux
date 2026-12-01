@@ -447,6 +447,10 @@ pub enum SyncError {
     State(String),
     #[error("local folder: {0}")]
     Local(String),
+    /// Proton did not answer: the daemon is `Offline`.
+    #[error("Proton Drive: {0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: the daemon shows an `Error`.
     #[error("Proton Drive: {0}")]
     Remote(String),
 }
@@ -458,6 +462,7 @@ enum Halt {
     VolumeUnavailable,
     State(String),
     Local(String),
+    Unreachable(String),
     Remote(String),
 }
 
@@ -469,6 +474,7 @@ impl From<Halt> for SyncError {
             Halt::VolumeUnavailable => Self::VolumeUnavailable,
             Halt::State(message) => Self::State(message),
             Halt::Local(message) => Self::Local(message),
+            Halt::Unreachable(message) => Self::Unreachable(message),
             Halt::Remote(message) => Self::Remote(message),
         }
     }
@@ -1865,6 +1871,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
     fn observe_root(&mut self) -> Result<pdrive_engine::guards::RemoteRootObservation, Halt> {
         self.remote.observe_root().map_err(|error| match error {
             ObserveRootError::SignedOut => Halt::SignedOut,
+            ObserveRootError::Unreachable(message) => Halt::Unreachable(message),
             ObserveRootError::Failed(message) => Halt::Remote(message),
         })
     }

@@ -23,7 +23,7 @@ use pdrive_engine::{
     VolumeId,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount};
-use pdrive_proton::api::{ApiCode, SendError, Target};
+use pdrive_proton::api::{ApiCode, FailureKind, SendError, Target};
 use pdrive_proton::drive::{
     self as proton_drive, AbortCause, BatchOutcome, DriveClient, ListedNode, MyFiles, NewName,
     NodeKind, NodeRead, NodeState, Resolved, SeenFile, UnlockedFolder, read_link_states,
@@ -48,10 +48,38 @@ const PROTON_READ_DELAY: DelaySeconds = DelaySeconds(3);
 /// Longest chain of folders not yet unlocked that is unlocked to decrypt one node.
 const MAX_UNLOCK_DEPTH: usize = 64;
 
-/// Why a node could not be made ready for a write.
+/// Why a node could not be read, or made ready for a write.
 enum Fetch {
     SignedOut,
+    Unreachable(String),
     Failed(String),
+}
+
+/// What a failed read of nodes by ID says about Proton: anything but a request that failed (an
+/// unexpected response, a node that does not decrypt) will not change by asking again.
+fn read_links_failure(error: &proton_drive::ReadLinksError) -> FailureKind {
+    match error {
+        proton_drive::ReadLinksError::Request(request) => request.kind(),
+        proton_drive::ReadLinksError::Route(_)
+        | proton_drive::ReadLinksError::Unexpected { .. }
+        | proton_drive::ReadLinksError::Unrequested { .. } => FailureKind::Refused,
+    }
+}
+
+fn read_nodes_failure(error: &proton_drive::ReadNodesError) -> FailureKind {
+    match error {
+        proton_drive::ReadNodesError::Read(read) => read_links_failure(read),
+        proton_drive::ReadNodesError::NoServerTime | proton_drive::ReadNodesError::Link(_) => {
+            FailureKind::Refused
+        }
+    }
+}
+
+fn link_states_failure(error: &proton_drive::ReadLinkStatesError) -> FailureKind {
+    match error {
+        proton_drive::ReadLinkStatesError::Read(read) => read_links_failure(read),
+        proton_drive::ReadLinkStatesError::Link(_) => FailureKind::Refused,
+    }
 }
 
 /// The synced folder of "My files", on Proton.
@@ -153,11 +181,11 @@ impl<'a> ProtonDrive<'a> {
         self.listed.get(link).and_then(ListedNode::folder)
     }
 
-    fn fetch_failure(&self, message: String) -> Fetch {
-        if self.client.is_signed_out() {
-            Fetch::SignedOut
-        } else {
-            Fetch::Failed(message)
+    fn fetch_failure(&self, kind: FailureKind, message: String) -> Fetch {
+        match kind {
+            _ if self.client.is_signed_out() => Fetch::SignedOut,
+            FailureKind::NoAnswer => Fetch::Unreachable(message),
+            FailureKind::Refused => Fetch::Failed(message),
         }
     }
 
@@ -169,7 +197,12 @@ impl<'a> ProtonDrive<'a> {
         proton_drive::read_nodes(self.client, self.account, self.my_files, ids, &|parent| {
             self.folder_key(parent)
         })
-        .map_err(|error| self.fetch_failure(format!("cannot read nodes by ID: {error}")))
+        .map_err(|error| {
+            self.fetch_failure(
+                read_nodes_failure(&error),
+                format!("cannot read nodes by ID: {error}"),
+            )
+        })
     }
 
     /// Makes the key of `folder` available if it is below the synced root: reads its chain of
@@ -196,7 +229,10 @@ impl<'a> ProtonDrive<'a> {
             let placement =
                 read_link_states(self.client, self.my_files, std::slice::from_ref(&current))
                     .map_err(|error| {
-                        self.fetch_failure(format!("cannot read nodes by ID: {error}"))
+                        self.fetch_failure(
+                            link_states_failure(&error),
+                            format!("cannot read nodes by ID: {error}"),
+                        )
                     })?;
             match placement
                 .get(&current)
@@ -319,10 +355,11 @@ impl RemoteDrive for ProtonDrive<'_> {
         let root_link = self.root_link().clone();
         let state = read_link_states(self.client, self.my_files, std::slice::from_ref(&root_link))
             .map_err(|error| {
-                if self.client.is_signed_out() {
-                    ObserveRootError::SignedOut
-                } else {
-                    ObserveRootError::Failed(format!("cannot read the synced folder: {error}"))
+                let message = format!("cannot read the synced folder: {error}");
+                match link_states_failure(&error) {
+                    _ if self.client.is_signed_out() => ObserveRootError::SignedOut,
+                    FailureKind::NoAnswer => ObserveRootError::Unreachable(message),
+                    FailureKind::Refused => ObserveRootError::Failed(message),
                 }
             })?;
         let status = match state.get(&root_link).map(|state| state.state) {
@@ -344,9 +381,17 @@ impl RemoteDrive for ProtonDrive<'_> {
                 Err(LatestEventError::VolumeUnavailable)
             }
             Err(_) if self.client.is_signed_out() => Err(LatestEventError::SignedOut),
-            Err(error) => Err(LatestEventError::Failed(format!(
-                "cannot read the latest event of the volume: {error}"
-            ))),
+            Err(error) => {
+                let message = format!("cannot read the latest event of the volume: {error}");
+                match error {
+                    proton_events::LatestEventError::Request(request)
+                        if request.kind() == FailureKind::NoAnswer =>
+                    {
+                        Err(LatestEventError::Unreachable(message))
+                    }
+                    _ => Err(LatestEventError::Failed(message)),
+                }
+            }
         }
     }
 
@@ -364,9 +409,15 @@ impl RemoteDrive for ProtonDrive<'_> {
             Err(EventsSinceError::VolumeUnavailable) => return Err(EventsError::VolumeUnavailable),
             Err(_) if self.client.is_signed_out() => return Err(EventsError::SignedOut),
             Err(error) => {
-                return Err(EventsError::Failed(format!(
-                    "cannot read the events of the volume: {error}"
-                )));
+                let message = format!("cannot read the events of the volume: {error}");
+                return Err(match error {
+                    EventsSinceError::Request(request)
+                        if request.kind() == FailureKind::NoAnswer =>
+                    {
+                        EventsError::Unreachable(message)
+                    }
+                    _ => EventsError::Failed(message),
+                });
             }
         };
         Ok(match page {
@@ -420,6 +471,7 @@ impl RemoteDrive for ProtonDrive<'_> {
         let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
         let reads = self.read_decoded(&ids).map_err(|failure| match failure {
             Fetch::SignedOut => ReadNodesError::SignedOut,
+            Fetch::Unreachable(message) => ReadNodesError::Unreachable(message),
             Fetch::Failed(message) => ReadNodesError::Failed(message),
         })?;
         Ok(reads
@@ -434,10 +486,11 @@ impl RemoteDrive for ProtonDrive<'_> {
     ) -> Result<HashMap<LinkId, Placement>, ReadPlacementsError> {
         let ids: Vec<ids::LinkId> = links.iter().filter_map(proton_link).collect();
         let states = read_link_states(self.client, self.my_files, &ids).map_err(|error| {
-            if self.client.is_signed_out() {
-                ReadPlacementsError::SignedOut
-            } else {
-                ReadPlacementsError::Failed(format!("cannot read nodes by ID: {error}"))
+            let message = format!("cannot read nodes by ID: {error}");
+            match link_states_failure(&error) {
+                _ if self.client.is_signed_out() => ReadPlacementsError::SignedOut,
+                FailureKind::NoAnswer => ReadPlacementsError::Unreachable(message),
+                FailureKind::Refused => ReadPlacementsError::Failed(message),
             }
         })?;
         Ok(states
@@ -465,9 +518,17 @@ impl RemoteDrive for ProtonDrive<'_> {
                 ..
             }))) if failure.code == Some(ApiCode::NotExists) => Err(ListChildrenError::NotFound),
             Err(_) if self.client.is_signed_out() => Err(ListChildrenError::SignedOut),
-            Err(error) => Err(ListChildrenError::Failed(format!(
-                "cannot list the remote folder: {error}"
-            ))),
+            Err(error) => {
+                let message = format!("cannot list the remote folder: {error}");
+                match error {
+                    proton_drive::ListChildrenError::Request(request)
+                        if request.kind() == FailureKind::NoAnswer =>
+                    {
+                        Err(ListChildrenError::Unreachable(message))
+                    }
+                    _ => Err(ListChildrenError::Failed(message)),
+                }
+            }
         }
     }
 
@@ -477,7 +538,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(true) => {}
             Ok(false) => return Err(CreateFolderError::Changed),
             Err(Fetch::SignedOut) => return Err(CreateFolderError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(CreateFolderError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(CreateFolderError::Failed(message));
+            }
         }
         let Some(parent) = self.folder(&at.parent) else {
             return Err(CreateFolderError::Changed);
@@ -511,7 +574,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(true) => {}
             Ok(false) => return Err(UploadError::Changed),
             Err(Fetch::SignedOut) => return Err(UploadError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(UploadError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(UploadError::Failed(message));
+            }
         }
         let Some(parent) = self.folder(&at.parent) else {
             return Err(UploadError::Changed);
@@ -567,7 +632,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(true) => {}
             Ok(false) => return Err(UploadRevisionError::Changed),
             Err(Fetch::SignedOut) => return Err(UploadRevisionError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(UploadRevisionError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(UploadRevisionError::Failed(message));
+            }
         }
         let Some(folder) = self.folder(parent) else {
             return Err(UploadRevisionError::Changed);
@@ -629,7 +696,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(true) => {}
             Ok(false) => return Err(DownloadError::Changed),
             Err(Fetch::SignedOut) => return Err(DownloadError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(DownloadError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(DownloadError::Failed(message));
+            }
         }
         let Some(folder) = self.folder(parent) else {
             return Err(DownloadError::Changed);
@@ -674,7 +743,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(Some(listed)) => listed,
             Ok(None) => return Err(MoveError::Changed),
             Err(Fetch::SignedOut) => return Err(MoveError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(MoveError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(MoveError::Failed(message));
+            }
         };
         if !Self::is_at(&listed, from) {
             return Err(MoveError::Changed);
@@ -735,7 +806,9 @@ impl RemoteDrive for ProtonDrive<'_> {
             Ok(Some(listed)) => listed,
             Ok(None) => return Err(TrashError::Changed),
             Err(Fetch::SignedOut) => return Err(TrashError::SignedOut),
-            Err(Fetch::Failed(message)) => return Err(TrashError::Failed(message)),
+            Err(Fetch::Failed(message) | Fetch::Unreachable(message)) => {
+                return Err(TrashError::Failed(message));
+            }
         };
         if !Self::is_at(&listed, expected)
             || listed

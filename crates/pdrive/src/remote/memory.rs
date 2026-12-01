@@ -691,7 +691,7 @@ impl MemoryDrive {
         }
         match self.stream_faults.pop_front() {
             None => Ok(false),
-            Some(StreamFault::Fail) => Err(EventsError::Failed("no answer".to_owned())),
+            Some(StreamFault::Fail) => Err(EventsError::Unreachable("no answer".to_owned())),
             Some(StreamFault::RefuseCursor) => Err(EventsError::CursorRefused),
             Some(StreamFault::StuckMore) => Ok(true),
         }
@@ -820,7 +820,7 @@ impl RemoteDrive for MemoryDrive {
         self.requests.reads += 1;
         if self.read_failures > 0 {
             self.read_failures -= 1;
-            return Err(ReadNodesError::Failed("no answer".to_owned()));
+            return Err(ReadNodesError::Unreachable("no answer".to_owned()));
         }
         let nodes = self.readable_nodes();
         Ok(links
@@ -884,7 +884,7 @@ impl RemoteDrive for MemoryDrive {
         self.requests.reads += 1;
         if self.read_failures > 0 {
             self.read_failures -= 1;
-            return Err(ReadPlacementsError::Failed("no answer".to_owned()));
+            return Err(ReadPlacementsError::Unreachable("no answer".to_owned()));
         }
         let nodes = self.readable_nodes();
         Ok(links

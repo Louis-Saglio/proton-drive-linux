@@ -103,3 +103,12 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
   pouvoir être suivie sans aide, étape par étape, avec ce qu'il doit voir à chaque étape.
 - Ce qui reste de l'essai réel (connexion SRP jamais faite contre Proton) est dit clairement dans
   les limites connues du README.
+
+## Hérité du ticket 023
+
+- Essai réel du démon fait et consigné (`docs/premier-essai.md`, ligne 023 ; ARCHITECTURE § 14).
+  À reprendre dans l'étape « démon » : `pdrive status` après un téléchargement peut dire
+  `Syncing N files` ~3 s alors que tout est fait (ticket 026) ; une panne de Proton s'affiche
+  `Offline`, un refus durable (9001, accès refusé) `Error: Proton Drive: …`.
+- `pdrive daemon --stats` (et `init --stats`) existent pour le diagnostic : ce que le démon a coûté
+  à Proton, journalisé après chaque sondage et chaque exécution (`journalctl --user -u pdrive`).

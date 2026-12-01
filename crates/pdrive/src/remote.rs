@@ -82,6 +82,10 @@ pub enum EventPage {
 pub enum ObserveRootError {
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }
@@ -93,6 +97,10 @@ pub enum LatestEventError {
     VolumeUnavailable,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }
@@ -106,6 +114,10 @@ pub enum EventsError {
     VolumeUnavailable,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }
@@ -114,6 +126,10 @@ pub enum EventsError {
 pub enum ReadNodesError {
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }
@@ -122,6 +138,10 @@ pub enum ReadNodesError {
 pub enum ReadPlacementsError {
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }
@@ -133,6 +153,10 @@ pub enum ListChildrenError {
     NotFound,
     #[error("signed out")]
     SignedOut,
+    /// Proton did not answer (the network, a server in trouble): `Offline`, tried again later.
+    #[error("{0}")]
+    Unreachable(String),
+    /// Proton refused, or answered something unexpected: an `Error` until it changes.
     #[error("{0}")]
     Failed(String),
 }

@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::api::{ApiClient, ApiCode, Auth, BlockUrl, Route, SendError, StorageToken};
+use crate::api::{ApiClient, ApiCode, Auth, BlockUrl, FailureKind, Route, SendError, StorageToken};
 
 /// Session identifier (`UID`). Not a credential on its own, but it names the session in the
 /// account's session list: kept out of logs like the tokens.
@@ -631,6 +631,21 @@ pub enum RequestError {
     SaveSession(#[source] SaveSessionError),
     #[error(transparent)]
     Send(SendError),
+}
+
+impl RequestError {
+    /// Whether Proton did not answer (try again later) or refused; a session that is gone is a
+    /// refusal, which callers tell apart first with [`AuthenticatedClient::is_signed_out`].
+    #[must_use]
+    pub fn kind(&self) -> FailureKind {
+        match self {
+            Self::Send(error) | Self::RefreshUnavailable(error) => error.kind(),
+            Self::SessionExpired
+            | Self::AccountUnavailable(_)
+            | Self::RefreshResponseUnreadable
+            | Self::SaveSession(_) => FailureKind::Refused,
+        }
+    }
 }
 
 /// Owned copy of what authenticates one request, so the lock is not held while it is in flight.

@@ -83,6 +83,7 @@ fn latest<R: RemoteDrive>(remote: &mut R) -> Result<EventCursor, Halt> {
     remote.latest_event().map_err(|error| match error {
         LatestEventError::VolumeUnavailable => Halt::VolumeUnavailable,
         LatestEventError::SignedOut => Halt::SignedOut,
+        LatestEventError::Unreachable(message) => Halt::Unreachable(message),
         LatestEventError::Failed(message) => Halt::Remote(message),
     })
 }
@@ -156,6 +157,7 @@ pub(super) fn refresh<R: RemoteDrive>(
             },
             Err(EventsError::VolumeUnavailable) => return Err(Halt::VolumeUnavailable),
             Err(EventsError::SignedOut) => return Err(Halt::SignedOut),
+            Err(EventsError::Unreachable(message)) => return Err(Halt::Unreachable(message)),
             Err(EventsError::Failed(message)) => return Err(Halt::Remote(message)),
         };
         match page {
@@ -428,6 +430,9 @@ fn examine_folder<R: RemoteDrive>(
             Ok(listed) => Some(listed),
             Err(ListChildrenError::NotFound) => None,
             Err(ListChildrenError::SignedOut) => return Err(Halt::SignedOut),
+            Err(ListChildrenError::Unreachable(message)) => {
+                return Err(Halt::Unreachable(message));
+            }
             Err(ListChildrenError::Failed(message)) => return Err(Halt::Remote(message)),
         }
     } else {
@@ -568,6 +573,7 @@ fn read_batch<R: RemoteDrive>(
     } else {
         remote.read_nodes(&links).map_err(|error| match error {
             ReadNodesError::SignedOut => Halt::SignedOut,
+            ReadNodesError::Unreachable(message) => Halt::Unreachable(message),
             ReadNodesError::Failed(message) => Halt::Remote(message),
         })?
     };
@@ -602,6 +608,7 @@ fn read_batch<R: RemoteDrive>(
         for chunk in needed.chunks(READ_BATCH) {
             let found = remote.read_placements(chunk).map_err(|error| match error {
                 ReadPlacementsError::SignedOut => Halt::SignedOut,
+                ReadPlacementsError::Unreachable(message) => Halt::Unreachable(message),
                 ReadPlacementsError::Failed(message) => Halt::Remote(message),
             })?;
             for link in chunk {

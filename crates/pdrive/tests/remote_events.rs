@@ -810,7 +810,7 @@ fn t16_a_stream_that_fails_moves_nothing_and_does_nothing() {
     for _ in 0..40 {
         world.drive().push_stream_fault(StreamFault::Fail);
         let run = world.run();
-        assert!(matches!(run.outcome, Err(SyncError::Remote(_))));
+        assert!(matches!(run.outcome, Err(SyncError::Unreachable(_))));
         assert!(run.effects().is_empty());
         assert_eq!(world.cursor(), cursor);
         assert_eq!(world.mode(), RemoteMode::Steady);
@@ -818,7 +818,7 @@ fn t16_a_stream_that_fails_moves_nothing_and_does_nothing() {
     }
     world.drive().fail_reads(1);
     let run = world.run();
-    assert!(matches!(run.outcome, Err(SyncError::Remote(_))));
+    assert!(matches!(run.outcome, Err(SyncError::Unreachable(_))));
     assert!(run.effects().is_empty());
     assert_eq!(world.dirty().len(), 1, "the mark waits for the next run");
     let run = world.run();

@@ -1449,8 +1449,10 @@ Posé au ticket 014 (`crates/pdrive/src/sync/mod.rs`) :
 (« Synced, except N problems »), `NeedsAttention(raison)` (garde-fou déclenché, session expirée,
 racine introuvable), `Error(raison)` ; et `NotRunning`, vu de la CLI.
 
-Réseau et veille : une requête « sans réponse » (délai, connexion, 5xx) fait passer à `Offline` avec
-sondage exponentiel (5 s → 5 min). Un saut entre horloge monotone et horloge murale (sortie de veille)
+Réseau et veille : une requête « sans réponse » (délai, connexion, 5xx, 429 une fois ses reprises
+épuisées) fait passer à `Offline` avec sondage exponentiel (5 s → 5 min) ; un refus (4xx : 9001,
+accès refusé, requête refusée) ou une réponse illisible, à `Error: …` avec le même recul (ticket
+023). Un saut entre horloge monotone et horloge murale (sortie de veille)
 déclenche une interrogation immédiate des événements et un rescan des dossiers sales. Rien n'est
 déduit d'une panne.
 
@@ -1487,14 +1489,23 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   dont le sujet a une échéance `retry` future sont sautées avec leurs dépendantes
   (`Retries::WhenDue` ; `sync --once` garde `EveryRun`). Une horloge (`DaemonClock`) qui ne dort
   jamais : `wait_until` ne fait rien, l'échéance devient une minuterie.
-- **Hors ligne** : une exécution ou un sondage qui échoue sur le réseau (`SyncError::Remote`, ou un
-  `Failed` du flux) → `Offline (raison)` ; plus d'exécution, seulement des sondages après 5 s × {1,
-  1, 2, 3, 5, 8, 13, 21…} (au plus 5 min) ; la première réponse relance une exécution (les
-  changements locaux gardés entre-temps). Le client HTTP fait déjà ses propres reprises
-  (`Retry-After`, recul) à l'intérieur d'une requête. Toute panne du port distant qui arrête une
-  exécution est traitée en `Offline` : la distinction réseau / refus durable (`Error: …`) demande
-  une variante de plus dans les erreurs du port distant ; non faite au ticket 018, reportée au
-  ticket 023 (essais réels du démon, où les refus réels se verront).
+- **Hors ligne** : une exécution ou un sondage que Proton laisse sans réponse
+  (`SyncError::Unreachable`, `EventsError::Unreachable`) → `Offline (raison)` ; plus d'exécution,
+  seulement des sondages après 5 s × {1, 1, 2, 3, 5, 8, 13, 21…} (au plus 5 min) ; la première
+  réponse relance une exécution (les changements locaux gardés entre-temps). Le client HTTP fait
+  déjà ses propres reprises (`Retry-After`, recul) à l'intérieur d'une requête.
+- **Refus** (ticket 023) : `SendError::kind()` / `RequestError::kind()` (`pdrive-proton`) classent
+  un échec en `FailureKind::NoAnswer` (transport, 5xx, 429 après ses reprises, page de mandataire
+  5xx) ou `Refused` (tout autre code HTTP, corps illisible). Les erreurs du port distant qui
+  arrêtent une exécution (`ObserveRootError`, `LatestEventError`, `EventsError`,
+  `ReadNodesError`, `ReadPlacementsError`, `ListChildrenError`) ont deux variantes,
+  `Unreachable` et `Failed` ; une réponse inattendue (corps non conforme, nœud indéchiffrable,
+  pagination incohérente) est un `Failed`. `Failed` → `SyncError::Remote` → `Error: Proton
+  Drive: …` (`<3>` au journal), **avec le recul du hors-ligne** et non la minute fixe des erreurs
+  locales : redemander aussitôt serait refusé de nouveau (consigne de Louis : ne pas solliciter
+  Proton pour rien). De même à la connexion (`Ended::Refused`). Les écritures (actions) ne
+  changent pas : un échec d'action, quelle qu'en soit la cause, est un problème de l'exécution
+  et passe par la table `retry`.
 - **Veille** : à chaque réveil (au plus toutes les 10 s), l'avance de l'horloge murale est comparée
   à celle de l'horloge monotone (`CLOCK_MONOTONIC` ne compte pas la suspension) ; un écart de plus
   de 30 s (ou une horloge murale qui recule) → sondage et exécution immédiats, même hors ligne.
@@ -1505,7 +1516,7 @@ Posé au ticket 017 (`crates/pdrive/src/daemon/`) :
   relâché entre-temps pour que `pdrive login` puisse écrire ; ticket 020), jamais de
   rafraîchissement en boucle ; trousseau verrouillé, injoignable ou session tenue par un autre
   processus → `Needs attention`, nouvel essai une minute plus tard ;
-  réseau → `Offline`, nouvel essai avec le même recul ; dossier local absent, racine changée ou
+  réseau → `Offline`, refus → `Error`, nouvel essai avec le même recul ; dossier local absent, racine changée ou
   garde de racine déclenchée (`Outcome::Stopped`) → `Needs attention`, tout est rouvert une minute
   plus tard (dossier local, connexion, résolution de la racine : un disque remonté, un dossier
   restauré) ; erreur de la base ou du dossier local → `Error`, nouvel essai une minute plus tard.
@@ -1654,7 +1665,13 @@ Posé au ticket 014 :
   Compteurs d'`ApiClient::traffic()` (chaque tentative, API et blocs séparés ; attente du
   limiteur et entre tentatives), de l'adaptateur `ProtonDrive::events_read()` et de l'horloge
   (`wait_until`). Que des nombres et des durées : rien de la session, du compte ni des fichiers.
-  Sert aux essais réels et servira au diagnostic du démon.
+  Sert aux essais réels et au diagnostic du démon. Ticket 023 : `pdrive init --stats` (même
+  ligne, en dernier, une fois configuré) et **`pdrive daemon --stats`** : après chaque sondage
+  et chaque exécution, une ligne d'information `Stats: … ; after a poll` / `; after a run`, coût
+  cumulé depuis le démarrage du processus (connexions terminées comprises, sauf une connexion
+  qui échoue avant d'ouvrir « Mes fichiers » : son client est perdu avec elle), `0.0 s waiting`
+  (le démon n'attend jamais). Sans l'option, rien : une ligne toutes les 30 s n'a pas sa place
+  dans le journal de tous les jours.
 - Contre le faux serveur (`PDRIVE_API_URL` sur `127.0.0.1`, seule surcharge acceptée), le
   limiteur de débit passe à 1 000 requêtes/s : il protège les serveurs de Proton, et un test de
   synchronisation en envoie des centaines.
@@ -1828,6 +1845,23 @@ Types : création 1, révision 2, renommage, déplacement, corbeille **et restau
 serveur et `MemoryDrive` émettaient 2 pour la restauration : corrigés), un seul événement par
 changement, aucun pour les parents ni pour les enfants d'un dossier renommé ; 0 événement
 étranger sur le volume pendant l'essai. 200 s, aucun CAPTCHA, aucun jeton dans une sortie.
+
+Ticket 023 (01/12, `pdrive/tests/live_daemon.rs`, une fois, après la répétition contre le faux) :
+le vrai démon (`pdrive daemon --stats`, délais de production), **réussi du premier coup**, dans
+`daemon-20261201T175240Z/` (remis à la corbeille) : premier envoi (2 fichiers, 1 dossier) 2,3 s
+après le démarrage, connexion comprise ; au repos, **4 requêtes en 128 s sur 4 sondages (1,88 par
+minute)**, intervalles de 27,9 à 35,8 s ; édition, renommage avec déplacement et suppression d'un
+dossier vus et envoyés en **4,2 à 9,0 s** (2 s de calme, puis l'exécution) ; `SIGTERM` pendant les
+envois d'`e1`/`e2` (les deux finis avant l'arrêt, sortie 0, `Stopped`) ; changements faits
+pendant l'arrêt par une sonde (fichier créé, renommé, mis à la corbeille) retrouvés au
+redémarrage en **8,6 à 10,2 s** (connexion, flux d'événements, délai de relecture de 3 s
+compris) ; `status`/`filestatus` à `Up to date`/`up to date` à chaque étape ; arbres local et
+distant égaux. **158 requêtes** en tout (budget 200 ; sondes 43, `init` 9, démons 106 ; 7 transferts
+de blocs en tout), 0 nouvelle tentative, aucun avertissement du démon, 213 s. Le même
+total que la répétition contre le faux serveur, qui compte exactement ce qu'il reçoit. Constat
+(réel comme faux) : les écritures locales de pdrive (téléchargement, déplacement, corbeille XDG)
+reviennent par inotify ; `status` dit `Syncing N files` ~3 s, et une exécution de plus (2
+requêtes) ne trouve rien à faire (`todo/026`).
 
 Progression des essais réels, une couche à la fois (voir `todo/`) : lecture (identité, clés,
 listing de la racine) → écritures de métadonnées et création du dossier de test → envoi et

@@ -192,6 +192,9 @@ enum Command {
         /// The folder of "My files", from its root.
         #[arg(long, value_name = "PATH", default_value = "/")]
         remote: String,
+        /// Also print, last, the requests it sent to Proton (once set up).
+        #[arg(long)]
+        stats: bool,
     },
     /// Sync the local folder and Proton Drive both ways, then exit. Deleted files go to the
     /// trash on the other side; conflicts keep both versions.
@@ -222,6 +225,10 @@ enum Command {
         /// the session is refreshed.
         #[arg(long, value_name = "PATH")]
         session_file: Option<PathBuf>,
+        /// Also log, after each poll of Proton and each run of the sync, what the daemon has
+        /// cost since it started: requests sent to Proton, events read, memory.
+        #[arg(long)]
+        stats: bool,
     },
     /// Show what the daemon is doing: up to date, syncing, paused, offline, waiting for a
     /// confirmation, or what stops it; then what it could not sync.
@@ -439,8 +446,24 @@ pub fn run(
             session_file,
             local,
             remote,
-        } => init(session_file, &local, &remote, environment, stdout, stderr),
-        Command::Daemon { session_file } => Ok(daemon::run(session_file, environment)),
+            stats,
+        } => init(
+            session_file,
+            &local,
+            &remote,
+            if stats { Stats::Print } else { Stats::Quiet },
+            environment,
+            stdout,
+            stderr,
+        ),
+        Command::Daemon {
+            session_file,
+            stats,
+        } => Ok(daemon::run(
+            session_file,
+            if stats { Stats::Print } else { Stats::Quiet },
+            environment,
+        )),
         Command::Status { json } => cli::status(json, environment, stdout, stderr),
         Command::Filestatus { json, paths } => {
             cli::filestatus(json, &paths, environment, stdout, stderr)
@@ -1531,10 +1554,12 @@ fn init(
     session_file: Option<PathBuf>,
     local: &Path,
     remote_path: &str,
+    stats: Stats,
     environment: &Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Exit, RunError> {
+    let started = std::time::Instant::now();
     let Some(remote_path) = parse_path(remote_path, stderr)? else {
         return Ok(Exit::Usage);
     };
@@ -1631,10 +1656,24 @@ fn init(
         local.display()
     )
     .map_err(RunError::Output)?;
+    if stats == Stats::Print {
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| peak_resident(&status));
+        let line = stats_line(
+            remote.client.api().traffic(),
+            remote::proton::EventsRead::default(),
+            remote.client.refreshes(),
+            std::time::Duration::ZERO,
+            started.elapsed(),
+            peak,
+        );
+        writeln!(stderr, "{line}").map_err(RunError::Output)?;
+    }
     Ok(Exit::Success)
 }
 
-/// Whether `sync` prints what the run cost.
+/// Whether `sync`, `init` or the daemon tell what they cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stats {
     Print,

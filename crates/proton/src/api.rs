@@ -1111,6 +1111,35 @@ pub enum SendError {
     UnreadableResponse { status: u16 },
 }
 
+/// What a request that failed says about Proton, for a status: `Offline` (try again later,
+/// nothing is wrong with what was asked) or `Error` (the server refused it, and asking again
+/// will not change that).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// Not answered: the network, a timeout, a server in trouble (5xx), or still throttled
+    /// (429) once the retries are spent.
+    NoAnswer,
+    /// Answered with a refusal (4xx: a human verification, an access denied, a request the
+    /// server does not accept), or with something that is not a Proton response.
+    Refused,
+}
+
+impl SendError {
+    #[must_use]
+    pub fn kind(&self) -> FailureKind {
+        let status = match self {
+            Self::Transport { .. } => return FailureKind::NoAnswer,
+            Self::Api { failure, .. } => failure.status,
+            // A proxy's page in front of a server in trouble (502, 503) is not an answer.
+            Self::UnreadableResponse { status } => *status,
+        };
+        match status {
+            429 | 500..=599 => FailureKind::NoAnswer,
+            _ => FailureKind::Refused,
+        }
+    }
+}
+
 /// What one attempt produced, before deciding whether to try again.
 enum Outcome {
     Success(Vec<u8>),
@@ -2307,6 +2336,46 @@ mod tests {
             assert_eq!(ApiCode::from_number(number).number(), number);
         }
         assert_eq!(ApiCode::from_number(424_242), ApiCode::Unknown(424_242));
+    }
+
+    #[test]
+    fn a_failure_is_unanswered_or_refused() {
+        let api = |status: u16, code: Option<ApiCode>| SendError::Api {
+            failure: ApiFailure {
+                status,
+                code,
+                message: None,
+                conflict: Box::default(),
+                human_verification: None,
+            },
+            attempts: 3,
+        };
+        let transport = SendError::Transport {
+            attempts: 3,
+            source: ureq::Error::ConnectionFailed,
+        };
+        assert_eq!(transport.kind(), FailureKind::NoAnswer);
+        for status in [429, 500, 502, 503, 504] {
+            assert_eq!(api(status, None).kind(), FailureKind::NoAnswer, "{status}");
+            assert_eq!(
+                SendError::UnreadableResponse { status }.kind(),
+                FailureKind::NoAnswer,
+                "{status}"
+            );
+        }
+        for (status, code) in [
+            (422, Some(ApiCode::HumanVerificationRequired)),
+            (422, Some(ApiCode::from_number(2028))),
+            (403, None),
+            (404, Some(ApiCode::NotExists)),
+            (400, None),
+        ] {
+            assert_eq!(api(status, code).kind(), FailureKind::Refused, "{status}");
+        }
+        assert_eq!(
+            SendError::UnreadableResponse { status: 200 }.kind(),
+            FailureKind::Refused
+        );
     }
 
     fn failure(status: u16, retry_after: Option<Duration>) -> Outcome {

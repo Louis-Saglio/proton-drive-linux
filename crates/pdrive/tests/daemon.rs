@@ -243,7 +243,7 @@ impl World {
     }
 
     fn daemon(&self, timings: &str, extra: &[(&str, &OsStr)]) -> Daemon {
-        self.daemon_with_session(timings, extra, &self.session)
+        self.daemon_with_session(timings, extra, &self.session, &[])
     }
 
     fn daemon_with_session(
@@ -251,9 +251,10 @@ impl World {
         timings: &str,
         extra: &[(&str, &OsStr)],
         session: &Path,
+        options: &[&str],
     ) -> Daemon {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pdrive"));
-        command.arg("daemon");
+        command.arg("daemon").args(options);
         self.environment(&mut command, session);
         command.env("PDRIVE_DAEMON_TIMINGS", timings);
         for (name, value) in extra {
@@ -582,6 +583,113 @@ fn a_stopped_server_makes_it_offline_then_everything_resumes_without_loss() {
     world.assert_no_secret(&log);
 }
 
+/// `--stats`: after each poll and each run, what the daemon sent since it started, which is what
+/// the server received; nothing else. What the real-account trial counts (ticket 023).
+#[test]
+fn stats_count_what_the_daemon_sent() {
+    let world = World::new();
+    world.write("a.txt", b"alpha");
+    let before = world.fake.requests().len();
+    let daemon = world.daemon_with_session(FAST, &[], &world.session, &["--stats"]);
+    daemon.wait_for("Uploaded a.txt", 1);
+    daemon.wait_for("; after a run", 1);
+    // A few idle polls: one request each.
+    let polls = daemon.count("; after a poll");
+    daemon.wait_for("; after a poll", polls + 3);
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+    world.assert_no_secret(&log);
+
+    let requests = world.fake.requests().split_off(before);
+    let blocks = requests
+        .iter()
+        .filter(|request| request.header("pm-storage-token").is_some())
+        .count();
+    assert!(blocks >= 1, "{log}");
+    let last = log.lines().rfind(|line| line.contains("Stats: ")).unwrap();
+    let expected = format!(
+        "<6>Stats: {} requests to Proton (0 retried), {blocks} block transfer",
+        requests.len() - blocks
+    );
+    assert!(last.starts_with(&expected), "{last}\n{expected}\n{log}");
+    assert!(
+        last.ends_with("; after a poll") || last.ends_with("; after a run"),
+        "{last}"
+    );
+    // An idle poll after the first: exactly one request more than the line before it.
+    let counts: Vec<(u64, &str)> = log
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("<6>Stats: ")?;
+            let (count, _) = rest.split_once(' ')?;
+            let step = line.rsplit_once("; ")?.1;
+            Some((count.parse().ok()?, step))
+        })
+        .collect();
+    let idle = counts
+        .windows(2)
+        .rev()
+        .take_while(|pair| pair[1].1 == "after a poll")
+        .filter(|pair| pair[1].0 == pair[0].0 + 1)
+        .count();
+    assert!(idle >= 3, "{counts:?}");
+}
+
+/// A refusal (4xx) is not an outage: `Error`, with Proton's answer; a server in trouble (5xx)
+/// is `Offline`. Both are tried again with the same backoff, and pass once Proton answers.
+#[test]
+fn a_refusal_is_an_error_and_a_server_in_trouble_is_offline() {
+    let world = World::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let trouble = Arc::new(AtomicBool::new(false));
+    let events = |flag: &Arc<AtomicBool>| {
+        let flag = Arc::clone(flag);
+        move |request: &fake_proton::RecordedRequest| {
+            flag.load(Ordering::SeqCst) && request.path.contains("/events/")
+        }
+    };
+    world.fake.fail_matching(events(&refuse), 422);
+    // 500 rather than 503, whose default wait before a retry (10 s) would slow the test.
+    world.fake.fail_matching(events(&trouble), 500);
+    let daemon = world.daemon(FAST, &[]);
+    daemon.wait_for("Status: Up to date", 1);
+
+    refuse.store(true, Ordering::SeqCst);
+    daemon.wait_for("Status: Error", 1);
+    assert_eq!(daemon.count("Status: Offline"), 0, "{}", daemon.log());
+    let line = daemon
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|line| line.contains("Status: Error"))
+        .cloned()
+        .unwrap();
+    assert!(
+        line.starts_with("<3>") && line.contains("422"),
+        "{}",
+        daemon.log()
+    );
+    refuse.store(false, Ordering::SeqCst);
+    daemon.wait_for("Status: Up to date", 2);
+
+    trouble.store(true, Ordering::SeqCst);
+    daemon.wait_for("Status: Offline", 1);
+    assert_eq!(daemon.count("Status: Error"), 1, "{}", daemon.log());
+    trouble.store(false, Ordering::SeqCst);
+    daemon.wait_for("Status: Up to date", 3);
+
+    // Synced as before.
+    world.write("after.txt", b"after both");
+    assert!(
+        eventually(PATIENCE, || world.remote_has("after.txt", b"after both")),
+        "{}",
+        daemon.log()
+    );
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+}
+
 #[test]
 fn sigterm_during_an_upload_then_a_restart_converges_without_duplicates() {
     let world = World::new();
@@ -707,7 +815,7 @@ fn without_its_session_it_waits_and_signs_in_once_the_session_is_there() {
     let world = World::new();
     let missing = world.home.path().join("later/session.json");
     std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
-    let daemon = world.daemon_with_session(FAST, &[], &missing);
+    let daemon = world.daemon_with_session(FAST, &[], &missing, &[]);
     daemon.wait_for("Status: Needs attention", 1);
     world.write("waiting.txt", b"written before the session came");
     std::fs::copy(&world.session, &missing).unwrap();

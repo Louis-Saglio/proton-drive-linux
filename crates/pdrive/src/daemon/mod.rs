@@ -42,7 +42,7 @@ use pdrive_proton::account::{
     FetchUserInfoError, UnlockAccountKeysError, UnlockKeyChainError, fetch_user_info,
     unlock_account_keys,
 };
-use pdrive_proton::api::NetworkPolicy;
+use pdrive_proton::api::{FailureKind, NetworkPolicy, Traffic};
 use pdrive_proton::drive::{
     ListFolderError, OpenMyFilesError, ResolvePathError, open_my_files, resolve_path,
 };
@@ -51,6 +51,7 @@ use pdrive_proton::session::RequestError;
 use crate::ipc::{ExclusionsView, StatusState};
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::local::watch::{self, Coverage, WatchSignal};
+use crate::remote::proton::EventsRead;
 use crate::remote::{EventPage, EventsError, RemoteDrive};
 use crate::secret_store::Prompting;
 use crate::state::{Settings, StateDb, UnixSeconds};
@@ -60,7 +61,8 @@ use crate::sync::{
 };
 use crate::{
     ConnectFailure, Connected, Environment, Exit, NO_TEST_FOLDER, Reach, Remote, SIGNED_OUT,
-    SessionSource, connect_with, drive, epoch, local_time, open_state, reach, root_problem_message,
+    SessionSource, Stats, connect_with, drive, epoch, local_time, open_state, peak_resident, reach,
+    root_problem_message, stats_line,
 };
 use schedule::{Elapsed, PollEnd, RunEnd, Schedule, Timings, Work};
 
@@ -205,6 +207,9 @@ enum Ended {
     SignedOut(String),
     /// Proton does not answer.
     Unreachable(String),
+    /// Proton refuses, or answers something unexpected: an `Error`, tried again as slowly as
+    /// when it does not answer.
+    Refused(String),
     /// Something only the user can fix (the root folder, the test folder, the account).
     Attention(String),
     /// The database or the local folder failed.
@@ -217,9 +222,10 @@ fn ended_by(error: &RequestError) -> Ended {
         RequestError::SessionExpired | RequestError::RefreshResponseUnreadable => {
             Ended::SignedOut(SIGNED_OUT.to_owned())
         }
-        RequestError::Send(_) | RequestError::RefreshUnavailable(_) => {
-            Ended::Unreachable(error.to_string())
-        }
+        RequestError::Send(_) | RequestError::RefreshUnavailable(_) => match error.kind() {
+            FailureKind::NoAnswer => Ended::Unreachable(error.to_string()),
+            FailureKind::Refused => Ended::Refused(error.to_string()),
+        },
         RequestError::AccountUnavailable(_) | RequestError::SaveSession(_) => {
             Ended::Attention(error.to_string())
         }
@@ -256,7 +262,7 @@ fn open_target(
     })?;
     let user = fetch_user_info(&client).map_err(|error| match error {
         FetchUserInfoError::Request(request) => ended_by(&request),
-        error @ FetchUserInfoError::Read(_) => Ended::Unreachable(error.to_string()),
+        error @ FetchUserInfoError::Read(_) => Ended::Refused(error.to_string()),
     })?;
     let account = unlock_account_keys(&client, &user.keys).map_err(|error| match error {
         UnlockAccountKeysError::Request(request) => ended_by(&request),
@@ -267,12 +273,12 @@ fn open_target(
                     .to_owned(),
             )
         }
-        error => Ended::Unreachable(error.to_string()),
+        error => Ended::Refused(error.to_string()),
     })?;
     let my_files = open_my_files(&client, &account).map_err(|error| match error {
         OpenMyFilesError::Request(request) => ended_by(&request),
         OpenMyFilesError::NoDriveVolume => Ended::Attention(error.to_string()),
-        error => Ended::Unreachable(error.to_string()),
+        error => Ended::Refused(error.to_string()),
     })?;
     let remote = Remote {
         client,
@@ -387,6 +393,39 @@ fn jitter() -> u32 {
     }
 }
 
+/// What the daemon's connections that ended cost (`--stats`); the current one's is added to
+/// it when logged.
+#[derive(Debug, Clone, Copy, Default)]
+struct Spent {
+    traffic: Traffic,
+    events: EventsRead,
+    refreshes: u32,
+}
+
+fn traffic_sum(left: Traffic, right: Traffic) -> Traffic {
+    Traffic {
+        api_requests: left.api_requests.saturating_add(right.api_requests),
+        block_transfers: left.block_transfers.saturating_add(right.block_transfers),
+        retries: left.retries.saturating_add(right.retries),
+        paced: left.paced.saturating_add(right.paced),
+    }
+}
+
+fn events_sum(left: EventsRead, right: EventsRead) -> EventsRead {
+    EventsRead {
+        pages: left.pages.saturating_add(right.pages),
+        events: left.events.saturating_add(right.events),
+        resyncs: left.resyncs.saturating_add(right.resyncs),
+    }
+}
+
+/// What a `--stats` line follows.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Poll,
+    Run,
+}
+
 struct Control {
     db: StateDb,
     settings: Settings,
@@ -416,6 +455,8 @@ struct Control {
     wake: bool,
     /// Where the XDG trash is (`$XDG_DATA_HOME`), for a local folder that leaves the disk.
     data_home: PathBuf,
+    stats: Stats,
+    spent: Spent,
 }
 
 /// Why a wait ended early.
@@ -438,6 +479,35 @@ impl Control {
             log_status(&headline);
             self.logged = key;
         }
+    }
+
+    /// `--stats`: the cost so far, the connection in progress included, after each poll and
+    /// run (what the real-account trials count, ticket 023).
+    fn log_stats(
+        &self,
+        step: Step,
+        client: &pdrive_proton::session::AuthenticatedClient,
+        events: EventsRead,
+    ) {
+        if self.stats == Stats::Quiet {
+            return;
+        }
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| peak_resident(&status));
+        let line = stats_line(
+            traffic_sum(self.spent.traffic, client.api().traffic()),
+            events_sum(self.spent.events, events),
+            self.spent.refreshes.saturating_add(client.refreshes()),
+            Duration::ZERO,
+            self.started.elapsed(),
+            peak,
+        );
+        let step = match step {
+            Step::Poll => "after a poll",
+            Step::Run => "after a run",
+        };
+        Log::info(&format!("{line}; {step}"));
     }
 
     fn set_activity(&mut self, activity: Activity) {
@@ -817,9 +887,16 @@ impl Control {
             Err(error @ SyncError::VolumeUnavailable) => {
                 return Err(Ended::Attention(error.to_string()));
             }
-            Err(SyncError::Remote(message)) => {
+            Err(SyncError::Unreachable(message)) => {
                 self.schedule.run_ended(RunEnd::Unreachable, now, jitter());
                 self.set_activity(Activity::Offline(message));
+                return Ok(());
+            }
+            // Asking again at once would be refused again: as slowly as when Proton does not
+            // answer, but shown as what it is.
+            Err(error @ SyncError::Remote(_)) => {
+                self.schedule.run_ended(RunEnd::Unreachable, now, jitter());
+                self.set_activity(Activity::Error(error.to_string()));
                 return Ok(());
             }
             Err(SyncError::State(message) | SyncError::Local(message)) => {
@@ -928,8 +1005,12 @@ impl Control {
                 PollEnd::Changes
             }
             Err(EventsError::SignedOut) => return Err(Ended::SignedOut(SIGNED_OUT.to_owned())),
-            Err(EventsError::Failed(message)) => {
+            Err(EventsError::Unreachable(message)) => {
                 self.set_activity(Activity::Offline(message));
+                PollEnd::Unreachable
+            }
+            Err(EventsError::Failed(message)) => {
+                self.set_activity(Activity::Error(format!("Proton Drive: {message}")));
                 PollEnd::Unreachable
             }
         };
@@ -962,7 +1043,7 @@ impl Control {
             Err(ResolvePathError::List(ListFolderError::Request(request))) => {
                 return ended_by(&request);
             }
-            Err(error) => return Ended::Unreachable(error.to_string()),
+            Err(error) => return Ended::Refused(error.to_string()),
         };
         if root.node().link_id.as_str() != &*self.settings.remote_root.link.0 {
             return Ended::Attention(
@@ -982,14 +1063,22 @@ impl Control {
             root,
         );
         Log::info("Connected to Proton Drive");
-        loop {
+        let ended = loop {
             if self.stop.load(Ordering::SeqCst) || self.hold_while_paused().is_err() {
-                return Ended::Stop;
+                break Ended::Stop;
             }
             let now = self.now();
             let done = match self.schedule.due(now) {
-                Some(Work::Run) => self.run_sync(local, &mut drive),
-                Some(Work::Poll) => self.poll(&mut drive),
+                Some(Work::Run) => {
+                    let done = self.run_sync(local, &mut drive);
+                    self.log_stats(Step::Run, &remote.client, drive.events_read());
+                    done
+                }
+                Some(Work::Poll) => {
+                    let done = self.poll(&mut drive);
+                    self.log_stats(Step::Poll, &remote.client, drive.events_read());
+                    done
+                }
                 None => {
                     let until = self.schedule.next_wake();
                     match self.wait(until) {
@@ -999,9 +1088,11 @@ impl Control {
                 }
             };
             if let Err(ended) = done {
-                return ended;
+                break ended;
             }
-        }
+        };
+        self.spent.events = events_sum(self.spent.events, drive.events_read());
+        ended
     }
 }
 
@@ -1088,7 +1179,7 @@ fn listen(environment: &Environment, context: serve::Context) -> Result<Option<P
     clippy::too_many_lines,
     reason = "the daemon's life in order: setup, threads, then the loop over connections"
 )]
-pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
+pub(crate) fn run(session_file: Option<PathBuf>, stats: Stats, environment: &Environment) -> Exit {
     let timings = match timings(environment) {
         Ok(timings) => timings,
         Err(error) => {
@@ -1198,6 +1289,8 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
         wake: false,
         data_home: data_home.clone(),
         settings,
+        stats,
+        spent: Spent::default(),
     };
     control.publish_exclusions();
     // Up once the database is open and the settings read: a session or a folder that is not
@@ -1243,6 +1336,11 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
                                 unreachable = 0;
                                 let ended = control.connected(&target, &mut local);
                                 control.keep_until_saved(&target.remote.client);
+                                let client = &target.remote.client;
+                                control.spent.traffic =
+                                    traffic_sum(control.spent.traffic, client.api().traffic());
+                                control.spent.refreshes =
+                                    control.spent.refreshes.saturating_add(client.refreshes());
                                 ended
                             }
                         }
@@ -1272,6 +1370,16 @@ pub fn run(session_file: Option<PathBuf>, environment: &Environment) -> Exit {
             }
             Ended::Unreachable(reason) => {
                 control.set_activity(Activity::Offline(reason));
+                unreachable = unreachable.saturating_add(1);
+                let timings = *control.schedule.timings();
+                control.sleep(schedule::offline_delay(
+                    unreachable,
+                    timings.offline_base,
+                    timings.offline_cap,
+                ))
+            }
+            Ended::Refused(reason) => {
+                control.set_activity(Activity::Error(reason));
                 unreachable = unreachable.saturating_add(1);
                 let timings = *control.schedule.timings();
                 control.sleep(schedule::offline_delay(
