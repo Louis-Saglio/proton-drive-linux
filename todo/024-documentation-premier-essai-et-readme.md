@@ -108,8 +108,8 @@ commençant par les opérations sans risque, puis d'installer et d'utiliser `pdr
 ## Hérité du ticket 023
 
 - Essai réel du démon fait et consigné (`docs/premier-essai.md`, ligne 023 ; ARCHITECTURE § 14).
-  À reprendre dans l'étape « démon » : `pdrive status` après un téléchargement peut dire
-  `Syncing N files` ~3 s alors que tout est fait (ticket 026) ; une panne de Proton s'affiche
-  `Offline`, un refus durable (9001, accès refusé) `Error: Proton Drive: …`.
+  À reprendre dans l'étape « démon » : une panne de Proton s'affiche `Offline`, un refus durable
+  (9001, accès refusé) `Error: Proton Drive: …`. (Le `Syncing N files` ~3 s après un
+  téléchargement est réglé au ticket 026 : ne plus le mentionner comme limite.)
 - `pdrive daemon --stats` (et `init --stats`) existent pour le diagnostic : ce que le démon a coûté
   à Proton, journalisé après chaque sondage et chaque exécution (`journalctl --user -u pdrive`).

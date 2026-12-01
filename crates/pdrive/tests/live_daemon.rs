@@ -278,9 +278,10 @@ fn pdrive(target: &Target<'_>, report: &mut Report, args: &[&str]) -> Output {
     output
 }
 
-/// `pdrive status`: must be `Up to date`, at once or within a run: pdrive's own writes on this
-/// side (a download, a local move) come back through inotify as changes to look at, `Syncing`
-/// until the next run (2 s later) finds nothing to do.
+/// `pdrive status`: must be `Up to date`, at once or within a run (the run of the step may still
+/// be finishing when it is asked). pdrive's own writes on this side (a download, a local move)
+/// no longer show as `Syncing` once that run is over (ticket 026, proved against the fake in
+/// `daemon.rs`; this trial predates it).
 fn up_to_date(target: &Target<'_>, report: &mut Report, step: &str) {
     let asked = Instant::now();
     loop {

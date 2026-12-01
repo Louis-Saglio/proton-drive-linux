@@ -22,6 +22,7 @@
 //! secret: the lines are the effects and problems of the sync (paths below the synced folder),
 //! the status, and the errors of the ports, which carry no token.
 
+pub mod echo;
 pub mod schedule;
 pub mod serve;
 pub mod systemd;
@@ -50,6 +51,7 @@ use pdrive_proton::session::RequestError;
 
 use crate::ipc::{ExclusionsView, StatusState};
 use crate::local::fs::{DiskFs, OpenDiskFsError};
+use crate::local::scan::look_along;
 use crate::local::watch::{self, Coverage, WatchSignal};
 use crate::remote::proton::EventsRead;
 use crate::remote::{EventPage, EventsError, RemoteDrive};
@@ -64,6 +66,7 @@ use crate::{
     SessionSource, Stats, connect_with, drive, epoch, local_time, open_state, peak_resident, reach,
     root_problem_message, stats_line,
 };
+use echo::Seen;
 use schedule::{Elapsed, PollEnd, RunEnd, Schedule, Timings, Work};
 
 /// The daemon's log on stderr, with the `sd-daemon` level prefixes. A line that cannot be
@@ -699,6 +702,20 @@ impl Control {
                 self.wake = true;
             }
             Message::Watch(WatchSignal::Changed(paths)) => {
+                // pdrive's own writes come back as events (ticket 026): only a path where the
+                // disk differs from the synced state is a change.
+                let (paths, own): (Vec<PathBuf>, Vec<PathBuf>) = paths
+                    .into_iter()
+                    .partition(|path| self.seen_at(path) == Seen::Changed);
+                if !own.is_empty() {
+                    Log::debug(&format!(
+                        "{} local event(s) showed only pdrive's own writes",
+                        own.len()
+                    ));
+                }
+                if paths.is_empty() {
+                    return Ok(());
+                }
                 // `.pdrive/` is pdrive's own: its downloads in progress are not changes.
                 let noticed: Vec<LocalPath> = paths
                     .iter()
@@ -744,6 +761,37 @@ impl Control {
             }
         }
         Ok(())
+    }
+
+    /// What the disk shows at a path inotify reported ([`echo`]). Whatever cannot be looked at
+    /// — `.pdrive/`, a name pdrive does not sync, a database or disk error — is a change, which
+    /// the run sorts out.
+    fn seen_at(&self, path: &Path) -> Seen {
+        let reserved = path
+            .components()
+            .next()
+            .is_some_and(|first| first.as_os_str() == std::ffi::OsStr::new(RESERVED_ROOT_NAME));
+        let Some(local) = engine_path(path).filter(|_| !reserved) else {
+            return Seen::Changed;
+        };
+        let recorded = match self.db.recorded_along(&local) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                Log::debug(&format!(
+                    "Cannot compare {local} with the synced state: {error}"
+                ));
+                return Seen::Changed;
+            }
+        };
+        match look_along(&self.settings.local_root, &local) {
+            Ok(along) => echo::seen(self.settings.local_root_record.identity, &recorded, &along),
+            Err(error) => {
+                Log::debug(&format!(
+                    "Cannot compare {local} with the synced state: {error}"
+                ));
+                Seen::Changed
+            }
+        }
     }
 
     /// Waits for a message until `until`, at most 10 s at a time so that the clocks are looked

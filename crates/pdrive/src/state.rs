@@ -1205,6 +1205,97 @@ impl StateDb {
     }
 }
 
+/// The local side of a synced row, as recorded: what the daemon compares with the disk when
+/// inotify reports a path (ticket 026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedLocal {
+    Folder(LocalIdentity),
+    File(LocalFileBinding),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordedAlongError {
+    #[error("cannot read the synced state: {0}")]
+    Read(#[source] rusqlite::Error),
+    #[error("a synced row at the reported path is invalid")]
+    Row,
+}
+
+impl StateDb {
+    /// The local side recorded for each component of `path`, from the root down; it stops at
+    /// the first component without a synced row (nothing is recorded below it).
+    pub fn recorded_along(
+        &self,
+        path: &LocalPath,
+    ) -> Result<Vec<RecordedLocal>, RecordedAlongError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, kind, local_device, local_inode, size, mtime_seconds,
+                     mtime_nanoseconds
+                 FROM synced WHERE coalesce(parent_id, 0) = ?1 AND name = ?2",
+            )
+            .map_err(RecordedAlongError::Read)?;
+        let mut recorded = Vec::new();
+        let mut parent: i64 = 0;
+        for name in path.components() {
+            type Row = (
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<u32>,
+            );
+            let row: Option<Row> = statement
+                .query_row(params![parent, name.as_str()], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .optional()
+                .map_err(RecordedAlongError::Read)?;
+            let Some((id, kind, device, inode, size, seconds, nanoseconds)) = row else {
+                break;
+            };
+            let identity = device.zip(inode).map(|(device, inode)| LocalIdentity {
+                device: loaded_u64(device),
+                inode: loaded_u64(inode),
+            });
+            let local = match (kind.as_str(), identity) {
+                (FOLDER, Some(identity)) => RecordedLocal::Folder(identity),
+                (FILE, None) => RecordedLocal::File(LocalFileBinding::SetAside),
+                (FILE, Some(identity)) => {
+                    let (Some(size), Some(seconds), Some(nanoseconds)) =
+                        (size, seconds, nanoseconds)
+                    else {
+                        return Err(RecordedAlongError::Row);
+                    };
+                    RecordedLocal::File(LocalFileBinding::Bound(LocalFileState {
+                        identity,
+                        signature: ContentSignature {
+                            size: FileSize(loaded_u64(size)),
+                            modified: ModificationTime::new(seconds, nanoseconds)
+                                .map_err(|_| RecordedAlongError::Row)?,
+                        },
+                    }))
+                }
+                _ => return Err(RecordedAlongError::Row),
+            };
+            recorded.push(local);
+            parent = id;
+        }
+        Ok(recorded)
+    }
+}
+
 // =============================================================================================
 // remote_node: the remote mirror
 // =============================================================================================

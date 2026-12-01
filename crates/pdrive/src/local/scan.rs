@@ -953,6 +953,99 @@ pub fn create_root_marker(root: &Path) -> Result<RootMarker, CreateRootMarkerErr
     Ok(RootMarker(marker))
 }
 
+/// What one component of a path is now, classified as the scan classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundLocal {
+    Folder(LocalIdentity),
+    File {
+        state: LocalFileState,
+        links: HardLinks,
+    },
+    /// What the sync holds neither as a file nor as a folder: a link, a device, another file
+    /// system.
+    Other,
+}
+
+/// A path as it is now on the disk: the root's identity, then each component from the root
+/// down, up to the first one that is absent (not listed) or not a folder (listed, last).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundAlong {
+    pub root: LocalIdentity,
+    pub found: Vec<FoundLocal>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LookAlongError {
+    #[error("cannot open the local folder: {0}")]
+    Root(#[source] std::io::Error),
+    #[error("cannot examine the path: {0}")]
+    Examine(#[source] std::io::Error),
+    #[error("the kernel did not tell what an entry of the path is")]
+    Untold,
+}
+
+/// Looks at each component of `path` below `root`, through descriptors and without following
+/// links, as the scan does (the root itself is followed, as the scan does). Only an absent
+/// entry ends the walk quietly; anything else that fails is an error, which the caller takes for
+/// a change.
+pub fn look_along(root: &Path, path: &LocalPath) -> Result<FoundAlong, LookAlongError> {
+    let mut folder = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| LookAlongError::Root(error.into()))?;
+    let root_facts = statx_of(&folder)
+        .map_err(|error| LookAlongError::Root(error.into()))
+        .and_then(|stat| facts(&stat).ok_or(LookAlongError::Untold))?;
+    let root_device = root_facts.identity.device;
+    let mut found = Vec::new();
+    for name in path.components() {
+        let name = CString::new(name.as_str()).map_err(|_| LookAlongError::Untold)?;
+        let entry = match statx_at(&folder, &name) {
+            Ok(stat) => facts(&stat).ok_or(LookAlongError::Untold)?,
+            Err(Errno::NOENT) => break,
+            Err(error) => return Err(LookAlongError::Examine(error.into())),
+        };
+        match classify(&entry, root_device).ok_or(LookAlongError::Untold)? {
+            Classified::Folder => {
+                // What is below is read through this very folder, whatever replaces its name
+                // meanwhile: the identity is the opened folder's.
+                let opened = open_folder(&folder, &name)
+                    .map_err(|error| LookAlongError::Examine(error.into()))?;
+                let opened_facts = statx_of(&opened)
+                    .map_err(|error| LookAlongError::Examine(error.into()))
+                    .and_then(|stat| facts(&stat).ok_or(LookAlongError::Untold))?;
+                if classify(&opened_facts, root_device) != Some(Classified::Folder) {
+                    found.push(FoundLocal::Other);
+                    break;
+                }
+                found.push(FoundLocal::Folder(opened_facts.identity));
+                folder = opened;
+            }
+            Classified::File => {
+                let state = entry.file_state().ok_or(LookAlongError::Untold)?;
+                let links = if entry.links > 1 {
+                    HardLinks::Multiple
+                } else {
+                    HardLinks::Single
+                };
+                found.push(FoundLocal::File { state, links });
+                break;
+            }
+            Classified::Unsupported(_) => {
+                found.push(FoundLocal::Other);
+                break;
+            }
+        }
+    }
+    Ok(FoundAlong {
+        root: root_facts.identity,
+        found,
+    })
+}
+
 /// The identity of the folder `root` (followed if it is a link, as the scan does), as the scan
 /// reports it: what `pdrive init` records for the root guard.
 pub fn root_identity(root: &Path) -> Result<LocalIdentity, std::io::Error> {

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use pdrive::state::{
     AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, DATABASE_FILE,
     EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
-    MirrorPresence, OpenStateError, RecordAuditError, RetrySubject, SCHEMA_VERSION, Settings,
-    StateDb, UnixSeconds, VolumeState, remote_observation,
+    MirrorPresence, OpenStateError, RecordAuditError, RecordedLocal, RetrySubject, SCHEMA_VERSION,
+    Settings, StateDb, UnixSeconds, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
@@ -384,6 +384,79 @@ fn every_table_round_trips_and_survives_a_reopening() {
     drop(state);
     let state = StateDb::open(home.path()).unwrap();
     check(&state);
+}
+
+/// What the daemon compares with the disk at a path inotify reported (ticket 026): the local
+/// side of each synced row along the path, down to the first component without one.
+#[test]
+fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = StateDb::open(home.path()).unwrap();
+    let folder = LocalIdentity {
+        device: 1,
+        inode: 1,
+    };
+    let transaction = state.begin().unwrap();
+    let a = transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("a"),
+            &link("a"),
+            &SyncedKind::Folder { local: folder },
+        )
+        .unwrap();
+    transaction
+        .insert_synced(
+            SyncedParent::Node(a),
+            &name("f"),
+            &link("f"),
+            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rf"),
+        )
+        .unwrap();
+    transaction
+        .insert_synced(
+            SyncedParent::Node(a),
+            &name("set aside"),
+            &link("s"),
+            &file(LocalFileBinding::SetAside, 4, "rs"),
+        )
+        .unwrap();
+    // Same name at the root: rows are found by their parent, not by their name alone.
+    transaction
+        .insert_synced(
+            SyncedParent::Root,
+            &name("f"),
+            &link("f2"),
+            &file(bound(1, 9, 1, 1_700_000_000, 0), 5, "rf2"),
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(
+        state.recorded_along(&path(&["a", "f"])).unwrap(),
+        [
+            RecordedLocal::Folder(folder),
+            RecordedLocal::File(bound(1, 2, 10, 1_700_000_000, 5))
+        ]
+    );
+    assert_eq!(
+        state.recorded_along(&path(&["a", "set aside"])).unwrap(),
+        [
+            RecordedLocal::Folder(folder),
+            RecordedLocal::File(LocalFileBinding::SetAside)
+        ]
+    );
+    assert_eq!(
+        state
+            .recorded_along(&path(&["a", "new", "deeper"]))
+            .unwrap(),
+        [RecordedLocal::Folder(folder)]
+    );
+    assert_eq!(state.recorded_along(&path(&["new"])).unwrap(), []);
+    assert_eq!(
+        state.recorded_along(&path(&["f"])).unwrap(),
+        [RecordedLocal::File(bound(1, 9, 1, 1_700_000_000, 0))]
+    );
 }
 
 #[test]

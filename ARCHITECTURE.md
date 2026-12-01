@@ -1179,6 +1179,30 @@ quel). Mise en œuvre au ticket 015 (`crates/engine/src/remote_decision.rs`), av
   au ticket 022, une exécution sans changement sur 5 000 fichiers (scan, garde, événements,
   réconciliation) prend 0,1 s en release et ne relit rien à distance (11 requêtes, aucune liste
   de l'arbre) ; son coût est sa mémoire (§ 5), pas sa durée.
+- **Les écritures du démon lui-même** (ticket 026 : téléchargement publié, dossier créé,
+  déplacement local, corbeille XDG) reviennent par inotify comme celles de l'utilisateur ; avant,
+  chacune valait `Syncing` ~3 s et une exécution pour rien (2 requêtes à Proton). Le fil de
+  contrôle regarde donc chaque chemin rapporté **avant** de le compter
+  (`crates/pdrive/src/daemon/echo.rs`) : la base (`StateDb::recorded_along`, la ligne `synced`
+  de chaque composant depuis la racine, jusqu'à la première absente) et le disque
+  (`scan::look_along`, chaque composant par descripteur, sans suivre de lien, classé comme le
+  scan le classe, jusqu'au premier absent ou qui n'est pas un dossier) doivent concorder
+  composant par composant : même dossier (identité), même fichier (identité, taille, `mtime` à la
+  nanoseconde, un seul lien), ou rien là où rien n'est enregistré ; et la racine doit être celle
+  qu'enregistre la garde. Alors le scan n'y verrait aucun changement local : l'événement est
+  ignoré (`<7>N local event(s) showed only pdrive's own writes`). Tout le reste compte comme
+  avant : chemin nouveau, absent, modifié, d'un autre type, fichier mis de côté ou à liens
+  multiples, `.pdrive/`, nom non synchronisable, erreur de base ou de disque. **Jamais un chemin
+  écarté sans ce regard sur le disque**, fait après la lecture de son événement : une édition
+  faite juste après un téléchargement (avant ou après son propre événement, avant ou après la
+  transaction de l'exécution) diffère de ce que l'exécution a enregistré (l'état du fichier
+  temporaire, relevé avant sa publication) et reste envoyée (test de course
+  `an_edit_right_after_a_download_is_still_uploaded`). Le critère est celui du moteur (§ 6.2 :
+  identité, puis signature `(taille, mtime)`), en plus strict ; il vaut pour tout chemin, pas
+  seulement ceux que le démon vient d'écrire (une édition déjà envoyée par l'exécution pendant
+  laquelle son événement attendait est ignorée de même). Écarté : la piste « exécution locale
+  seule » (scan d'abord, Proton seulement si le scan diffère), qui ne réglait pas le `Syncing`
+  transitoire.
 - **Stabilité avant envoi** : un fichier n'est envoyé que s'il n'a reçu aucun événement depuis 2 s et
   que deux `stat` successifs concordent ; après l'envoi, s'il a changé pendant la lecture (taille,
   `mtime_ns`, `ctime`), la révision est considérée comme « déchirée » et un nouvel envoi est planifié

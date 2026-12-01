@@ -10,7 +10,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use pdrive::local::scan::{
-    CreateRootMarkerError, HashPolicy, LocalScan, ScanError, create_root_marker, scan,
+    CreateRootMarkerError, FoundLocal, HashPolicy, LocalScan, ScanError, create_root_marker,
+    look_along, scan,
 };
 use pdrive_engine::guards::{
     LocalRootRecord, LocalRootState, RemoteRootObservation, RemoteRootRecord, RemoteRootStatus,
@@ -578,4 +579,54 @@ fn a_file_moved_back_and_forth_during_the_scans_is_never_missing_from_an_observa
     let done = mover.join().unwrap();
     eprintln!("{snapshots} snapshots, {refused} refusals, {done} moves");
     assert!(done > 0);
+}
+
+/// `look_along` (ticket 026): what the daemon compares with the synced state when inotify
+/// reports a path — each component from the root, classified as the scan classifies it, never
+/// through a link, ending at the first absent entry or the first that is not a folder.
+#[test]
+fn a_path_is_looked_at_component_by_component_without_following_links() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+    std::fs::write(root.path().join("a/b/f.txt"), b"content").unwrap();
+    std::fs::write(root.path().join("a/linked.txt"), b"two names").unwrap();
+    std::fs::hard_link(
+        root.path().join("a/linked.txt"),
+        root.path().join("linked-too.txt"),
+    )
+    .unwrap();
+    std::fs::write(elsewhere.path().join("f.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("link")).unwrap();
+    let path = |text: &str| LocalPath::new(text.split('/').map(name).collect()).unwrap();
+    let folder = |relative: &str| FoundLocal::Folder(identity(&root.path().join(relative)));
+    let file = |relative: &str, links| FoundLocal::File {
+        state: LocalFileState {
+            identity: identity(&root.path().join(relative)),
+            signature: signature(&root.path().join(relative)),
+        },
+        links,
+    };
+    let look = |text: &str| look_along(root.path(), &path(text)).unwrap();
+
+    let found = look("a/b/f.txt");
+    assert_eq!(found.root, identity(root.path()));
+    assert_eq!(
+        found.found,
+        [
+            folder("a"),
+            folder("a/b"),
+            file("a/b/f.txt", HardLinks::Single)
+        ]
+    );
+    assert_eq!(
+        look("a/linked.txt").found,
+        [folder("a"), file("a/linked.txt", HardLinks::Multiple)]
+    );
+    // Absent: the walk ends where nothing is.
+    assert_eq!(look("a/gone/deeper.txt").found, [folder("a")]);
+    assert_eq!(look("gone").found, []);
+    // A link is not followed; a file ends the walk.
+    assert_eq!(look("link/f.txt").found, [FoundLocal::Other]);
+    assert_eq!(look("a/b/f.txt/below").found.len(), 3);
 }

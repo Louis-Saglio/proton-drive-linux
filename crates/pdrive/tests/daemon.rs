@@ -95,6 +95,23 @@ impl Daemon {
             .count()
     }
 
+    /// Waits until a line with `then` comes after the last line with `first` (the stats line of
+    /// the run that logged an effect); panics with the log otherwise.
+    fn wait_after(&self, first: &str, then: &str) {
+        let done = || {
+            let lines = self.lines.lock().unwrap();
+            lines
+                .iter()
+                .rposition(|line| line.contains(first))
+                .is_some_and(|at| lines.iter().skip(at).any(|line| line.contains(then)))
+        };
+        assert!(
+            eventually(PATIENCE, done),
+            "waited for {then:?} after {first:?}\n{}",
+            self.log()
+        );
+    }
+
     /// Waits until the log has `needle` (`times` times in all); panics with the log otherwise.
     fn wait_for(&self, needle: &str, times: usize) {
         assert!(
@@ -489,6 +506,148 @@ fn local_and_remote_changes_converge_while_the_daemon_runs_and_it_stops_on_sigte
             .any(|level| line.starts_with(level))),
         "{log}"
     );
+}
+
+/// What pdrive itself writes in the local folder — a folder created, a download, a new version,
+/// a local move, the XDG trash — comes back through inotify (ticket 026). Those events find the
+/// synced state as recorded: no run follows them (no request to Proton), and `Syncing` is never
+/// published once the run that wrote is over.
+#[test]
+fn pdrives_own_local_writes_make_no_run_and_no_syncing() {
+    let world = World::new();
+    let daemon = world.daemon_with_session(FAST, &[], &world.session, &["--stats"]);
+    daemon.wait_for("Status: Up to date", 1);
+    // A run the events would cause comes 300 ms (settle) after them; ten polls are 3 s. Counted
+    // from the run that logged the effect: exactly that one, and no `Syncing` after it.
+    let quiet_after = |effect: &str| {
+        daemon.wait_after(effect, "; after a run");
+        let requests = world.fake.requests().len();
+        let polls = daemon.count("; after a poll");
+        daemon.wait_for("; after a poll", polls + 10);
+        let lines = daemon.lines.lock().unwrap().clone();
+        let at = lines
+            .iter()
+            .rposition(|line| line.contains(effect))
+            .unwrap();
+        let after: Vec<&String> = lines.iter().skip(at).collect();
+        let ran = after
+            .iter()
+            .position(|line| line.contains("; after a run"))
+            .unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|line| line.contains("; after a run"))
+                .count(),
+            1,
+            "a run after {effect:?}\n{}",
+            daemon.log()
+        );
+        assert!(
+            !after
+                .iter()
+                .skip(ran)
+                .any(|line| line.contains("Status: Syncing")),
+            "Syncing after {effect:?}\n{}",
+            daemon.log()
+        );
+        // The events did come back, and were told apart (not lost).
+        assert!(
+            after
+                .iter()
+                .any(|line| line.contains("showed only pdrive's own writes")),
+            "no event after {effect:?}\n{}",
+            daemon.log()
+        );
+        // Polls only: one request each.
+        let polled = daemon.count("; after a poll") - polls;
+        assert!(
+            world.fake.requests().len() - requests <= polled + 1,
+            "requests after {effect:?}\n{}",
+            daemon.log()
+        );
+    };
+
+    world.elsewhere(&["mkdir", &format!("{REMOTE}/docs")]);
+    world.put_elsewhere("docs/a.txt", b"first version");
+    daemon.wait_for("Downloaded docs/a.txt", 1);
+    quiet_after("Downloaded docs/a.txt");
+    assert!(world.local_has("docs/a.txt", b"first version"));
+
+    let source = world.home.path().join("second-version");
+    std::fs::write(&source, b"second version, longer").unwrap();
+    let output = world.command(
+        &world.other_session,
+        &[
+            OsStr::new("put"),
+            OsStr::new("--replace"),
+            source.as_os_str(),
+            OsStr::new(&format!("{REMOTE}/docs/a.txt")),
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    daemon.wait_for("Downloaded a new version of docs/a.txt", 1);
+    quiet_after("Downloaded a new version of docs/a.txt");
+
+    world.elsewhere(&["mkdir", &format!("{REMOTE}/archive")]);
+    world.elsewhere(&[
+        "mv",
+        &format!("{REMOTE}/docs/a.txt"),
+        &format!("{REMOTE}/archive/b.txt"),
+    ]);
+    daemon.wait_for("Moved docs/a.txt to archive/b.txt", 1);
+    quiet_after("Moved docs/a.txt to archive/b.txt");
+
+    world.elsewhere(&["rm", &format!("{REMOTE}/archive")]);
+    daemon.wait_for("Moved to the trash: archive", 1);
+    quiet_after("Moved to the trash: archive");
+
+    assert!(
+        eventually(PATIENCE, || world.local_tree() == world.remote_tree()),
+        "{}",
+        daemon.log()
+    );
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+}
+
+/// The other side of ticket 026: an edit made right after a download — before or after its
+/// events reach the daemon, before or after the run records it — is still a change, and is
+/// uploaded. The edits keep the size of the download: only the modification time tells them.
+#[test]
+fn an_edit_right_after_a_download_is_still_uploaded() {
+    let world = World::new();
+    let daemon = world.daemon(FAST, &[]);
+    daemon.wait_for("Status: Up to date", 1);
+    for (round, delay_ms) in [0_u64, 0, 30, 150, 600].into_iter().enumerate() {
+        let name = format!("raced-{round}.txt");
+        let downloaded = format!("downloaded in round {round}").into_bytes();
+        let edited = format!("edited     in round {round}").into_bytes();
+        assert_eq!(downloaded.len(), edited.len());
+        world.put_elsewhere(&name, &downloaded);
+        let path = world.local().join(&name);
+        assert!(
+            eventually(PATIENCE, || std::fs::read(&path)
+                .is_ok_and(|read| read == downloaded)),
+            "{}",
+            daemon.log()
+        );
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        std::fs::write(&path, &edited).unwrap();
+        assert!(
+            eventually(PATIENCE, || world.remote_has(&name, &edited)),
+            "round {round} ({delay_ms} ms): the edit is not in Proton Drive\n{}",
+            daemon.log()
+        );
+    }
+    assert!(
+        eventually(PATIENCE, || world.local_tree() == world.remote_tree()),
+        "{}",
+        daemon.log()
+    );
+    let (status, log) = daemon.terminate();
+    assert!(status.success(), "{log}");
+    assert!(!log.contains("conflicted copy"), "{log}");
 }
 
 #[test]

@@ -24,9 +24,10 @@ use rustix::io::Errno;
 /// What the watcher tells the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchSignal {
-    /// Something happened at these paths (relative to the root; a folder's own path when an entry
-    /// of it was renamed or removed). A new folder's files come with it: they may have been
-    /// written before its watch was in place.
+    /// Something happened at these paths, relative to the root: the path of the entry created,
+    /// written, renamed or removed (both paths of a rename within the tree), or a folder's own
+    /// path for what happens to the folder itself. A new folder's files come with it: they may
+    /// have been written before its watch was in place.
     Changed(Vec<PathBuf>),
     /// Events were lost (the kernel's queue overflowed, or the root came back after it was
     /// lost): anything may have changed. Every folder has been watched again.
