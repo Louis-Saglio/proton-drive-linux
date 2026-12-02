@@ -1,56 +1,53 @@
-# Journal des changements
+# Changelog
 
-Ce qui change pour l'utilisateur de pdrive, version par version. Rien n'a encore été publié.
+What changes for pdrive users, version by version. Nothing has been released yet.
 
 ## Unreleased
 
-### Ajouté
+### Added
 
-- Synchronisation continue dans les deux sens d'un dossier local avec un dossier de « Mes
-  fichiers » (`pdrive daemon`, unité systemd `packaging/pdrive.service`) : inotify pour les
-  changements locaux, flux d'événements de Proton Drive pour les autres, reprise après coupure,
-  veille et arrêt brutal.
-- Synchronisation ponctuelle (`pdrive sync --once`) et configuration (`pdrive init`).
-- Conflits sans perte (copies « conflicted copy »), suppressions vers les corbeilles (Proton Drive
-  et bureau), garde-fous (dossier local disparu ou vidé, suppressions en masse à confirmer par
-  `pdrive resume --allow-deletions`), `pdrive reset` pour refusionner sans rien supprimer.
-- CLI d'état à la Dropbox : `pdrive status` (aussi `--json` et `--follow`), `pdrive filestatus`,
+- Continuous two-way sync of a local folder with a folder in "My files" (`pdrive daemon`, systemd
+  unit `packaging/pdrive.service`): inotify for local changes, the Proton Drive event stream for
+  the others, with recovery after network loss, suspend and abrupt shutdown.
+- One-shot sync (`pdrive sync --once`) and configuration (`pdrive init`).
+- Lossless conflicts ("conflicted copy" copies), deletions sent to the trashes (Proton Drive and
+  desktop), guards (local folder missing or emptied, mass deletions to be confirmed with
+  `pdrive resume --allow-deletions`), `pdrive reset` to merge again without deleting anything.
+- Dropbox-style status CLI: `pdrive status` (also `--json` and `--follow`), `pdrive filestatus`,
   `pdrive pause`, `pdrive resume`, `pdrive start`, `pdrive stop`.
-- Synchronisation sélective : `pdrive exclude add`, `pdrive exclude remove`, `pdrive exclude list`.
-- Connexion au compte : `pdrive login` (SRP, TOTP, deux mots de passe, vérification humaine),
-  `pdrive logout`, `pdrive whoami` ; session dans le trousseau du système.
-- Outils directs sur Proton Drive : `pdrive ls`, `pdrive get`, `pdrive put`, `pdrive mkdir`,
+- Selective sync: `pdrive exclude add`, `pdrive exclude remove`, `pdrive exclude list`.
+- Account sign-in: `pdrive login` (SRP, TOTP, two passwords, human verification),
+  `pdrive logout`, `pdrive whoami`; session stored in the system keyring.
+- Direct tools on Proton Drive: `pdrive ls`, `pdrive get`, `pdrive put`, `pdrive mkdir`,
   `pdrive mv`, `pdrive rm`.
-- Greffon de la barre Omarchy (`packaging/omarchy-plugin/`).
-- Documentation : README, guide d'utilisation, guide du développeur, procédure du premier essai.
+- Omarchy bar plugin (`packaging/omarchy-plugin/`).
+- Documentation, in English: README, user guide, developer guide, first-run procedure.
+- MIT license.
 
-### Corrigé
+### Fixed
 
-- Juste après un téléchargement, `pdrive status` ne dit plus `Syncing` pendant quelques secondes :
-  les écritures du démon ne lui reviennent plus comme des changements (ticket 026).
-- Une coupure réseau pendant un envoi, un téléchargement, un déplacement ou une mise à la
-  corbeille donne `Offline` et la synchronisation reprend dès le retour du réseau. Avant, chaque
-  action restante passait en `Error` et attendait jusqu'à une heure avant un nouvel essai
-  (ticket 025).
-- `pdrive exclude add` ne peut plus mettre à la corbeille de Proton Drive le dossier exclu quand
-  la corbeille locale rapporte une erreur après l'avoir déjà reçu : l'exclusion est menée à bout
-  (ticket 025).
-- Un fichier remplacé par un autre de même taille et de même date (`cp -p`, `rsync -t`) est
-  reconnu à son contenu : une nouvelle version venue de Proton Drive ne l'écrase plus sans l'avoir
-  envoyé (ticket 025).
-- Une commande ponctuelle (`ls`, `get`, `put`, `sync`…) dont la session rafraîchie n'a pas pu être
-  enregistrée réessaie une fois, puis avertit (`Warning: the refreshed session could not be
-  saved…; sign in again with pdrive login`) au lieu de perdre la session en silence (ticket 025).
-- Un dossier de test introuvable, en double ou qui n'est pas un dossier donne `Needs attention`
-  et non plus `Offline` ; `pdrive stop` pendant que le démon attend de pouvoir enregistrer la
-  session l'arrête aussitôt ; `pdrive reset` et `pdrive exclude` fonctionnent sans démon même
-  avec un `XDG_RUNTIME_DIR` relatif ; une session expirée se lit de la même façon dans toutes
-  les commandes ; une réponse trop grosse de Proton n'est plus prise pour une coupure réseau ;
-  les copies de conflit d'une machine dont le nom contient `)` sont reconnues par
-  `pdrive filestatus` (ticket 025).
+- Right after a download, `pdrive status` no longer says `Syncing` for a few seconds: the daemon's
+  own writes no longer come back to it as changes (ticket 026).
+- A network loss during an upload, a download, a move or a move to the trash now gives `Offline`
+  and sync resumes as soon as the network is back. Before, each remaining action went to `Error`
+  and waited up to an hour before a new attempt (ticket 025).
+- `pdrive exclude add` can no longer move the excluded folder to the Proton Drive trash when the
+  local trash reports an error after having already received it: the exclusion is carried through
+  to the end (ticket 025).
+- A file replaced by another of the same size and the same date (`cp -p`, `rsync -t`) is
+  recognized by its content: a new version coming from Proton Drive no longer overwrites it
+  without it having been uploaded (ticket 025).
+- A one-shot command (`ls`, `get`, `put`, `sync`…) whose refreshed session could not be saved
+  retries once, then warns (`Warning: the refreshed session could not be
+  saved…; sign in again with pdrive login`) instead of silently losing the session (ticket 025).
+- A test folder that is missing, duplicated or not a folder now gives `Needs attention` instead of
+  `Offline`; `pdrive stop` while the daemon is waiting to be able to save the session stops it
+  immediately; `pdrive reset` and `pdrive exclude` work without a daemon even with a relative
+  `XDG_RUNTIME_DIR`; an expired session reads the same way in all commands; an oversized response
+  from Proton is no longer mistaken for a network loss; conflicted copies from a machine whose name
+  contains `)` are recognized by `pdrive filestatus` (ticket 025).
 
-### Sécurité
+### Security
 
-- Le texte d'une erreur renvoyée par Proton est filtré (caractères de contrôle et bidi retirés)
-  avant d'être affiché : un serveur ne peut plus injecter de séquences d'échappement dans le
-  terminal (ticket 025).
+- The text of an error returned by Proton is filtered (control and bidi characters removed) before
+  being displayed: a server can no longer inject escape sequences into the terminal (ticket 025).

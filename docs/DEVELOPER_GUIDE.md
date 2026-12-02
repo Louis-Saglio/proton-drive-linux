@@ -1,136 +1,138 @@
-# Guide du développeur de `pdrive`
+# `pdrive` Developer Guide
 
-Pour qui maintient pdrive (humain ou agent). Les décisions, leurs raisons et le détail des
-algorithmes sont dans [`ARCHITECTURE.md`](../ARCHITECTURE.md), la référence ; le protocole de
-Proton et les leçons des autres clients dans [`RESEARCH.md`](../RESEARCH.md) et
-[`recherche/`](recherche/). Ce guide dit où sont les choses et comment les changer sans rien
-casser. Retour au [README](../README.md).
+For anyone who maintains pdrive (human or agent). The decisions, their reasons and the details of
+the algorithms are in [`ARCHITECTURE.md`](../ARCHITECTURE.md), the reference; the Proton protocol
+and the lessons from other clients are in [`RESEARCH.md`](../RESEARCH.md) and
+[`research/`](research/). This guide says where things are and how to change them without
+breaking anything. Back to the [README](../README.md).
 
-## Carte du dépôt
+## Repository map
 
-| Chemin | Rôle |
+| Path | Role |
 | --- | --- |
-| `crates/engine/` (`pdrive-engine`) | Le domaine, pur : réconciliation des trois états (synchronisé, local, distant), conflits, décisions sur les événements distants, garde-fous, agrégation de l'état affiché. Aucune E/S, aucune dépendance de production. |
-| `crates/proton/` (`pdrive-proton`) | Le seul crate qui parle à Proton : HTTP (liste blanche des routes, débit, reprises), session, crypto (seul module qui importe `proton_rpgp`/`proton_srp`), compte et connexion SRP, Drive (nœuds, envoi, téléchargement, événements), garde « bac à sable ». |
-| `crates/fake-proton/` | Faux serveur Proton en mémoire (HTTP sur la boucle locale) et fabrique de comptes, pour les tests seulement. Plus strict que le vrai serveur ; chaque écart découvert en réel y devient une règle. |
-| `crates/pdrive/` | Le binaire : CLI (`lib.rs`, `cli.rs`, `login.rs`), démon (`daemon/`), base d'état SQLite (`state.rs`), disque local (`local/` : scan, inotify, écritures atomiques, corbeille XDG), orchestrateur (`sync/`), ports `LocalFs`/`RemoteDrive` et leurs doubles en mémoire, IPC (`ipc.rs`), Secret Service (`secret_store.rs`), `status --follow` (`follow.rs`). |
-| `packaging/pdrive.service` | L'unité systemd utilisateur. |
-| `packaging/omarchy-plugin/` | Le greffon de la barre Omarchy (QML) et son banc de test. |
-| `docs/` | [Guide d'utilisation](USER_GUIDE.md), [premier essai](premier-essai.md), ce guide, notes de recherche. |
-| `todo/`, `done/` | Tickets à faire et faits ; chaque ticket fait finit par ses notes d'implémentation. |
-| `refs/` | Clones tiers (SDK et clients officiels…) en lecture seule : du code non fiable, à lire, jamais à exécuter ni à compiler. |
+| `crates/engine/` (`pdrive-engine`) | The domain, pure: reconciliation of the three states (synced, local, remote), conflicts, decisions on remote events, guards, aggregation of the displayed state. No I/O, no production dependency. |
+| `crates/proton/` (`pdrive-proton`) | The only crate that talks to Proton: HTTP (route allowlist, rate limiting, retries), session, crypto (the only module that imports `proton_rpgp`/`proton_srp`), account and SRP login, Drive (nodes, upload, download, events), "sandbox" guard. |
+| `crates/fake-proton/` | In-memory fake Proton server (HTTP on the loopback interface) and account factory, for tests only. Stricter than the real server; every discrepancy found against the real one becomes a rule there. |
+| `crates/pdrive/` | The binary: CLI (`lib.rs`, `cli.rs`, `login.rs`), daemon (`daemon/`), SQLite state database (`state.rs`), local disk (`local/`: scan, inotify, atomic writes, XDG trash), orchestrator (`sync/`), `LocalFs`/`RemoteDrive` ports and their in-memory doubles, IPC (`ipc.rs`), Secret Service (`secret_store.rs`), `status --follow` (`follow.rs`). |
+| `packaging/pdrive.service` | The systemd user unit. |
+| `packaging/omarchy-plugin/` | The Omarchy bar plugin (QML) and its test bench. |
+| `docs/` | [User guide](USER_GUIDE.md), [first run](first-run.md), this guide, research notes. |
+| `todo/`, `done/` | Tickets to do and done; each finished ticket ends with its implementation notes. |
+| `refs/` | Third-party clones (official SDKs and clients…) read-only: untrusted code, to be read, never run or compiled. |
 
-Dépendances entre crates : `pdrive → pdrive-engine, pdrive-proton` ; `fake-proton` n'est qu'une
-dépendance de test. Chaque dépendance externe est justifiée par un commentaire dans le
-`Cargo.toml` qui l'introduit (tableau dans ARCHITECTURE § 2).
+Dependencies between crates: `pdrive → pdrive-engine, pdrive-proton`; `fake-proton` is only a
+test dependency. Each external dependency is justified by a comment in the `Cargo.toml` that
+introduces it (table in ARCHITECTURE § 2).
 
-## Construire et tester
+## Building and testing
 
 ```sh
 cargo build --release      # target/release/pdrive
-./gate.sh                  # formatage, conformité, clippy -D warnings, build, tous les tests
+./gate.sh                  # formatting, conformity, clippy -D warnings, build, all the tests
 ```
 
-`./gate.sh` doit être vert avant tout commit ; on n'affaiblit jamais un test, une règle de lint ni
-un compteur pour y arriver. Les lints du workspace (`Cargo.toml`) interdisent `unsafe`, `unwrap`,
-`expect`, `panic` et l'indexation en production ; `clippy.toml` les permet dans les tests.
-`./conformity.sh` (lancé par la gate) compte dans le code de production les `Result<…, String>`,
-les `unwrap`/`expect` sans `#[expect(…, reason = …)]` et les fonctions publiques qui prennent un
-`bool` : tous doivent rester à zéro. Le code suit le skill `rust-developer` de Louis : une erreur
-dédiée par fonction faillible, définie juste au-dessus d'elle, avec les seules exceptions
-d'ARCHITECTURE § 16.
+`./gate.sh` must be green before any commit; you never weaken a test, a lint rule or a counter to
+get there. The workspace lints (`Cargo.toml`) forbid `unsafe`, `unwrap`, `expect`, `panic` and
+indexing in production; `clippy.toml` allows them in tests. `./conformity.sh` (run by the gate)
+counts, in production code, the `Result<…, String>`, the `unwrap`/`expect` without
+`#[expect(…, reason = …)]` and the public functions that take a `bool`: all must stay at zero. The
+code follows the [`rust-developer` skill](https://github.com/Louis-Saglio/rust-developer-skill):
+one dedicated error per fallible function, defined just above it, with only the exceptions in
+ARCHITECTURE § 16.
 
-Rien dans la gate ne touche le réseau, le vrai trousseau ni le dossier personnel : dossiers
-temporaires, faux serveur, magasins en mémoire. Certains tests lancent des programmes de la
-machine :
+Nothing in the gate touches the network, the real keyring or the home folder: temporary folders,
+fake server, in-memory stores. Some tests launch programs from the machine:
 
-- `crates/pdrive/tests/login.rs` et `premier_essai.rs` : `dbus-daemon`, `gnome-keyring-daemon`,
-  `busctl` et `secret-tool`, pour un trousseau privé sur un bus privé (`tests/common/mod.rs`) ;
-- `crates/pdrive/tests/omarchy_plugin.rs` : `qs` et `/usr/share/omarchy/shell`, livrés par Omarchy.
+- `crates/pdrive/tests/login.rs` and `first_run.rs`: `dbus-daemon`, `gnome-keyring-daemon`,
+  `busctl` and `secret-tool`, for a private keyring on a private bus (`tests/common/mod.rs`);
+- `crates/pdrive/tests/omarchy_plugin.rs`: `qs` and `/usr/share/omarchy/shell`, shipped by
+  Omarchy, for its last two tests. They are ignored by default; `./gate.sh` runs them where
+  Omarchy is installed and says that it skips them elsewhere.
 
-Le binaire n'accepte d'autre serveur que Proton que sur `127.0.0.1` (`PDRIVE_API_URL`), et
-n'ouvre alors le trousseau que sur le bus privé que le test a nommé.
+The binary accepts no server other than Proton except on `127.0.0.1` (`PDRIVE_API_URL`), and
+then opens the keyring only on the private bus that the test has named.
 
-`crates/pdrive/tests/premier_essai.rs` parcourt les étapes 1 à 5 de
-[`premier-essai.md`](premier-essai.md) contre le faux serveur, et vérifie que **chaque commande
-`pdrive` citée** dans `README.md`, `CHANGELOG.md` et `docs/*.md` a été exécutée (avec les mêmes
-options). Une commande ajoutée à un document sans l'être au test fait échouer la gate.
+`crates/pdrive/tests/first_run.rs` walks through steps 1 to 5 of [`first-run.md`](first-run.md)
+against the fake server, and checks that **every `pdrive` command cited** in `README.md`,
+`CHANGELOG.md` and `docs/*.md` has been run (with the same options). A command added to a
+document without being added to the test makes the gate fail.
 
-## Essais sur le vrai compte
+## Tests on a real account
 
-Hors de la gate, à la main, jamais en parallèle, **une seule fois par ticket**, selon la section
-« Essais sur le vrai compte de Louis » de [`BRIEF.md`](../BRIEF.md) (session importée, écritures
-limitées à `proton-drive-linux-tests/`, budget indicatif de 200 requêtes, arrêt au premier 429,
-9001, 2028 ou réponse inattendue) :
+Outside the gate, by hand, never in parallel, **only once per ticket**, following the rules of
+ARCHITECTURE § 14: an imported session, writes limited to `proton-drive-linux-tests/`, a few
+small files, an indicative budget of 200 requests, a stop at the first 429, 9001, 2028 or
+unexpected response and no retry the same day. Never a load test against Proton: a client that
+hammers the service gets its account rate-limited or blocked.
 
 ```sh
 cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
     test -p pdrive --test live_daemon -- --ignored --test-threads=1 --nocapture
 ```
 
-| Test | Ce qu'il essaie |
+| Test | What it tries |
 | --- | --- |
-| `pdrive-proton` `live_whoami`, `live_keys`, `live_read` | Session, clés, lecture de la racine (noms et métadonnées seulement). |
-| `pdrive-proton` `live_metadata` | Dossiers : création, renommage, déplacement, corbeille, restauration. |
-| `pdrive-proton` `live_transfer` | Envoi et téléchargement (~50 Mio dans chaque sens). |
-| `pdrive` `live_cli` | Les outils `mkdir`, `put`, `get`, `ls`, `rm` du binaire. |
-| `pdrive` `live_sync` | `pdrive sync --once`, scénario complet (~4 min). |
-| `pdrive` `live_exclude` | La synchronisation sélective. |
-| `pdrive` `live_daemon` | Le démon aux délais de production (~4 min, < 200 requêtes). |
+| `pdrive-proton` `live_whoami`, `live_keys`, `live_read` | Session, keys, reading the root (names and metadata only). |
+| `pdrive-proton` `live_metadata` | Folders: creation, renaming, moving, trash, restoration. |
+| `pdrive-proton` `live_transfer` | Upload and download (~50 MiB in each direction). |
+| `pdrive` `live_cli` | The binary's `mkdir`, `put`, `get`, `ls`, `rm` tools. |
+| `pdrive` `live_sync` | `pdrive sync --once`, full scenario (~4 min). |
+| `pdrive` `live_exclude` | Selective sync. |
+| `pdrive` `live_daemon` | The daemon at production delays (~4 min, < 200 requests). |
 
-Chacun travaille dans un dossier horodaté de `proton-drive-linux-tests/` et le remet à la
-corbeille ; il n'imprime que des comptes, des types et des formes de réponse, jamais un jeton ni
-un nom de fichier de Louis. Pour regarder le dossier de test avec la session importée :
-`pdrive ls --long --session-file <fichier> /proton-drive-linux-tests`. Les résultats se notent
-dans le ticket, dans ARCHITECTURE § 14 et dans l'annexe de [`premier-essai.md`](premier-essai.md).
+Each one works in a timestamped folder of `proton-drive-linux-tests/` and puts it back in the
+trash; it prints only counts, types and response shapes, never a token or a file name of
+the account.
+To look at the test folder with the imported session:
+`pdrive ls --long --session-file <file> /proton-drive-linux-tests`. Results are recorded in
+the ticket, in ARCHITECTURE § 14 and in the appendix of [`first-run.md`](first-run.md).
 
-## Déployer
+## Deploying
 
-Sur la machine de Louis : `cargo install --path crates/pdrive --locked`, l'unité
-`packaging/pdrive.service` dans `~/.config/systemd/user/`, le greffon lié dans
-`~/.config/omarchy/plugins/` (procédure dans le [guide d'utilisation](USER_GUIDE.md#installation)
-et dans `packaging/omarchy-plugin/README.md`). Pas de paquet ni de publication pour l'instant.
+From a clone: `cargo install --path crates/pdrive --locked`, the `packaging/pdrive.service`
+unit in `~/.config/systemd/user/`, the linked plugin in `~/.config/omarchy/plugins/` (procedure in
+the [user guide](USER_GUIDE.md#installation) and in `packaging/omarchy-plugin/README.md`). No
+package for now.
 
-L'unité : `Type=notify` (`READY=1` quand la base est ouverte), `Restart=on-failure` sauf sur le
-code 2 (non configuré, ligne de commande invalide), `TimeoutStopSec=30` (10 s de grâce après
-`SIGTERM`, puis arrêt où qu'il en soit : la reprise repart du journal d'intentions),
+The unit: `Type=notify` (`READY=1` when the database is open), `Restart=on-failure` except on
+code 2 (not configured, invalid command line), `TimeoutStopSec=30` (10 s of grace after
+`SIGTERM`, then stop wherever it is: recovery restarts from the intent journal),
 `WantedBy=default.target`.
 
-Variables d'environnement lues par le binaire :
+Environment variables read by the binary:
 
 | Variable | Usage |
 | --- | --- |
-| `XDG_STATE_HOME` | Base d'état et verrou de session (`$XDG_STATE_HOME/pdrive/`, sinon `~/.local/state/pdrive/`). |
-| `XDG_DATA_HOME` | La corbeille du bureau (`$XDG_DATA_HOME/Trash`, sinon `~/.local/share/Trash`). |
-| `XDG_RUNTIME_DIR` | Le socket du démon (`$XDG_RUNTIME_DIR/pdrive/control.sock`). |
-| `NOTIFY_SOCKET` | Fourni par systemd (`Type=notify`). |
-| `PDRIVE_SESSION_FILE` | Session importée (format rclone) au lieu du trousseau : essais réels ; écritures confinées au dossier de test. |
-| `PDRIVE_API_URL` | Tests : le faux serveur, accepté seulement sur `http://127.0.0.1:<port>/`. |
-| `PDRIVE_DAEMON_TIMINGS` | Tests : délais du démon raccourcis, seulement avec `PDRIVE_API_URL`. |
-| `PDRIVE_SYSTEMCTL` | Tests : remplace `systemctl` pour `start`/`stop`, seulement avec `PDRIVE_API_URL`. |
-| `PDRIVE_TEST_KEYRING_BUS` | Tests : le bus privé sur lequel le trousseau est permis contre le faux serveur. |
+| `XDG_STATE_HOME` | State database and session lock (`$XDG_STATE_HOME/pdrive/`, otherwise `~/.local/state/pdrive/`). |
+| `XDG_DATA_HOME` | The desktop trash (`$XDG_DATA_HOME/Trash`, otherwise `~/.local/share/Trash`). |
+| `XDG_RUNTIME_DIR` | The daemon socket (`$XDG_RUNTIME_DIR/pdrive/control.sock`). |
+| `NOTIFY_SOCKET` | Provided by systemd (`Type=notify`). |
+| `PDRIVE_SESSION_FILE` | Imported session (rclone format) instead of the keyring: live tests; writes confined to the test folder. |
+| `PDRIVE_API_URL` | Tests: the fake server, accepted only on `http://127.0.0.1:<port>/`. |
+| `PDRIVE_DAEMON_TIMINGS` | Tests: shortened daemon delays, only with `PDRIVE_API_URL`. |
+| `PDRIVE_SYSTEMCTL` | Tests: replaces `systemctl` for `start`/`stop`, only with `PDRIVE_API_URL`. |
+| `PDRIVE_TEST_KEYRING_BUS` | Tests: the private bus on which the keyring is allowed against the fake server. |
 
-## Changer le code sans rien casser
+## Changing the code without breaking anything
 
-- **Conventions** : celles de `CLAUDE.md` et du skill `rust-developer` (une erreur dédiée par
-  fonction faillible, définie juste au-dessus ; pas de panique en production ; types enveloppes ;
-  `enum` plutôt que booléens ou chaînes ; E/S aux frontières). Commentaires : le pourquoi. Code
-  en anglais, documents en français, sorties de la CLI en anglais, à la Dropbox.
-- **Invariants qui ne se voient pas dans le code** : rien n'est jamais supprimé hors de
-  `.pdrive/tmp/`, sauf le socket du démon (vérifié sur les sources par `tests/no_deletion.rs`) ; toute écriture locale est
-  atomique ; toute suppression va dans une corbeille ; une intention est journalisée avant chaque
-  effet et le démon peut être tué n'importe où ; le fil de contrôle du démon est le seul écrivain
-  de la base ; aucun secret dans une sortie, un journal ou une erreur ; aucun test de charge
-  contre Proton et aucun transfert parallèle vers Proton (consigne de Louis).
-- **Une route Proton de plus** : la liste blanche de `crates/proton/src/api.rs`, le faux serveur,
-  et la note de recherche qui la justifie.
-- **Une décision de synchronisation** : dans `pdrive-engine` (pur), avec un scénario et les tests
-  de propriétés (`crates/engine/tests/properties.rs`) ; l'orchestrateur (`crates/pdrive/src/sync/`)
-  ne fait qu'exécuter le plan.
-- **Une commande ou une sortie de la CLI** : `Command` dans `crates/pdrive/src/lib.rs`, son test de
-  bout en bout, le [guide d'utilisation](USER_GUIDE.md) et, si elle y est citée,
-  `tests/premier_essai.rs`.
-- **Une décision d'architecture** : `ARCHITECTURE.md` dans le même commit ; un changement visible
-  de l'utilisateur : [`CHANGELOG.md`](../CHANGELOG.md).
-- **Un ticket** : lu dans `todo/`, fermé par une section `## Notes d'implémentation`, déplacé dans
-  `done/` par `git mv`, un commit local `NNN: …`. Jamais de `git push`.
+- **Conventions**: those of `CLAUDE.md` and of the `rust-developer` skill (one dedicated error per
+  fallible function, defined just above it; no panic in production; wrapper types; `enum` rather
+  than booleans or strings; I/O at the boundaries). Comments: the why. Everything
+  is in English; the CLI's output is Dropbox-style.
+- **Invariants that are not visible in the code**: nothing is ever deleted outside
+  `.pdrive/tmp/`, except the daemon socket (checked on the sources by `tests/no_deletion.rs`); every local write is
+  atomic; every deletion goes to a trash; an intent is journaled before each
+  effect and the daemon can be killed anywhere; the daemon's control thread is the only writer
+  of the database; no secret in an output, a log or an error; no load test
+  against Proton and no parallel transfer to Proton.
+- **One more Proton route**: the allowlist in `crates/proton/src/api.rs`, the fake server,
+  and the research note that justifies it.
+- **A sync decision**: in `pdrive-engine` (pure), with a scenario and the property tests
+  (`crates/engine/tests/properties.rs`); the orchestrator (`crates/pdrive/src/sync/`)
+  only executes the plan.
+- **A CLI command or output**: `Command` in `crates/pdrive/src/lib.rs`, its end-to-end test, the
+  [user guide](USER_GUIDE.md) and, if it is cited there, `tests/first_run.rs`.
+- **An architecture decision**: `ARCHITECTURE.md` in the same commit; a change visible to the
+  user: [`CHANGELOG.md`](../CHANGELOG.md).
+- **A ticket**: read from `todo/`, closed by a `## Implementation notes` section, moved to
+  `done/` with `git mv`, one commit `NNN: …`.

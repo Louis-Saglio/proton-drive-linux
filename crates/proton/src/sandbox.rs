@@ -1,6 +1,6 @@
-//! The sandbox guard of the real-account tests (BRIEF, « Essais sur le vrai compte de Louis »;
-//! ARCHITECTURE § 14): in test mode, pdrive may write in, and download from, one folder only,
-//! `proton-drive-linux-tests/` at the root of "My files".
+//! The sandbox guard of the real-account tests (ARCHITECTURE § 14): in test mode, pdrive may
+//! write in, and download from, one folder only, `proton-drive-linux-tests/` at the root of
+//! "My files".
 //!
 //! The rules are pure functions over what the caller saw and what the server says; the
 //! `DriveClient` (`drive.rs`) applies them before every write or download, in two steps:

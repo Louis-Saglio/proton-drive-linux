@@ -1,48 +1,49 @@
-# Guide d'utilisation de `pdrive`
+# `pdrive` user guide
 
-`pdrive` garde un dossier de ton ordinateur synchronisé dans les deux sens avec un dossier de
-Proton Drive, comme le client Dropbox le fait avec `~/Dropbox`. Ce guide dit comment l'installer,
-le configurer et s'en servir. Pour un premier essai pas à pas, commence par
-[`premier-essai.md`](premier-essai.md). Retour au [README](../README.md).
+`pdrive` keeps a folder on your computer synchronized in both directions with a folder in
+Proton Drive, the way the Dropbox client does with `~/Dropbox`. This guide explains how to install
+it, configure it and use it. For a careful first run, step by step, start with
+[`first-run.md`](first-run.md). Back to the [README](../README.md).
 
-pdrive est une application tierce, non prise en charge par Proton.
+pdrive is a third-party application, not supported by Proton.
 
-## Notions
+## Concepts
 
-- **Le dossier synchronisé** : un dossier ordinaire (`~/ProtonDrive` en général), relié à un
-  dossier de « Mes fichiers » (la racine en général). Un seul à la fois.
-- **Le démon** (`pdrive daemon`, lancé par systemd) synchronise en continu : un changement local
-  est vu tout de suite (inotify) et envoyé après 2 secondes de calme ; un changement fait ailleurs
-  (web, mobile, autre ordinateur) est vu en 30 secondes environ. Il reprend seul après une coupure
-  réseau, une mise en veille, un redémarrage ou un arrêt brutal.
-- **Les conflits ne perdent rien.** Un fichier modifié des deux côtés garde la version de Proton
-  Drive sous son nom ; la version de cet ordinateur devient
-  `nom (conflicted copy <machine> <date>).ext`, envoyée elle aussi.
-- **Les suppressions vont à la corbeille.** Un fichier supprimé ici va dans la corbeille de Proton
-  Drive ; un fichier supprimé ailleurs va dans la corbeille de ton bureau (celle de Nautilus).
-  pdrive ne supprime jamais rien définitivement.
-- **Les garde-fous.** Si le dossier local disparaît, est vidé (disque non monté) ou remplacé, ou si
-  le dossier distant est déplacé ou mis à la corbeille, pdrive s'arrête sans rien faire
-  (`Needs attention`). Plus de 50 suppressions d'un coup (ou plus de 10 % des fichiers, au-delà de
-  10) attendent ta confirmation ; le reste continue.
-- **Ce qui n'est pas synchronisé** : les liens symboliques et fichiers spéciaux, les noms qui ne
-  sont pas en UTF-8, les noms de Proton Drive impossibles sous Linux, le dossier `.pdrive/` à la
-  racine (à pdrive). `pdrive status` les liste comme problèmes, avec la raison.
-- **Le chiffrement** est celui des applications Proton : les fichiers envoyés par pdrive se
-  lisent dans l'application web, et inversement.
+- **The synced folder**: an ordinary folder (usually `~/ProtonDrive`), linked to a folder of "My
+  files" (usually the root). Only one at a time.
+- **The daemon** (`pdrive daemon`, started by systemd) synchronizes continuously: a local change
+  is seen immediately (inotify) and uploaded after 2 seconds of quiet; a change made elsewhere
+  (web, mobile, another computer) is seen within about 30 seconds. It resumes on its own after a
+  network outage, a suspend, a reboot or a hard stop.
+- **Conflicts lose nothing.** A file modified on both sides keeps the Proton Drive version under
+  its name; the version from this computer becomes
+  `name (conflicted copy <machine> <date>).ext`, which is uploaded too.
+- **Deletions go to the trash.** A file deleted here goes to the Proton Drive trash; a file
+  deleted elsewhere goes to your desktop trash (the one in Nautilus). pdrive never permanently
+  deletes anything.
+- **The guards.** If the local folder disappears, is emptied (disk not mounted) or is replaced, or
+  if the remote folder is moved or put in the trash, pdrive stops without doing anything
+  (`Needs attention`). More than 50 deletions at once (or more than 10% of the files, above 10)
+  wait for your confirmation; everything else continues.
+- **What is not synchronized**: symbolic links and special files, names that are not valid UTF-8,
+  Proton Drive names that are impossible on Linux, the `.pdrive/` folder at the root (pdrive's
+  own). `pdrive status` lists them as problems, with the reason.
+- **Encryption** is the same as in the Proton applications: files uploaded by pdrive can be read
+  in the web application, and vice versa.
 
 ## Installation
 
-Il faut Rust (stable, 1.96 ou plus récent) et, à l'exécution, gnome-keyring (ou un autre
-Secret Service) et systemd.
+To build, you need Rust (stable, 1.96 or newer), a C compiler, `pkg-config` and the D-Bus
+development files (`libdbus-1-dev` on Debian and Ubuntu, part of `dbus` on Arch). At runtime:
+gnome-keyring (or another Secret Service) and systemd.
 
 ```sh
 cargo install --path crates/pdrive --locked
 pdrive --version
 ```
 
-Le binaire va dans `~/.cargo/bin/pdrive`, qui doit être dans le `PATH`. Puis l'unité systemd, pour
-que le démon démarre à chaque ouverture de session :
+The binary goes to `~/.cargo/bin/pdrive`, which must be in your `PATH`. Then the systemd unit, so
+that the daemon starts at every login:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -51,99 +52,98 @@ systemctl --user daemon-reload
 systemctl --user enable pdrive.service
 ```
 
-L'unité lance `~/.cargo/bin/pdrive daemon`. Pour un autre chemin, `systemctl --user edit
-pdrive.service` et redéfinir `ExecStart`.
+The unit runs `~/.cargo/bin/pdrive daemon`. For a different path, run `systemctl --user edit
+pdrive.service` and redefine `ExecStart`.
 
-## Se connecter
+## Logging in
 
 ```sh
 pdrive login
 ```
 
-pdrive demande le nom d'utilisateur (ou `pdrive login --username louis`), le mot de passe (sans
-écho), le code à deux facteurs si le compte en a un, et le second mot de passe si le compte est en
-mode deux mots de passe. Le mot de passe ne quitte jamais pdrive (connexion SRP) et n'est jamais
-gardé. Si Proton demande une vérification humaine, pdrive affiche une adresse à ouvrir dans le
-navigateur, puis attend Entrée ; il rejoue la connexion une seule fois.
+pdrive asks for the username (or use `pdrive login --username alice`), the password (no echo), the
+two-factor code if the account has one, and the second password if the account is in two-password
+mode. The password never leaves pdrive (SRP login) and is never stored. If Proton asks for human
+verification, pdrive prints an address to open in the browser, then waits for Enter; it replays the
+login only once.
 
 ```sh
 pdrive whoami
 pdrive logout
 ```
 
-`whoami` montre le compte, l'espace utilisé, les clés déverrouillées et l'adresse de signature.
-`logout` révoque la session chez Proton et l'efface du trousseau.
+`whoami` shows the account, the space used, the unlocked keys and the signing address. `logout`
+revokes the session at Proton and removes it from the keyring.
 
-Les clés de sécurité seules (FIDO2) et la connexion SSO ne sont pas prises en charge : ajoute une
-application TOTP au compte.
+Security keys alone (FIDO2) and SSO login are not supported: add a TOTP application to the
+account.
 
-## Configurer la synchronisation
+## Configuring synchronization
 
 ```sh
 pdrive init --local ~/ProtonDrive --remote /
 pdrive sync --once
 ```
 
-`init` relie un dossier local (créé s'il n'existe pas) à un dossier de « Mes fichiers » (`/` par
-défaut). Un dossier local qui contient déjà des fichiers est **fusionné** : rien n'est supprimé, ni
-d'un côté ni de l'autre, et deux contenus différents sous le même nom donnent une copie de
-conflit. `sync --once` synchronise jusqu'à ce que les deux côtés soient d'accord, puis s'arrête,
-en affichant une ligne par effet :
+`init` links a local folder (created if it does not exist) to a folder of "My files" (`/` by
+default). A local folder that already contains files is **merged**: nothing is deleted, on either
+side, and two different contents under the same name produce a conflicted copy. `sync --once`
+synchronizes until both sides agree, then stops, printing one line per effect:
 
 ```text
 Created folder Documents
-Downloaded Documents/facture.pdf
+Downloaded Documents/invoice.pdf
 Uploaded notes.txt
 Uploaded a new version of journal.txt
-Moved brouillon.txt to archives/brouillon.txt in Proton Drive
-Moved to Proton Drive's trash: vieux.txt (deleted here)
-Moved to the trash: ancien.txt (deleted in Proton Drive)
-Conflict: plan.txt changed on both sides; this computer's version is now plan (conflicted copy portable 2026-12-02 093000).txt
+Moved draft.txt to archives/draft.txt in Proton Drive
+Moved to Proton Drive's trash: old.txt (deleted here)
+Moved to the trash: former.txt (deleted in Proton Drive)
+Conflict: plan.txt changed on both sides; this computer's version is now plan (conflicted copy laptop 2026-12-02 093000).txt
 Up to date
 ```
 
-Pour changer de dossier : `pdrive stop`, mettre de côté l'ancienne configuration
-(`mv ~/.local/state/pdrive ~/.local/state/pdrive-ancien`), puis `pdrive init` de nouveau. La
-session, dans le trousseau, n'est pas touchée.
+To change folders: `pdrive stop`, set the old configuration aside
+(`mv ~/.local/state/pdrive ~/.local/state/pdrive-old`), then run `pdrive init` again. The
+session, in the keyring, is not touched.
 
-Ensuite, `pdrive start` lance le démon.
+Then `pdrive start` starts the daemon.
 
-## Commandes
+## Commands
 
-Codes de sortie : 0 succès, 1 échec, 2 ligne de commande invalide ; `status`, `filestatus`,
-`pause` et `resume` rendent 3 si le démon ne tourne pas.
+Exit codes: 0 success, 1 failure, 2 invalid command line; `status`, `filestatus`, `pause` and
+`resume` return 3 if the daemon is not running.
 
-### Le démon
+### The daemon
 
-| Commande | Effet |
+| Command | Effect |
 | --- | --- |
-| `pdrive start` | Démarre le démon (`systemctl --user start pdrive.service`) : `Starting pdrive...` puis `Done!`. |
-| `pdrive stop` | L'arrête (`pdrive daemon stopped.`). Un transfert en cours finit ou reprendra au redémarrage. |
-| `pdrive status` | Ce que fait le démon, puis ce qu'il n'a pas pu synchroniser. |
-| `pdrive status --json` | Le même état en une ligne JSON. |
-| `pdrive status --json --follow` | Une ligne à chaque changement, jusqu'à ce que le lecteur s'en aille (la barre la lit). Sans `--json`, `pdrive status --follow` réimprime le texte. |
-| `pdrive filestatus [chemin…]` | L'état de fichiers ou de dossiers (le dossier courant par défaut) ; `--json` pour un tableau JSON. |
-| `pdrive pause` | Plus rien n'est envoyé, téléchargé ni demandé à Proton ; un transfert en cours finit d'abord. |
-| `pdrive resume` | Reprend. |
-| `pdrive resume --allow-deletions` | Reprend et confirme les suppressions retenues (elles vont à la corbeille de l'autre côté). |
-| `pdrive daemon` | Le démon lui-même, lancé par systemd ; à la main pour le diagnostic (`pdrive daemon --stats` journalise ce qu'il coûte à Proton). |
+| `pdrive start` | Starts the daemon (`systemctl --user start pdrive.service`): `Starting pdrive...` then `Done!`. |
+| `pdrive stop` | Stops it (`pdrive daemon stopped.`). A transfer in progress finishes or resumes at restart. |
+| `pdrive status` | What the daemon is doing, then what it could not synchronize. |
+| `pdrive status --json` | The same state as a single JSON line. |
+| `pdrive status --json --follow` | One line at each change, until the reader goes away (the bar reads it). Without `--json`, `pdrive status --follow` reprints the text. |
+| `pdrive filestatus [path…]` | The state of files or folders (the current folder by default); `--json` for a JSON array. |
+| `pdrive pause` | Nothing is uploaded, downloaded or requested from Proton any more; a transfer in progress finishes first. |
+| `pdrive resume` | Resumes. |
+| `pdrive resume --allow-deletions` | Resumes and confirms the held deletions (they go to the trash on the other side). |
+| `pdrive daemon` | The daemon itself, started by systemd; by hand for diagnosis (`pdrive daemon --stats` logs what it costs Proton). |
 
-États de `pdrive status` :
+States of `pdrive status`:
 
-| État | Sens |
+| State | Meaning |
 | --- | --- |
-| `Up to date` | Les deux côtés sont d'accord. |
-| `Syncing N files` | Des fichiers ou dossiers sont en cours. |
-| `Paused` | `pdrive pause` ; `pdrive resume` pour reprendre. |
-| `Offline` | Proton ne répond pas (raison en dessous) ; nouvel essai de plus en plus espacé, jusqu'à 5 minutes. |
-| `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` | Trop de suppressions d'un coup ; rien n'a été supprimé. |
-| `Synced, except N problems` | Tout est synchronisé sauf les chemins listés, avec la raison. |
-| `Needs attention: …` | pdrive attend une action de ta part (voir [Problèmes courants](#problèmes-courants)). |
-| `Error: …` | Une erreur de la base locale, du disque, ou un refus de Proton ; nouvel essai plus tard. |
-| `Not running` | Le démon ne tourne pas. |
+| `Up to date` | Both sides agree. |
+| `Syncing N files` | Files or folders are in progress. |
+| `Paused` | `pdrive pause`; `pdrive resume` to resume. |
+| `Offline` | Proton is not responding (reason below); retried at increasingly long intervals, up to 5 minutes. |
+| `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)` | Too many deletions at once; nothing has been deleted. |
+| `Synced, except N problems` | Everything is synchronized except the listed paths, with the reason. |
+| `Needs attention: …` | pdrive is waiting for an action from you (see [Common problems](#common-problems)). |
+| `Error: …` | An error from the local database, the disk, or a refusal by Proton; retried later. |
+| `Not running` | The daemon is not running. |
 
-États de `pdrive filestatus` : `up to date`, `syncing`, `conflict` (une copie de conflit),
-`excluded`, `unsyncable (raison)`, `unwatched` (hors du dossier synchronisé), `doesn't exist`.
+States of `pdrive filestatus`: `up to date`, `syncing`, `conflict` (a conflicted copy),
+`excluded`, `unsyncable (reason)`, `unwatched` (outside the synced folder), `doesn't exist`.
 
 ```console
 $ pdrive filestatus ~/ProtonDrive/notes.txt ~/ProtonDrive/Photos
@@ -151,82 +151,81 @@ $ pdrive filestatus ~/ProtonDrive/notes.txt ~/ProtonDrive/Photos
 /home/alice/ProtonDrive/Photos:    syncing
 ```
 
-### Synchronisation sélective
+### Selective sync
 
-| Commande | Effet |
+| Command | Effect |
 | --- | --- |
-| `pdrive exclude list` | Les dossiers exclus (aussi `pdrive exclude` seul). |
-| `pdrive exclude add <dossier…>` | Le dossier reste dans Proton Drive et quitte cet ordinateur : sa copie locale va à la corbeille. Refusé si le dossier contient quelque chose de pas encore synchronisé. |
-| `pdrive exclude remove <dossier…>` | Le dossier est de nouveau synchronisé (téléchargé). |
+| `pdrive exclude list` | The excluded folders (also `pdrive exclude` alone). |
+| `pdrive exclude add <folder…>` | The folder stays in Proton Drive and leaves this computer: its local copy goes to the trash. Refused if the folder contains something not yet synchronized. |
+| `pdrive exclude remove <folder…>` | The folder is synchronized again (downloaded). |
 
-Les dossiers se donnent par leur chemin local, même une fois exclus. Une exclusion suit le
-dossier s'il est déplacé ailleurs. Rien n'est jamais supprimé dans Proton Drive par une exclusion.
+Folders are given by their local path, even once excluded. An exclusion follows the folder if it is
+moved elsewhere. An exclusion never deletes anything in Proton Drive.
 
-### Sans démon
+### Without the daemon
 
-| Commande | Effet |
+| Command | Effect |
 | --- | --- |
-| `pdrive sync --once` | Une synchronisation complète, puis s'arrête (démon arrêté). |
-| `pdrive sync --once --allow-deletions` | Idem, en confirmant les suppressions retenues. |
-| `pdrive reset` | Oublie ce qui était synchronisé et refusionne les deux côtés, sans rien supprimer. Voir plus bas. |
+| `pdrive sync --once` | One complete synchronization, then stops (daemon stopped). |
+| `pdrive sync --once --allow-deletions` | Same, confirming the held deletions. |
+| `pdrive reset` | Forgets what was synchronized and re-merges both sides, without deleting anything. See below. |
 
-### Outils sur Proton Drive
+### Tools for Proton Drive
 
-Ils agissent directement sur « Mes fichiers », sans le dossier synchronisé, et refusent de tourner
-pendant que le démon tient la session (`pdrive stop` d'abord). Les chemins partent de la racine de
-« Mes fichiers ».
+They act directly on "My files", without the synced folder, and refuse to run while the daemon
+holds the session (`pdrive stop` first). Paths start from the root of "My files".
 
-| Commande | Effet |
+| Command | Effect |
 | --- | --- |
-| `pdrive ls /Documents` | Les noms d'un dossier (dossiers suffixés de `/`) ; rien n'est téléchargé. `pdrive ls --long /` ajoute type, taille, date, SHA-1, révision et signatures. |
-| `pdrive get /Documents/facture.pdf ~/Téléchargements/` | Télécharge un fichier, vérifié (signature, taille, SHA-1) avant de prendre son nom ; n'écrase jamais. |
-| `pdrive put rapport.pdf /Documents/` | Envoie un fichier ; refusé si le nom est pris. `pdrive put --replace rapport.pdf /Documents/rapport.pdf` en envoie une nouvelle version (l'ancienne reste dans l'historique). |
-| `pdrive mkdir /Documents/2027` | Crée un dossier. |
-| `pdrive mv /Documents/a.txt /Archives/` | Déplace ou renomme, comme `mv`. |
-| `pdrive rm /Documents/a.txt` | Met à la corbeille de Proton Drive. |
+| `pdrive ls /Documents` | The names in a folder (folders suffixed with `/`); nothing is downloaded. `pdrive ls --long /` adds type, size, date, SHA-1, revision and signatures. |
+| `pdrive get /Documents/invoice.pdf ~/Downloads/` | Downloads a file, verified (signature, size, SHA-1) before it takes its name; never overwrites. |
+| `pdrive put report.pdf /Documents/` | Uploads a file; refused if the name is taken. `pdrive put --replace report.pdf /Documents/report.pdf` uploads a new version of it (the old one stays in the history). |
+| `pdrive mkdir /Documents/2027` | Creates a folder. |
+| `pdrive mv /Documents/a.txt /Archives/` | Moves or renames, like `mv`. |
+| `pdrive rm /Documents/a.txt` | Puts it in the Proton Drive trash. |
 
-## La barre Omarchy
+## The Omarchy bar
 
-Le greffon `packaging/omarchy-plugin/louis-saglio.pdrive/` montre l'état dans la barre d'Omarchy :
-une icône par état, l'état en infobulle, et au clic un panneau avec les fichiers en cours, les
-problèmes, et les actions Pause/Reprendre, Démarrer, Ouvrir le dossier, Ouvrir Proton Drive. Il ne
-propose rien de destructeur (`reset` et la confirmation des suppressions restent dans la CLI).
-Installation et réglage : [`packaging/omarchy-plugin/README.md`](../packaging/omarchy-plugin/README.md).
+The plugin `packaging/omarchy-plugin/louis-saglio.pdrive/` shows the state in the Omarchy bar:
+one icon per state, the state in a tooltip, and on click a panel with the files in progress, the
+problems, and the actions Pause/Resume, Start, Open the folder, Open Proton Drive. It offers
+nothing destructive (`reset` and the confirmation of deletions stay in the CLI).
+Installation and setup: [`packaging/omarchy-plugin/README.md`](../packaging/omarchy-plugin/README.md).
 
-## Problèmes courants
+## Common problems
 
-| Message | Que faire |
+| Message | What to do |
 | --- | --- |
-| `Not signed in: run pdrive login` | `pdrive stop`, `pdrive login`, `pdrive start`. Un démon qui attend une session la reprend seul dès que `pdrive login` l'a enregistrée. |
-| `Signed out: the Proton session has expired or was revoked. Sign in again.` | La session a été fermée (depuis account.proton.me, ou par Proton) : `pdrive login`. |
-| `another pdrive process (the daemon?) is using the session` | Le démon tourne : `pdrive stop`, puis la commande. |
-| `Needs attention` avec un trousseau verrouillé | Déverrouille gnome-keyring ; le démon réessaie toutes les minutes, sans jamais ouvrir de fenêtre. |
-| `Needs attention: the local folder …` (introuvable, vidé, remplacé) | Remets le dossier (disque monté, dossier restauré) : le démon reprend seul dans la minute. Si le changement est voulu, `pdrive reset`. |
-| `Waiting: N deletions need confirmation …` | Vérifie que ces suppressions sont voulues, puis `pdrive resume --allow-deletions` ; sinon remets les fichiers, ou `pdrive reset`. |
-| `Offline` | Rien à faire : pdrive reprend quand Proton répond, y compris après une coupure en plein envoi. |
-| `Warning: the refreshed session could not be saved …` | La session renouvelée n'a pas pu être enregistrée (trousseau verrouillé, disque plein) : corrige la cause, puis `pdrive login`. |
-| `Error: Proton Drive: …` | Proton refuse (vérification humaine, accès refusé) : ne relance pas en boucle, lis le journal. |
-| `Not set up: run pdrive init …` | `pdrive init --local <dossier> --remote <chemin>`. |
-| `pdrive is already set up: it syncs … with …` | Une configuration existe déjà ; voir « Pour changer de dossier ». |
-| Un fichier `unsyncable (…)` | La raison est dite ; le plus souvent, renommer le fichier suffit. |
+| `Not signed in: run pdrive login` | `pdrive stop`, `pdrive login`, `pdrive start`. A daemon that is waiting for a session picks it up by itself as soon as `pdrive login` has saved it. |
+| `Signed out: the Proton session has expired or was revoked. Sign in again.` | The session was closed (from account.proton.me, or by Proton): `pdrive login`. |
+| `another pdrive process (the daemon?) is using the session` | The daemon is running: `pdrive stop`, then the command. |
+| `Needs attention` with a locked keyring | Unlock gnome-keyring; the daemon retries every minute, and never opens a window. |
+| `Needs attention: the local folder …` (not found, emptied, replaced) | Put the folder back (disk mounted, folder restored): the daemon resumes by itself within the minute. If the change is intended, `pdrive reset`. |
+| `Waiting: N deletions need confirmation …` | Check that these deletions are intended, then `pdrive resume --allow-deletions`; otherwise put the files back, or `pdrive reset`. |
+| `Offline` | Nothing to do: pdrive resumes when Proton responds, including after an outage in the middle of an upload. |
+| `Warning: the refreshed session could not be saved …` | The renewed session could not be saved (keyring locked, disk full): fix the cause, then `pdrive login`. |
+| `Error: Proton Drive: …` | Proton refuses (human verification, access denied): do not retry in a loop, read the journal. |
+| `Not set up: run pdrive init …` | `pdrive init --local <folder> --remote <path>`. |
+| `pdrive is already set up: it syncs … with …` | A configuration already exists; see "To change folders". |
+| A file `unsyncable (…)` | The reason is given; most often, renaming the file is enough. |
 
-**`pdrive reset`** oublie ce que pdrive croyait synchronisé et refusionne les deux côtés : rien
-n'est supprimé, deux contenus différents donnent une copie de conflit. C'est la sortie d'un
-garde-fou (dossier vidé ou remplacé volontairement, suppressions retenues que tu refuses) et
-d'une base d'état illisible, déplacée de côté (`state.db.<date>.bak`), jamais supprimée. Il marche
-démon arrêté comme démon en marche.
+**`pdrive reset`** forgets what pdrive believed was synced and merges the two sides again: nothing
+is deleted, and two different contents give a conflicted copy. It is the way out of a
+guard (folder emptied or replaced on purpose, held deletions that you refuse) and
+of an unreadable state database, which is moved aside (`state.db.<date>.bak`) and never deleted. It
+works with the daemon stopped as well as running.
 
-**Le journal** du démon : `journalctl --user -u pdrive` (une ligne par effet, par problème
-nouveau et par changement d'état ; jamais de secret).
+**The journal** of the daemon: `journalctl --user -u pdrive` (one line per effect, per new
+problem and per state change; never any secret).
 
-## Où sont les données
+## Where the data is
 
-| Quoi | Où |
+| What | Where |
 | --- | --- |
-| Session (jetons) et mot de passe de clés | Le trousseau (Secret Service), un élément `application = pdrive`. Le mot de passe du compte n'est jamais gardé. |
-| Base d'état, réglages | `~/.local/state/pdrive/state.db` (0600 ; `$XDG_STATE_HOME/pdrive/`) |
-| Verrou de session | `~/.local/state/pdrive/session.lock` |
-| Socket du démon | `$XDG_RUNTIME_DIR/pdrive/control.sock`, réservé à ton utilisateur |
-| Marqueur et téléchargements en cours | `.pdrive/` à la racine du dossier synchronisé, jamais envoyé |
-| Fichiers supprimés ailleurs | La corbeille du bureau (`~/.local/share/Trash`, ou `.Trash-<uid>` d'un autre disque) |
-| Fichiers supprimés ici | La corbeille de Proton Drive |
+| Session (tokens) and key passphrase | The keyring (Secret Service), an item `application = pdrive`. The account password is never kept. |
+| State database, settings | `~/.local/state/pdrive/state.db` (0600; `$XDG_STATE_HOME/pdrive/`) |
+| Session lock | `~/.local/state/pdrive/session.lock` |
+| Daemon socket | `$XDG_RUNTIME_DIR/pdrive/control.sock`, restricted to your user |
+| Marker and downloads in progress | `.pdrive/` at the root of the synced folder, never uploaded |
+| Files deleted elsewhere | The desktop trash (`~/.local/share/Trash`, or `.Trash-<uid>` on another disk) |
+| Files deleted here | The Proton Drive trash |

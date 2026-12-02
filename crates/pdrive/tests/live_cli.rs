@@ -1,7 +1,7 @@
 //! Real-account test of the binary's transfer commands, inside the sandbox (ticket 009).
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `BRIEF.md`, section « Essais sur le vrai
-//! compte de Louis ». Run once per ticket, by hand, never at the same time as another real test:
+//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
+//! Run once per ticket, by hand, never at the same time as another real test:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -281,7 +281,7 @@ fn rehearsal_session(fake: &FakeProton, directory: &Path) -> PathBuf {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn the_binary_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

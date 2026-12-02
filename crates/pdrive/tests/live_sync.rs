@@ -2,8 +2,8 @@
 //! folder with `/proton-drive-linux-tests/run-<UTC time>` through a scenario that exercises
 //! uploads, downloads, a conflict, renames, moves, both trashes, a restore and the event stream.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `BRIEF.md`, section « Essais sur le vrai
-//! compte de Louis ». Run once per ticket, by hand, never at the same time as another real test:
+//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
+//! Run once per ticket, by hand, never at the same time as another real test:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -21,8 +21,8 @@
 //! uncertainties 2 to 4), and whether a read by ID made as soon as the event is there is already
 //! fresh (the 3 s read delay of `remote/proton.rs` is an assumption of note 10). It is opened for
 //! one step and dropped before the binary runs again: two live clients on one session file
-//! would each hold tokens that the other may rotate, and a lost refresh token loses the session
-//! (BRIEF). It decrypts nothing outside the run's folder (the root's names aside, which
+//! would each hold tokens that the other may rotate, and a lost refresh token loses the session.
+//! It decrypts nothing outside the run's folder (the root's names aside, which
 //! resolving a path lists), downloads nothing, and prints no ID.
 //!
 //! The same scenario runs against the fake server in the gate (`rehearsal_…`) first, and the
@@ -1171,7 +1171,7 @@ fn scenario(target: &Target<'_>) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn sync_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

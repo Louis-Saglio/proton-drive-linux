@@ -58,7 +58,7 @@ pub fn alice_with_drive_and_key(build: impl FnOnce(&mut DriveBuilder)) -> (FakeU
     )
 }
 
-/// The rule of every real-account test (BRIEF): stop at once on a human verification (9001), a
+/// The rule of every real-account test (§ 14): stop at once on a human verification (9001), a
 /// session lost after a refresh, or any unexpected answer, and say which step it was.
 pub fn stop_on_request_error(step: &str, error: &RequestError, refreshes: u32) -> ! {
     match error {

@@ -2740,7 +2740,7 @@ pub enum CheckDownloadError {
 
 impl DriveClient<'_> {
     /// Whether the content of `file` may be downloaded: in test mode, only below the test
-    /// folder (the BRIEF forbids reading any file pdrive did not create there). Checked before
+    /// folder (the rules forbid reading any file pdrive did not create there). Checked before
     /// any block is requested (ticket 006).
     pub fn check_download(&self, file: &RemoteNode) -> Result<(), CheckDownloadError> {
         precheck_node(

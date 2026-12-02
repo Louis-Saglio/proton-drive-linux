@@ -1,7 +1,7 @@
 //! Real-account test of content transfers, inside the sandbox (ticket 009).
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `BRIEF.md`, section « Essais sur le vrai
-//! compte de Louis ». Run once per ticket, by hand:
+//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
+//! Run once per ticket, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -16,7 +16,7 @@
 //! with nothing created; probes of what the server answers to a stale `CurrentRevisionID` and to
 //! a draft revision left open (created on purpose, then cleared by the next upload); uploads
 //! whose source fails in their second block, whose drafts must be deleted; the version history
-//! checked after each step. Then `a-verifier-par-louis/<run>/` gets a short text (two versions),
+//! checked after each step. Then `to-check-by-hand/<run>/` gets a short text (two versions),
 //! a PNG and a 10 MiB file with its SHA-256 next to it, for Louis to open in the web app, and
 //! `run-<UTC time>` goes to the trash.
 //!
@@ -61,7 +61,7 @@ use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError
 use sha1::Digest as _;
 
 /// The folder kept for Louis, next to the runs, in the test folder.
-const FOR_LOUIS: &str = "a-verifier-par-louis";
+const FOR_LOUIS: &str = "to-check-by-hand";
 
 /// The sizes of the ticket: empty, one byte, exactly one block, one block and a byte, and about
 /// 20 MiB (five full blocks and a partial sixth, enough to page through the block list).
@@ -1144,15 +1144,15 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
     );
     let louis = louis_listed.folder().unwrap();
     let text_v1 = format!(
-        "Bonjour Louis !\n\nCe fichier a été envoyé par pdrive, le client Proton Drive pour Linux, \
-         pendant l'essai {run_name}.\nAccents : é è ê à ç ù œ — guillemets « français ».\n"
+        "Hello!\n\nThis file was uploaded by pdrive, the Proton Drive client for Linux, during the \
+         run {run_name}.\nAccents: é è ê à ç ù œ — quotation marks « like these ».\n"
     )
     .into_bytes();
-    let text = run.upload(&mut notes, louis, "bonjour.txt", &text_v1);
+    let text = run.upload(&mut notes, louis, "hello.txt", &text_v1);
     let text_v2 = [
         text_v1.as_slice(),
-        "\nVersion 2 : cette ligne a été ajoutée par une nouvelle révision envoyée par pdrive ; \
-         l'historique des versions doit montrer la version 1, sans cette ligne.\n"
+        "\nVersion 2: this line was added by a new revision uploaded by pdrive; the version \
+         history must show version 1, without this line.\n"
             .as_bytes(),
     ]
     .concat();
@@ -1166,11 +1166,11 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
             ByteCount::new(text_v2.len() as u64),
             Some(run.mtime()),
         )
-        .unwrap_or_else(|error| panic!("STOP (bonjour.txt version 2): {error}"));
+        .unwrap_or_else(|error| panic!("STOP (hello.txt version 2): {error}"));
     let text_now = run
         .wait_listed(
             &mut notes,
-            "bonjour.txt version 2",
+            "hello.txt version 2",
             louis,
             &text.link_id,
             Some(&text_second.revision_id),
@@ -1181,34 +1181,28 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         &text_now,
         louis,
         &text_v2,
-        "bonjour.txt version 2",
+        "hello.txt version 2",
     );
     let picture = png();
     let picture_node = run.upload(&mut notes, louis, "image.png", &picture);
     run.download(&mut notes, &picture_node, louis, &picture, "image.png");
     let random = content(10 * 1_048_576, 800);
-    let random_node = run.upload(&mut notes, louis, "aleatoire-10Mio.bin", &random);
-    run.download(
-        &mut notes,
-        &random_node,
-        louis,
-        &random,
-        "aleatoire-10Mio.bin",
-    );
+    let random_node = run.upload(&mut notes, louis, "random-10MiB.bin", &random);
+    run.download(&mut notes, &random_node, louis, &random, "random-10MiB.bin");
     let digest = sha256_hex(&random);
-    let checksum = format!("{digest}  aleatoire-10Mio.bin\n").into_bytes();
-    let checksum_node = run.upload(&mut notes, louis, "aleatoire-10Mio.bin.sha256", &checksum);
+    let checksum = format!("{digest}  random-10MiB.bin\n").into_bytes();
+    let checksum_node = run.upload(&mut notes, louis, "random-10MiB.bin.sha256", &checksum);
     run.download(
         &mut notes,
         &checksum_node,
         louis,
         &checksum,
-        "aleatoire-10Mio.bin.sha256",
+        "random-10MiB.bin.sha256",
     );
     notes.note(&format!(
-        "for Louis: {TEST_FOLDER_NAME}/{FOR_LOUIS}/{run_name}/: bonjour.txt ({} then {} bytes), \
-         image.png ({} bytes, SHA-256 {}), aleatoire-10Mio.bin (SHA-256 {digest}), \
-         aleatoire-10Mio.bin.sha256",
+        "for Louis: {TEST_FOLDER_NAME}/{FOR_LOUIS}/{run_name}/: hello.txt ({} then {} bytes), \
+         image.png ({} bytes, SHA-256 {}), random-10MiB.bin (SHA-256 {digest}), \
+         random-10MiB.bin.sha256",
         text_v1.len(),
         text_v2.len(),
         picture.len(),
@@ -1290,7 +1284,7 @@ fn session_file_fields(path: &std::path::Path) -> (Vec<String>, u32) {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn transfers_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");
@@ -1445,17 +1439,17 @@ fn rehearsal_against_the_fake_server() {
     assert_eq!(
         names,
         [
-            ("aleatoire-10Mio.bin", "application/octet-stream"),
-            ("aleatoire-10Mio.bin.sha256", "application/octet-stream"),
-            ("bonjour.txt", "text/plain"),
+            ("hello.txt", "text/plain"),
             ("image.png", "image/png"),
+            ("random-10MiB.bin", "application/octet-stream"),
+            ("random-10MiB.bin.sha256", "application/octet-stream"),
         ]
     );
     let text = drive
         .links
         .iter()
         .filter(|link| link.parent_link_id.as_deref() == Some(run.link_id.as_str()))
-        .find(|link| name_of(&link.link_id) == "bonjour.txt")
+        .find(|link| name_of(&link.link_id) == "hello.txt")
         .unwrap();
     assert_eq!(text.file.as_ref().unwrap().obsolete_revisions.len(), 1);
 }

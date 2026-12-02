@@ -1,7 +1,7 @@
 //! Real-account test (read-only): identity, keys, bootstrap of "My files" and listing of its root.
 //!
-//! The live test is ignored by default and never run by `gate.sh`. Rules: `BRIEF.md`, section
-//! « Essais sur le vrai compte de Louis ». Run once per ticket, by hand:
+//! The live test is ignored by default and never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
+//! Run once per ticket, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -528,7 +528,7 @@ fn shape_differences(real: &Probe, fake: &Probe) -> String {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn reading_my_files_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

@@ -1,4 +1,4 @@
-# Les tests peuvent échouer bruyamment : l'interdiction de paniquer vise le code de production.
+# Tests may fail loudly: the ban on panicking targets production code.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

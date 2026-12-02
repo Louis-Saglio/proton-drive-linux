@@ -1,4 +1,4 @@
-//! Tens of thousands of nodes (BRIEF: "des dizaines de milliers de fichiers"): planning stays
+//! Tens of thousands of nodes (the original request): planning stays
 //! fast (no quadratic step) and its result is what the small cases predict.
 
 #![cfg(test)]

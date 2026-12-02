@@ -5,8 +5,8 @@
 //! and `filestatus` are checked along the way; the delays local → Proton and Proton → local, and
 //! the requests per minute while idle, are measured.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `BRIEF.md`, section « Essais sur le vrai
-//! compte de Louis », and Louis's instruction of 01/12 (never spam Proton): a few small files,
+//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14
+//! (never spam Proton): a few small files,
 //! **one** pass, every request counted (`--stats` of the daemon and of `init`, `traffic()` of the
 //! probe) against a budget of [`BUDGET`]; the trial stops at the first warning or error of the
 //! daemon (`Offline`, `Error`, a file not synced…), at the first retried request (a 429 among
@@ -24,7 +24,7 @@
 //! writes is checked to hold no token.
 //!
 //! **One session, one process at a time.** The daemon holds the session file's lock for its whole
-//! life, and two clients on one session could each rotate the other's tokens (BRIEF: a lost
+//! life, and two clients on one session could each rotate the other's tokens (a lost
 //! refresh token loses the session, and no other may be opened). So the changes made "elsewhere"
 //! are made while the daemon is stopped, by an in-process [`Probe`] opened for that step only
 //! (sandboxed to the test folder, decrypting nothing outside the run's folder but the root's
@@ -60,7 +60,7 @@ use rustix::process::{Pid, Signal, kill_process};
 const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
 const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
 
-/// Requests to Proton (API and blocks) the whole trial may send (BRIEF, 01/12).
+/// Requests to Proton (API and blocks) the whole trial may send (ARCHITECTURE § 14).
 const BUDGET: u64 = 200;
 
 /// The rehearsal's delays: the same scenario in seconds rather than minutes.
@@ -1051,7 +1051,7 @@ fn scenario(target: &Target<'_>) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn daemon_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

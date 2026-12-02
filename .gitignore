@@ -1,7 +1,7 @@
-agent/logs/
-# Worktrees temporaires des sous-agents de Claude Code (ticket 025).
+# Temporary worktrees of Claude Code's sub-agents, and local agent settings.
 /.claude/
-agent/STOP
 /target/
-# Clones superficiels des implémentations de référence (lecture seule, voir RESEARCH.md § Sources locales).
+# Shallow clones of the reference implementations (read-only, see RESEARCH.md).
 /refs/
+# Machine-specific instructions for coding agents (paths, accounts): never committed.
+/CLAUDE.local.md

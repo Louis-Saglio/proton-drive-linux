@@ -1577,7 +1577,7 @@ mod tests {
     #[test]
     fn the_media_type_comes_from_the_extension() {
         let of = |name: &str| media_type(&NewName::new(name.to_owned()).unwrap());
-        assert_eq!(of("bonjour.txt"), "text/plain");
+        assert_eq!(of("hello.txt"), "text/plain");
         assert_eq!(of("Photo.PNG"), "image/png");
         assert_eq!(of("archive.tar.gz"), "application/gzip");
         assert_eq!(of("rapport.pdf"), "application/pdf");

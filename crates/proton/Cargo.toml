@@ -1,10 +1,12 @@
 [package]
 name = "pdrive-proton"
-description = "Adaptateur distant : parle à Proton Drive et implémente les ports du moteur."
+description = "Remote adapter: talks to Proton Drive and implements the engine's ports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 # Minimal blocking HTTPS client (no async runtime); rustls with bundled webpki roots, so as to

@@ -1,16 +1,16 @@
-# Greffon pdrive pour la barre Omarchy
+# pdrive plugin for the Omarchy bar
 
-`louis-saglio.pdrive/` montre l'état de `pdrive` dans la barre d'Omarchy (Quickshell) : une icône
-par état (à jour, synchronisation, en pause, hors ligne, attention, erreur, arrêté), l'état en
-infobulle, et au clic un panneau avec le détail (fichiers en cours, problèmes) et les actions
-Pause/Reprendre, Démarrer, Ouvrir le dossier, Ouvrir Proton Drive dans le navigateur. Il lit
-`pdrive status --json --follow`. pdrive est une application tierce, non prise en charge par Proton.
+`louis-saglio.pdrive/` shows the state of `pdrive` in the Omarchy bar (Quickshell): one icon
+per state (up to date, syncing, paused, offline, attention, error, stopped), the state in a
+tooltip, and on click a panel with the details (files in progress, problems) and the actions
+Pause/Resume, Start, Open the folder, Open Proton Drive in the browser. It reads
+`pdrive status --json --follow`. pdrive is a third-party application, not supported by Proton.
 
 ## Installation
 
-1. Installer `pdrive` : `cargo install --path crates/pdrive` (dans `~/.cargo/bin`, qui doit être
-   dans le `PATH` de la session ; sinon, régler le chemin, voir plus bas).
-2. Lier le greffon (depuis la racine du dépôt) :
+1. Install `pdrive`: `cargo install --path crates/pdrive` (into `~/.cargo/bin`, which must be
+   in the session's `PATH`; otherwise, set the path, see below).
+2. Link the plugin (from the repository root):
 
    ```sh
    ln -s "$PWD/packaging/omarchy-plugin/louis-saglio.pdrive" ~/.config/omarchy/plugins/louis-saglio.pdrive
@@ -19,16 +19,17 @@ Pause/Reprendre, Démarrer, Ouvrir le dossier, Ouvrir Proton Drive dans le navig
    omarchy bar move louis-saglio.pdrive --section right
    ```
 
-   Ou ajouter `{ "id": "louis-saglio.pdrive" }` à `bar.layout.right` de
+   Or add `{ "id": "louis-saglio.pdrive" }` to `bar.layout.right` in
    `~/.config/omarchy/shell.json`.
 
-## Réglage
+## Setting
 
-Un seul, `binary` : le programme lancé, `pdrive` par défaut (cherché dans le `PATH`). Un chemin
-complet ou commençant par `~/` est accepté, par exemple `~/.cargo/bin/pdrive`.
+Just one, `binary`: the program to run, `pdrive` by default (looked up in the `PATH`). A full path
+or one starting with `~/` is accepted, for example `~/.cargo/bin/pdrive`.
 
 ## Tests
 
-`cargo test -p pdrive --test omarchy_plugin` (dans `./gate.sh`) : manifeste, traductions, texte
-brut partout, et le greffon chargé hors écran par Quickshell contre un faux pdrive
-(`tests/harness.qml`). Il faut `qs` et `/usr/share/omarchy/shell`, livrés par Omarchy.
+`cargo test -p pdrive --test omarchy_plugin` (in `./gate.sh`): manifest, translations, plain text
+everywhere. With `-- --ignored`, the plugin is also loaded off-screen by Quickshell against a fake
+pdrive (`tests/harness.qml`); that needs `qs` and `/usr/share/omarchy/shell`, shipped by Omarchy,
+and `./gate.sh` runs it where they are installed.

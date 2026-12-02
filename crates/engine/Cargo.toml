@@ -1,18 +1,20 @@
 [package]
 name = "pdrive-engine"
-description = "Moteur de synchronisation : domaine pur, sans E/S ni dépendance réseau."
+description = "Sync engine: pure domain, no I/O and no network dependency."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-# Tests de propriétés à graine (ticket 011, ARCHITECTURE § 15.2) : générateurs composables,
-# graine reproductible, réduction de l'entrée fautive et persistance des échecs, qu'il serait
-# déraisonnable de réécrire. Sans `fork`/`timeout` : les cas tournent dans le processus du test ;
-# `handle-panics` tait les paniques intermédiaires de la réduction (le harnais panique sur toute
-# précondition violée).
+# Seeded property tests (ticket 011, ARCHITECTURE § 15.2): composable generators, reproducible
+# seed, shrinking of the failing input and persistence of failures, which it would be unreasonable
+# to rewrite. Without `fork`/`timeout`: the cases run in the test's process; `handle-panics`
+# silences the intermediate panics of shrinking (the harness panics on any violated
+# precondition).
 proptest = { version = "1.12.0", default-features = false, features = ["std", "handle-panics"] }

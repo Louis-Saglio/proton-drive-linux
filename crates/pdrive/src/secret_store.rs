@@ -1,4 +1,4 @@
-//! The session in the Secret Service (gnome-keyring on Louis's machine, `KeePassXC` or `KWallet`
+//! The session in the Secret Service (gnome-keyring on the author's machine, `KeePassXC` or `KWallet`
 //! elsewhere): one item, attributes `application = pdrive` and `account = <name>`, whose secret is
 //! the session as JSON (tokens, key passphrase, this installation's `ClientUID`). Nothing of it
 //! ever touches the disk outside the keyring (ARCHITECTURE § 4.2, § 13).

@@ -1,7 +1,7 @@
 //! Real-account test (read-only): unlocks the user and address keys with the imported session.
 //!
-//! Ignored by default and never run by `gate.sh`. Rules: `BRIEF.md`, section « Essais sur le
-//! vrai compte de Louis ». Run once, by hand:
+//! Ignored by default and never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
+//! Run once, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -38,7 +38,7 @@ fn stop_on_request_error(step: &str, error: &RequestError, refreshes: u32) -> ! 
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see BRIEF.md)"]
+#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
 fn keys_unlock_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

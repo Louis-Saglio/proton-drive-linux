@@ -1,0 +1,29 @@
+name: gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # libdbus-1-dev and pkg-config: the Secret Service client links libdbus. The rest is what
+      # the end-to-end tests start for themselves: a private D-Bus session bus and a private
+      # gnome-keyring, inspected with secret-tool.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config dbus gnome-keyring libsecret-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Gate
+        run: ./gate.sh

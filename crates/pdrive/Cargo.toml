@@ -1,17 +1,19 @@
 [package]
 name = "pdrive"
-description = "Client de synchronisation Proton Drive pour Linux : démon et CLI."
+description = "Proton Drive sync client for Linux: daemon and CLI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 pdrive-engine = { path = "../engine" }
 pdrive-proton = { path = "../proton" }
 # The state database (ARCHITECTURE § 5): transactions that survive a crash or a power cut (WAL,
 # `synchronous=FULL`), constraints checked by the database itself. `bundled`: the same SQLite in
-# the tests and on Louis's machine, whatever the system library; no default feature (the
+# the tests and on the user's machine, whatever the system library; no default feature (the
 # statement cache and the WebAssembly back end are not needed).
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 # SHA-1 of a local file, the content identity the engine compares with Proton's declared digest
@@ -20,8 +22,8 @@ sha1 = "0.10"
 # The random identifier of the `.pdrive/root-id` marker, straight from the kernel
 # (`getrandom(2)`). Same version as pdrive-proton's.
 getrandom = "0.4"
-# Une quinzaine de sous-commandes à terme : aide, erreurs d'usage et options cohérentes sans
-# analyseur maison.
+# Some fifteen subcommands eventually: help, usage errors and consistent options without a
+# home-made parser.
 clap = { version = "4", features = ["derive"] }
 # `renameat2(RENAME_NOREPLACE)` without `unsafe` on our side: a download is published under its
 # name only if nothing has taken that name meanwhile, atomically (the standard library's
@@ -60,12 +62,12 @@ base64 = "0.22"
 zeroize = "1"
 
 [dev-dependencies]
-# Faux serveur Proton pour les tests de bout en bout du binaire.
+# Fake Proton server for the binary's end-to-end tests.
 fake-proton = { path = "../fake-proton" }
-# Dossiers temporaires pour le fichier de session des tests.
+# Temporary folders for the tests' session file.
 tempfile = "3"
-# Allocateur global de test qui mesure le pic du tas (scan de 50 000 fichiers, `scan_large.rs`),
-# comme pour les transferts de pdrive-proton ; déjà dans l'arbre.
+# Test global allocator that measures the heap's peak (scan of 50,000 files, `scan_large.rs`),
+# as for pdrive-proton's transfers; already in the tree.
 peak_alloc = "0.3"
 
 [lints]

@@ -1,22 +1,24 @@
 [package]
 name = "fake-proton"
-description = "Faux serveur Proton en mémoire, pour les tests uniquement."
+description = "In-memory fake Proton server, for tests only."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
-# Serveur HTTP synchrone minimal : un thread, pas de runtime, suffisant pour un faux serveur.
+# Minimal synchronous HTTP server: one thread, no runtime, enough for a fake server.
 tiny_http = "0.12"
 # `TCP_NODELAY` on the listening socket, which `tiny_http` cannot set (see `listen`): without
 # it, every response of more than 1 KiB waits 40 ms. Same version and feature as pdrive's.
 rustix = { version = "1", features = ["net"] }
-# Corps JSON des requêtes et des réponses.
+# JSON bodies of requests and responses.
 serde_json = "1"
-# La fabrique de comptes de test génère clés, jetons et signatures directement avec la crypto de
-# Proton, indépendamment du module `crypto` de pdrive-proton : une implémentation croisée vaut un
-# oracle partiel. Même dépôt et même révision que pdrive-proton.
+# The factory of test accounts generates keys, tokens and signatures directly with Proton's
+# crypto, independently of pdrive-proton's `crypto` module: a cross implementation is worth a
+# partial oracle. Same repository and same revision as pdrive-proton.
 proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 # Proton's own server side of SRP (`ServerInteraction`) and its bcrypt, for the password sign-in
 # (`auth/v4/info`, `auth/v4`): the client is checked against the real algorithm, not against a

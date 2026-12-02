@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
-# Contrôle de qualité complet. Sort en erreur dès qu'une étape échoue.
-# Usage : ./gate.sh
+# Full quality gate. Exits with an error as soon as a step fails.
+# Usage: ./gate.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
 step() { printf '\n== %s ==\n' "$*"; }
 
-step "Formatage (cargo fmt --check)"
+step "Formatting (cargo fmt --check)"
 cargo fmt --all -- --check
 
-# `--locked` : le Cargo.lock commité doit correspondre aux manifestes, sinon une
-# dépendance pourrait changer de version sans que personne ne l'ait relue.
-step "Conformité au skill rust-developer (conformity.sh)"
+step "Conformity to the rust-developer skill (conformity.sh)"
 ./conformity.sh
 
-step "Lint (clippy, warnings = erreurs, toutes cibles)"
+# `--locked`: the committed Cargo.lock must match the manifests, otherwise a dependency could
+# change version without anyone having reviewed it.
+step "Lint (clippy, warnings = errors, all targets)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-step "Build (toutes cibles)"
+step "Build (all targets)"
 cargo build --workspace --all-targets --locked
 
 step "Tests"
 cargo test --workspace --locked
 
-printf '\nGate verte.\n'
+# The two tests that load the bar plugin in Quickshell need Omarchy: ignored by default, run
+# here where it is installed, and said to be skipped elsewhere.
+if command -v qs >/dev/null && [[ -d /usr/share/omarchy/shell ]]; then
+    step "Omarchy bar plugin, loaded by Quickshell"
+    cargo test -p pdrive --test omarchy_plugin --locked -- --ignored
+else
+    step "Omarchy bar plugin in Quickshell: skipped (Omarchy is not installed here)"
+fi
+
+printf '\nGate green.\n'

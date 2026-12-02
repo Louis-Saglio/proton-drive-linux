@@ -2,8 +2,9 @@
 //! catalogues, its texts, and the widget itself, loaded off screen by Quickshell and driven
 //! through a fake pdrive.
 //!
-//! The last test needs Quickshell (`qs`) and the Omarchy shell tree (`/usr/share/omarchy/shell`),
-//! both part of Omarchy: it fails, saying so, where they are missing. It never touches the
+//! The last two tests need Quickshell (`qs`) and the Omarchy shell tree
+//! (`/usr/share/omarchy/shell`), both part of Omarchy: they are ignored by default, and
+//! `./gate.sh` runs them where Omarchy is installed. The widget's test never touches the
 //! screen or the session: `QT_QPA_PLATFORM=offscreen`, an environment of its own (no
 //! `WAYLAND_DISPLAY`, a home, runtime and state folders in a temporary folder), and fakes of
 //! pdrive and xdg-open that only write their arguments down.
@@ -326,6 +327,7 @@ fn members(source: &str) -> BTreeSet<(String, String)> {
 }
 
 #[test]
+#[ignore = "needs Omarchy (Quickshell and /usr/share/omarchy/shell): run by ./gate.sh where it is installed"]
 fn the_panel_double_keeps_the_real_panels_contract() {
     let double = read(&packaging().join("tests/KeyboardPanel.qml"));
     let real = read(&Path::new(SHELL_TREE).join("Ui/KeyboardPanel.qml"));
@@ -435,6 +437,7 @@ fn real_first_line(home: &Path, bin: &Path) -> String {
 }
 
 #[test]
+#[ignore = "needs Omarchy (Quickshell and /usr/share/omarchy/shell): run by ./gate.sh where it is installed"]
 fn the_widget_loads_off_screen_and_follows_pdrive() {
     let shell = Path::new(SHELL_TREE);
     assert!(
