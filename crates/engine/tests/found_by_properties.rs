@@ -11,7 +11,7 @@ use common::{LocalKind, Mishap, World, lines, sorted, tree};
 use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, ContentSignature, FileSize, LinkId, LocalFileBinding, LocalFileState,
-    LocalFolderBinding, LocalIdentity, ModificationTime, NodeName, Plan, RemoteBinding, RevisionId,
+    LocalFolderBinding, LocalInode, ModificationTime, NodeName, Plan, RemoteBinding, RevisionId,
     Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree,
 };
 
@@ -103,10 +103,7 @@ fn two_rows_may_share_the_inode_of_a_hard_linked_file() {
 
 #[test]
 fn only_files_may_share_an_inode_in_the_synced_state() {
-    let identity = LocalIdentity {
-        device: 1,
-        inode: 7,
-    };
+    let identity = LocalInode(7);
     let file = |id: u64, name: &str| SyncedNode {
         id: SyncedId(id),
         parent: SyncedParent::Root,

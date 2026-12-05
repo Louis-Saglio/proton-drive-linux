@@ -42,8 +42,8 @@ use pdrive_engine::guards::{
     hold_deletions,
 };
 use pdrive_engine::{
-    Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalFolderBinding, LocalIdentity,
-    Plan, PlannedAction, RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
+    Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalFolderBinding, LocalInode, Plan,
+    PlannedAction, RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -1219,7 +1219,7 @@ impl Run {
 
     // --- invariants ----------------------------------------------------------------------
 
-    fn row_identity(&self, id: SyncedId) -> Option<LocalIdentity> {
+    fn row_identity(&self, id: SyncedId) -> Option<LocalInode> {
         let row = self.world.synced.get(&id.0)?;
         match &row.kind {
             SyncedKind::Folder {
@@ -1665,7 +1665,7 @@ struct Protected {
 
 #[derive(Debug)]
 struct LocalProtection {
-    identity: LocalIdentity,
+    identity: LocalInode,
     what: String,
     /// The link whose absence from the mirror protects it, if that is the cause.
     while_hidden: Option<String>,

@@ -20,7 +20,7 @@ use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootM
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, LinkId, LocalFileBinding, LocalFileState,
-    LocalFolderBinding, LocalIdentity, LocalPath, ModificationTime, NameDefect, NodeName,
+    LocalFolderBinding, LocalInode, LocalPath, ModificationTime, NameDefect, NodeName,
     RemoteBinding, RemoteFile, RemoteGone, RemoteKind, RemoteName, RevisionId, Sha1Digest,
     SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent, UnknownReason, VolumeId,
 };
@@ -43,9 +43,9 @@ fn path(components: &[&str]) -> LocalPath {
     LocalPath::new(components.iter().map(|component| name(component)).collect()).unwrap()
 }
 
-fn bound(device: u64, inode: u64, size: u64, seconds: i64, nanoseconds: u32) -> LocalFileBinding {
+fn bound(inode: u64, size: u64, seconds: i64, nanoseconds: u32) -> LocalFileBinding {
     LocalFileBinding::Bound(LocalFileState {
-        identity: LocalIdentity { device, inode },
+        identity: LocalInode(inode),
         signature: ContentSignature {
             size: FileSize(size),
             modified: ModificationTime::new(seconds, nanoseconds).unwrap(),
@@ -74,10 +74,7 @@ fn settings() -> Settings {
         )
         .into(),
         local_root_record: LocalRootRecord {
-            identity: LocalIdentity {
-                device: u64::MAX,
-                inode: 1 << 63,
-            },
+            identity: LocalInode(1 << 63),
             marker: RootMarker("0123456789abcdef0123456789abcdef".to_owned()),
         },
         remote_root: RemoteRootRecord {
@@ -202,10 +199,7 @@ fn intents() -> Vec<Intent> {
         Intent {
             kind: IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
                 copy: path(&["a", "b (conflicted copy laptop 2026-11-28 143005).txt"]),
-                identity: LocalIdentity {
-                    device: 3,
-                    inode: u64::MAX,
-                },
+                identity: LocalInode(u64::MAX),
                 sets_aside: Some(SyncedId(12)),
             }),
             local: vec![
@@ -217,10 +211,7 @@ fn intents() -> Vec<Intent> {
         Intent {
             kind: IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
                 copy: path(&["c (conflicted copy laptop 2026-11-28 143005)"]),
-                identity: LocalIdentity {
-                    device: 3,
-                    inode: 4,
-                },
+                identity: LocalInode(4),
                 sets_aside: None,
             }),
             local: vec![path(&["c"])],
@@ -291,10 +282,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             &name("Documents"),
             &link("a-folder"),
             &SyncedKind::Folder {
-                local: LocalFolderBinding::Bound(LocalIdentity {
-                    device: 3,
-                    inode: 100,
-                }),
+                local: LocalFolderBinding::Bound(LocalInode(100)),
             },
         )
         .unwrap();
@@ -303,7 +291,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             SyncedParent::Node(documents),
             &name("report.pdf"),
             &link("c-file"),
-            &file(bound(3, u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
+            &file(bound(u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
         )
         .unwrap();
     let set_aside = transaction
@@ -339,10 +327,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             remote: link("a-folder"),
             remote_binding: RemoteBinding::Bound,
             kind: SyncedKind::Folder {
-                local: LocalFolderBinding::Bound(LocalIdentity {
-                    device: 3,
-                    inode: 100,
-                }),
+                local: LocalFolderBinding::Bound(LocalInode(100)),
             },
         },
         SyncedNode {
@@ -351,7 +336,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
             name: name("report.pdf"),
             remote: link("c-file"),
             remote_binding: RemoteBinding::Bound,
-            kind: file(bound(3, u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
+            kind: file(bound(u64::MAX, u64::MAX, -5, 999_999_999), 1, "r2"),
         },
         SyncedNode {
             id: set_aside,
@@ -395,10 +380,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
 fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
-    let folder = LocalIdentity {
-        device: 1,
-        inode: 1,
-    };
+    let folder = LocalInode(1);
     let transaction = state.begin().unwrap();
     let a = transaction
         .insert_synced(
@@ -415,7 +397,7 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
             SyncedParent::Node(a),
             &name("f"),
             &link("f"),
-            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rf"),
+            &file(bound(2, 10, 1_700_000_000, 5), 3, "rf"),
         )
         .unwrap();
     transaction
@@ -432,7 +414,7 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
             SyncedParent::Root,
             &name("f"),
             &link("f2"),
-            &file(bound(1, 9, 1, 1_700_000_000, 0), 5, "rf2"),
+            &file(bound(9, 1, 1_700_000_000, 0), 5, "rf2"),
         )
         .unwrap();
     transaction.commit().unwrap();
@@ -441,7 +423,7 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
         state.recorded_along(&path(&["a", "f"])).unwrap(),
         [
             RecordedLocal::Folder(folder),
-            RecordedLocal::File(bound(1, 2, 10, 1_700_000_000, 5))
+            RecordedLocal::File(bound(2, 10, 1_700_000_000, 5))
         ]
     );
     assert_eq!(
@@ -460,7 +442,7 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
     assert_eq!(state.recorded_along(&path(&["new"])).unwrap(), []);
     assert_eq!(
         state.recorded_along(&path(&["f"])).unwrap(),
-        [RecordedLocal::File(bound(1, 9, 1, 1_700_000_000, 0))]
+        [RecordedLocal::File(bound(9, 1, 1_700_000_000, 0))]
     );
 }
 
@@ -478,10 +460,7 @@ fn rows_marked_vacant_load_as_such_until_rewritten() {
             &name("a"),
             &link("a"),
             &SyncedKind::Folder {
-                local: LocalFolderBinding::Bound(LocalIdentity {
-                    device: 1,
-                    inode: 1,
-                }),
+                local: LocalFolderBinding::Bound(LocalInode(1)),
             },
         )
         .unwrap();
@@ -490,7 +469,7 @@ fn rows_marked_vacant_load_as_such_until_rewritten() {
             SyncedParent::Node(folder),
             &name("f"),
             &link("f"),
-            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rf"),
+            &file(bound(2, 10, 1_700_000_000, 5), 3, "rf"),
         )
         .unwrap();
     let remote = transaction
@@ -498,7 +477,7 @@ fn rows_marked_vacant_load_as_such_until_rewritten() {
             SyncedParent::Root,
             &name("g"),
             &link("g"),
-            &file(bound(1, 3, 10, 1_700_000_000, 5), 4, "rg"),
+            &file(bound(3, 10, 1_700_000_000, 5), 4, "rg"),
         )
         .unwrap();
     transaction.commit().unwrap();
@@ -526,7 +505,7 @@ fn rows_marked_vacant_load_as_such_until_rewritten() {
     assert_eq!(row(remote).remote_binding, RemoteBinding::Vacant);
     assert_eq!(
         row(remote).kind,
-        file(bound(1, 3, 10, 1_700_000_000, 5), 4, "rg")
+        file(bound(3, 10, 1_700_000_000, 5), 4, "rg")
     );
     assert_eq!(
         state.recorded_along(&path(&["a", "f"])).unwrap(),
@@ -560,7 +539,7 @@ fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
     let folder = |inode| SyncedKind::Folder {
-        local: LocalFolderBinding::Bound(LocalIdentity { device: 1, inode }),
+        local: LocalFolderBinding::Bound(LocalInode(inode)),
     };
 
     let transaction = state.begin().unwrap();
@@ -572,7 +551,7 @@ fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
             SyncedParent::Node(a),
             &name("b"),
             &link("b"),
-            &file(bound(1, 2, 10, 1_700_000_000, 5), 3, "rb"),
+            &file(bound(2, 10, 1_700_000_000, 5), 3, "rb"),
         )
         .unwrap();
     transaction.commit().unwrap();
@@ -584,7 +563,7 @@ fn rows_are_rewritten_deleted_and_never_reuse_an_id() {
         name: name("b2"),
         remote: link("b"),
         remote_binding: RemoteBinding::Bound,
-        kind: file(bound(1, 20, 11, 1_700_000_001, 6), 4, "rb2"),
+        kind: file(bound(20, 11, 1_700_000_001, 6), 4, "rb2"),
     };
     let transaction = state.begin().unwrap();
     transaction.replace_synced(&rewritten).unwrap();
@@ -629,7 +608,7 @@ fn the_database_refuses_rows_that_break_the_synced_invariants() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
     let folder = |inode| SyncedKind::Folder {
-        local: LocalFolderBinding::Bound(LocalIdentity { device: 1, inode }),
+        local: LocalFolderBinding::Bound(LocalInode(inode)),
     };
     let transaction = state.begin().unwrap();
     let a = transaction
@@ -689,7 +668,7 @@ fn an_inconsistent_synced_state_is_reported_never_repaired() {
             SyncedParent::Root,
             &name("f"),
             &link("f"),
-            &file(bound(1, 1, 1, 1, 1), 1, "r"),
+            &file(bound(1, 1, 1, 1), 1, "r"),
         )
         .unwrap();
     // The schema cannot say "the parent is a folder"; the engine's validation on load does.
@@ -698,7 +677,7 @@ fn an_inconsistent_synced_state_is_reported_never_repaired() {
             SyncedParent::Node(file_row),
             &name("under-a-file"),
             &link("u"),
-            &file(bound(1, 2, 1, 1, 1), 1, "r"),
+            &file(bound(2, 1, 1, 1), 1, "r"),
         )
         .unwrap();
     transaction.commit().unwrap();
@@ -728,10 +707,7 @@ fn a_transaction_that_is_not_committed_writes_nothing() {
                 &name("a"),
                 &link("a"),
                 &SyncedKind::Folder {
-                    local: LocalFolderBinding::Bound(LocalIdentity {
-                        device: 1,
-                        inode: 1,
-                    }),
+                    local: LocalFolderBinding::Bound(LocalInode(1)),
                 },
             )
             .unwrap();
@@ -908,6 +884,80 @@ fn a_database_of_another_schema_version_is_refused_and_left_intact() {
     assert_eq!(rows, 1);
 }
 
+/// Ticket 028: a database of schema 7 recorded the device numbers too. Refused with a clear
+/// message (nothing migrated), then moved aside by `pdrive reset`, never deleted; its settings,
+/// read without the device, carry over to the new database.
+#[test]
+fn a_schema_7_database_is_refused_then_set_aside_with_its_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join(DATABASE_FILE);
+    {
+        let raw = rusqlite::Connection::open(&database).unwrap();
+        raw.execute_batch(
+            "PRAGMA application_id = 1885631094;
+             PRAGMA user_version = 7;
+             CREATE TABLE settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 local_root BLOB NOT NULL,
+                 local_root_device INTEGER NOT NULL,
+                 local_root_inode INTEGER NOT NULL,
+                 root_marker TEXT NOT NULL,
+                 volume_id TEXT NOT NULL,
+                 share_id TEXT NOT NULL,
+                 remote_root_link_id TEXT NOT NULL,
+                 remote_root_path TEXT NOT NULL,
+                 device_name TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE synced (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 local_device INTEGER,
+                 local_inode INTEGER
+             ) STRICT;
+             INSERT INTO settings VALUES (1, CAST('/home/someone/ProtonDrive' AS BLOB), 54, 256,
+                 'marker', 'volume==', 'share==', 'tests==', '/proton-drive-linux-tests',
+                 'laptop');
+             INSERT INTO synced (local_device, local_inode) VALUES (54, 300);",
+        )
+        .unwrap();
+    }
+    let before = file_bytes(&database);
+
+    let error = StateDb::open(home.path()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenStateError::SchemaMismatch {
+                found: 7,
+                expected: SCHEMA_VERSION,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("run `pdrive reset`"), "{error}");
+    assert_eq!(file_bytes(&database), before);
+
+    let (state, set_aside) = StateDb::set_aside(home.path(), "20261205-100000").unwrap();
+    assert_eq!(file_bytes(&set_aside.backup), before);
+    let expected = Settings {
+        local_root: PathBuf::from("/home/someone/ProtonDrive"),
+        local_root_record: LocalRootRecord {
+            identity: LocalInode(256),
+            marker: RootMarker("marker".to_owned()),
+        },
+        remote_root: RemoteRootRecord {
+            volume: VolumeId("volume==".to_owned()),
+            link: link("tests"),
+        },
+        share: ShareId::new("share==".to_owned()).unwrap(),
+        remote_display_path: DisplayPath::parse("/proton-drive-linux-tests").unwrap(),
+        device: DeviceName::new("laptop".to_owned()).unwrap(),
+    };
+    assert_eq!(set_aside.settings.as_ref(), Some(&expected));
+    assert_eq!(state.load_settings().unwrap(), Some(expected));
+    assert!(state.load_synced().unwrap().is_empty());
+}
+
 #[test]
 fn a_database_of_another_application_or_a_damaged_file_is_refused_and_left_intact() {
     let home = tempfile::tempdir().unwrap();
@@ -946,10 +996,7 @@ fn a_database_whose_pages_are_damaged_is_refused() {
                     &name(&format!("folder-{index:05}")),
                     &link(&format!("l{index}")),
                     &SyncedKind::Folder {
-                        local: LocalFolderBinding::Bound(LocalIdentity {
-                            device: 1,
-                            inode: index,
-                        }),
+                        local: LocalFolderBinding::Bound(LocalInode(index)),
                     },
                 )
                 .unwrap();
@@ -1202,10 +1249,7 @@ fn verdicts_no_synced_row_names_are_pruned_and_the_others_kept() {
             &name("kept"),
             &link("h-left"),
             &SyncedKind::Folder {
-                local: LocalFolderBinding::Bound(LocalIdentity {
-                    device: 1,
-                    inode: 1,
-                }),
+                local: LocalFolderBinding::Bound(LocalInode(1)),
             },
         )
         .unwrap();

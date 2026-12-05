@@ -24,7 +24,7 @@ use pdrive_engine::exclusion::{
     Excludable, NotExcludable, Removal, excludable, remote_path, removal,
 };
 use pdrive_engine::{
-    Exclusions, LinkId, LocalExpectation, LocalIdentity, LocalObservation, LocalPath,
+    Exclusions, LinkId, LocalExpectation, LocalInode, LocalObservation, LocalPath,
     RemoteObservation, SyncedId, SyncedTree,
 };
 
@@ -248,7 +248,7 @@ fn trash_folder<L: LocalFs>(
     local: &mut L,
     observation: &LocalObservation,
     path: &LocalPath,
-    identity: LocalIdentity,
+    identity: LocalInode,
     now: Now,
 ) -> Result<Trashed, TrashError> {
     let expected =

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use pdrive_engine::guards::RootMarker;
 use pdrive_engine::{
     Completeness, ConflictLabel, ConflictTime, ContentSignature, FileSize, HardLinks, LocalEntry,
-    LocalEntryId, LocalEntryKind, LocalExpectation, LocalFile, LocalFileState, LocalIdentity,
+    LocalEntryId, LocalEntryKind, LocalExpectation, LocalFile, LocalFileState, LocalInode,
     LocalName, LocalObservation, LocalPath, ModificationTime, NodeKind, NodeName,
     RESERVED_ROOT_NAME, Sha1Digest, UnsupportedKind, conflict_copy_name,
 };
@@ -30,30 +30,27 @@ use super::{
     swapped_name,
 };
 
-/// Every node of the memory tree is on this device, as the root.
-const DEVICE: u64 = 1;
-
 /// Where the memory trash pretends to be.
 const TRASH_FILES: &str = "/memory/Trash/files";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryNode {
     Folder {
-        identity: LocalIdentity,
+        identity: LocalInode,
     },
     File {
-        identity: LocalIdentity,
+        identity: LocalInode,
         content: Vec<u8>,
         modified: ModificationTime,
     },
     /// Never followed: the stand-in for everything the sync leaves alone.
     Symlink {
-        identity: LocalIdentity,
+        identity: LocalInode,
     },
 }
 
 impl MemoryNode {
-    fn identity(&self) -> LocalIdentity {
+    fn identity(&self) -> LocalInode {
         match self {
             Self::Folder { identity }
             | Self::File { identity, .. }
@@ -134,7 +131,7 @@ type Interference = Box<dyn FnOnce(&mut MemoryFs)>;
 
 /// The synced folder in memory.
 pub struct MemoryFs {
-    root: LocalIdentity,
+    root: LocalInode,
     marker: Option<RootMarker>,
     /// Parents before children (a path sorts before its extensions), every parent a folder.
     nodes: BTreeMap<Vec<NodeName>, MemoryNode>,
@@ -173,10 +170,7 @@ impl MemoryFs {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            root: LocalIdentity {
-                device: DEVICE,
-                inode: 1,
-            },
+            root: LocalInode(1),
             marker: Some(RootMarker("memory".to_owned())),
             nodes: BTreeMap::new(),
             temporaries: BTreeMap::new(),
@@ -196,17 +190,14 @@ impl MemoryFs {
     }
 
     #[must_use]
-    pub fn root_identity(&self) -> LocalIdentity {
+    pub fn root_identity(&self) -> LocalInode {
         self.root
     }
 
-    fn new_identity(&mut self) -> LocalIdentity {
+    fn new_identity(&mut self) -> LocalInode {
         let inode = self.next_inode;
         self.next_inode += 1;
-        LocalIdentity {
-            device: DEVICE,
-            inode,
-        }
+        LocalInode(inode)
     }
 
     #[expect(
@@ -335,7 +326,7 @@ impl MemoryFs {
     // -----------------------------------------------------------------------------------------
 
     /// `mkdir`: `None` if the name is taken or the parent missing.
-    pub fn create_folder(&mut self, path: &LocalPath) -> Option<LocalIdentity> {
+    pub fn create_folder(&mut self, path: &LocalPath) -> Option<LocalInode> {
         let key = path.components().to_vec();
         if is_reserved(path) || !self.parent_exists(&key) || self.nodes.contains_key(&key) {
             return None;
@@ -411,7 +402,7 @@ impl MemoryFs {
     }
 
     /// `ln -s`.
-    pub fn create_symlink(&mut self, path: &LocalPath) -> Option<LocalIdentity> {
+    pub fn create_symlink(&mut self, path: &LocalPath) -> Option<LocalInode> {
         let key = path.components().to_vec();
         if is_reserved(path) || !self.parent_exists(&key) || self.nodes.contains_key(&key) {
             return None;
@@ -456,7 +447,7 @@ impl MemoryFs {
     }
 
     #[must_use]
-    pub fn identity(&self, path: &LocalPath) -> Option<LocalIdentity> {
+    pub fn identity(&self, path: &LocalPath) -> Option<LocalInode> {
         self.nodes.get(path.components()).map(MemoryNode::identity)
     }
 
@@ -802,7 +793,7 @@ impl LocalFs for MemoryFs {
         }
     }
 
-    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalIdentity, CreateDirError> {
+    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalInode, CreateDirError> {
         match self.reachable(path) {
             Ok(()) => {}
             Err(ReachableError::Reserved) => return Err(CreateDirError::Reserved(path.clone())),

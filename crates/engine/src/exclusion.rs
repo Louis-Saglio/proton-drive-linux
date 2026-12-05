@@ -21,7 +21,7 @@ use std::fmt;
 
 use crate::delta::{Anchoring, DeletionProof, Delta, Pairing, pair};
 use crate::model::{
-    Completeness, LinkId, LocalEntryId, LocalEntryKind, LocalIdentity, LocalName, LocalObservation,
+    Completeness, LinkId, LocalEntryId, LocalEntryKind, LocalInode, LocalName, LocalObservation,
     LocalPath, NodeKind, NodeName, RemoteKind, RemoteName, RemoteObservation, SyncedId, SyncedNode,
     SyncedParent, SyncedTree,
 };
@@ -133,7 +133,7 @@ pub enum Excludable {
     Synced {
         link: LinkId,
         folder: LocalEntryId,
-        identity: LocalIdentity,
+        identity: LocalInode,
         rows: Vec<SyncedId>,
     },
     /// Only in Proton Drive (not downloaded yet): nothing to remove.
@@ -475,7 +475,7 @@ pub enum Removal {
     /// Still synced as it was: to the trash, then these rows forgotten.
     Trash {
         folder: LocalEntryId,
-        identity: LocalIdentity,
+        identity: LocalInode,
         path: LocalPath,
         rows: Vec<SyncedId>,
     },

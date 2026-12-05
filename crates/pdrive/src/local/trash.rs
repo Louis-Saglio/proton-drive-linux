@@ -31,6 +31,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
+use super::scan::{DeviceNumber, device_number};
+
 /// Bytes Linux allows in a name.
 const MAX_NAME_BYTES: usize = 255;
 
@@ -140,11 +142,11 @@ pub struct DeviceOfNearestError {
 
 /// The device of `path`, or of its nearest existing ancestor (a trash not created yet would be
 /// created there).
-fn device_of_nearest(path: &Path) -> Result<u64, DeviceOfNearestError> {
+fn device_of_nearest(path: &Path) -> Result<DeviceNumber, DeviceOfNearestError> {
     let mut candidate = path;
     loop {
         match std::fs::metadata(candidate) {
-            Ok(metadata) => return Ok(metadata.dev()),
+            Ok(metadata) => return Ok(device_number(metadata.dev())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match candidate.parent() {
                     Some(parent) => candidate = parent,
@@ -176,7 +178,10 @@ pub struct TopDirectoryError {
 
 /// The top directory of the file system holding `canonical_root` (`$topdir`): the highest
 /// ancestor still on `device` that is not itself a mount point's root below it.
-fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, TopDirectoryError> {
+fn top_directory(
+    canonical_root: &Path,
+    device: DeviceNumber,
+) -> Result<PathBuf, TopDirectoryError> {
     let examine = |path: &Path| {
         statx(
             CWD,
@@ -203,7 +208,11 @@ fn top_directory(canonical_root: &Path, device: u64) -> Result<PathBuf, TopDirec
             return Ok(top.to_path_buf());
         };
         let parent_stat = examine(parent)?;
-        if makedev(parent_stat.stx_dev_major, parent_stat.stx_dev_minor) != device {
+        if device_number(makedev(
+            parent_stat.stx_dev_major,
+            parent_stat.stx_dev_minor,
+        )) != device
+        {
             return Ok(top.to_path_buf());
         }
         top = parent;
@@ -250,7 +259,7 @@ impl XdgTrash {
     fn open_in(
         directory: &Path,
         base: &OwnedFd,
-        device: u64,
+        device: DeviceNumber,
         paths: InfoPaths,
     ) -> Result<Self, OpenInError> {
         let files = trash_folder(base, c"files").map_err(OpenInError::Files)?;
@@ -258,7 +267,7 @@ impl XdgTrash {
         for folder in [&files, &info] {
             let stat = statx(folder, c"", AtFlags::EMPTY_PATH, StatxFlags::TYPE)
                 .map_err(OpenInError::Examine)?;
-            if makedev(stat.stx_dev_major, stat.stx_dev_minor) != device {
+            if device_number(makedev(stat.stx_dev_major, stat.stx_dev_minor)) != device {
                 return Err(OpenInError::OtherFileSystem);
             }
         }
@@ -303,7 +312,7 @@ impl XdgTrash {
         clippy::expect_used,
         reason = "a decimal number written out holds no NUL byte"
     )]
-    fn open_top(top: &Path, device: u64) -> Result<Self, OpenTopError> {
+    fn open_top(top: &Path, device: DeviceNumber) -> Result<Self, OpenTopError> {
         let uid = rustix::process::getuid().as_raw();
         let top_folder = openat(
             CWD,
@@ -408,9 +417,9 @@ pub enum LocateTrashError {
 impl XdgTrash {
     /// The trash for the files of a synced folder at `canonical_root` (no link in it), on
     /// `device`, with `data_home` the user's `$XDG_DATA_HOME`.
-    pub fn locate(
+    pub(crate) fn locate(
         canonical_root: &Path,
-        device: u64,
+        device: DeviceNumber,
         data_home: &Path,
     ) -> Result<Self, LocateTrashError> {
         let home_trash = data_home.join("Trash");
@@ -554,8 +563,8 @@ mod tests {
         ConflictTime::new(2026, 11, 28, 9, 5, 3).unwrap()
     }
 
-    fn device(path: &Path) -> u64 {
-        std::fs::metadata(path).unwrap().dev()
+    fn device(path: &Path) -> DeviceNumber {
+        device_number(std::fs::metadata(path).unwrap().dev())
     }
 
     fn folder(path: &Path) -> OwnedFd {

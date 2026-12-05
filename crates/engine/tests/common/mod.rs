@@ -14,7 +14,7 @@ use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, Completeness, ConflictLabel, ConflictTime, ContentSignature, DeviceName,
     FileSize, HardLinks, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalExpectation,
-    LocalFile, LocalFileBinding, LocalFileState, LocalFolderBinding, LocalIdentity, LocalName,
+    LocalFile, LocalFileBinding, LocalFileState, LocalFolderBinding, LocalInode, LocalName,
     LocalObservation, ModificationTime, NodeName, Plan, RecordKind, RemoteBinding, RemoteFile,
     RemoteFolderRef, RemoteGone, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId,
     RowRef, Sha1Digest, Subject, SyncedFile, SyncedId, SyncedKind, SyncedNode, SyncedParent,
@@ -78,7 +78,7 @@ pub enum LocalKind {
 
 #[derive(Debug, Clone)]
 pub struct LocalNode {
-    pub identity: LocalIdentity,
+    pub identity: LocalInode,
     pub kind: LocalKind,
     /// A name that is not UTF-8 (its key in the map is a placeholder).
     pub not_utf8: bool,
@@ -141,11 +141,8 @@ impl World {
         self.counter
     }
 
-    fn identity(&mut self) -> LocalIdentity {
-        LocalIdentity {
-            device: 1,
-            inode: self.next(),
-        }
+    fn identity(&mut self) -> LocalInode {
+        LocalInode(self.next())
     }
 
     fn signature(&mut self, content: &str) -> ContentSignature {

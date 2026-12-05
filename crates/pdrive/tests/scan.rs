@@ -19,7 +19,7 @@ use pdrive_engine::guards::{
 };
 use pdrive_engine::{
     Completeness, ContentSignature, FileSize, HardLinks, HashRequest, LinkId, LocalEntry,
-    LocalEntryId, LocalEntryKind, LocalFileBinding, LocalFileState, LocalIdentity, LocalName,
+    LocalEntryId, LocalEntryKind, LocalFileBinding, LocalFileState, LocalInode, LocalName,
     LocalPath, ModificationTime, NodeName, RevisionId, Sha1Digest, SyncedFile, SyncedId,
     SyncedKind, SyncedNode, SyncedParent, SyncedTree, UnsupportedKind, VolumeId,
 };
@@ -82,12 +82,9 @@ fn paths(scan: &LocalScan) -> Vec<String> {
     paths
 }
 
-fn identity(path: &Path) -> LocalIdentity {
+fn identity(path: &Path) -> LocalInode {
     let metadata = std::fs::symlink_metadata(path).unwrap();
-    LocalIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    }
+    LocalInode(metadata.ino())
 }
 
 fn signature(path: &Path) -> ContentSignature {

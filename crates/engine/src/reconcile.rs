@@ -28,7 +28,7 @@ use crate::delta::{Anchoring, Delta, Pairing, UnknownCause, pair};
 use crate::exclusion::Exclusions;
 use crate::model::{
     Completeness, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalFileBinding,
-    LocalFileState, LocalFolderBinding, LocalIdentity, LocalName, LocalObservation, LocalPath,
+    LocalFileState, LocalFolderBinding, LocalInode, LocalName, LocalObservation, LocalPath,
     NameDefect, NodeKind, NodeName, RESERVED_ROOT_NAME, RemoteBinding, RemoteKind, RemoteName,
     RemoteNode, RemoteObservation, RevisionId, Sha1Digest, SyncedId, SyncedKind, SyncedNode,
     SyncedParent, SyncedTree, UnsupportedKind,
@@ -86,7 +86,7 @@ pub struct RowPlace {
 /// What a local node must still be, checked just before the action (ARCHITECTURE § 8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalExpectation {
-    Folder(LocalIdentity),
+    Folder(LocalInode),
     File(LocalFileState),
 }
 
@@ -110,7 +110,7 @@ pub enum Completion {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RecordKind {
     Folder {
-        local: LocalIdentity,
+        local: LocalInode,
     },
     File {
         local: LocalFileState,
@@ -223,7 +223,7 @@ pub enum Action {
     CreateRemoteFolder {
         row: RowRef,
         source: LocalPath,
-        identity: LocalIdentity,
+        identity: LocalInode,
         destination: RemotePlace,
         place: RowPlace,
         vacates: Vec<SyncedId>,

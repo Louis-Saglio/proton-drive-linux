@@ -29,7 +29,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use pdrive_engine::{
-    ConflictLabel, ConflictTime, LocalEntryKind, LocalExpectation, LocalFileState, LocalIdentity,
+    ConflictLabel, ConflictTime, LocalEntryKind, LocalExpectation, LocalFileState, LocalInode,
     LocalName, LocalObservation, LocalPath, NodeName, RESERVED_ROOT_NAME, Sha1Digest,
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -108,10 +108,10 @@ pub(crate) fn swapped_name(temporary: &str) -> Option<&str> {
 /// An entry below a folder about to be trashed, as the scan saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotEntry {
-    Folder(LocalIdentity),
+    Folder(LocalInode),
     File(LocalFileState),
     /// A link, a FIFO, a mount point…: never followed, its identity suffices.
-    Other(LocalIdentity),
+    Other(LocalInode),
 }
 
 /// What a folder held when it was scanned: the engine only carries the folder's identity, and
@@ -119,21 +119,21 @@ pub enum SnapshotEntry {
 /// an older observation (ticket 010).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderSnapshot {
-    identity: LocalIdentity,
+    identity: LocalInode,
     /// By path relative to the folder.
     entries: BTreeMap<Vec<NodeName>, SnapshotEntry>,
 }
 
 impl FolderSnapshot {
     pub(crate) fn new(
-        identity: LocalIdentity,
+        identity: LocalInode,
         entries: BTreeMap<Vec<NodeName>, SnapshotEntry>,
     ) -> Self {
         Self { identity, entries }
     }
 
     #[must_use]
-    pub fn identity(&self) -> LocalIdentity {
+    pub fn identity(&self) -> LocalInode {
         self.identity
     }
 
@@ -553,7 +553,7 @@ pub trait LocalFs {
     ) -> Result<(), RenameToConflictCopyError>;
 
     /// Creates a folder at a free name.
-    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalIdentity, CreateDirError>;
+    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalInode, CreateDirError>;
 
     /// Moves or renames a node, still as expected, to a free name.
     fn move_node(

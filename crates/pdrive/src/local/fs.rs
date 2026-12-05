@@ -13,8 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use pdrive_engine::{
-    ConflictLabel, ConflictTime, LocalExpectation, LocalFileState, LocalIdentity, LocalPath,
-    NodeKind, NodeName, RESERVED_ROOT_NAME, conflict_copy_name,
+    ConflictLabel, ConflictTime, LocalExpectation, LocalFileState, LocalInode, LocalPath, NodeKind,
+    NodeName, RESERVED_ROOT_NAME, conflict_copy_name,
 };
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fsync, mkdirat, openat,
@@ -23,7 +23,8 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use super::scan::{
-    self, Facts, HASH_BUFFER_BYTES, HashPolicy, Hashed, LocalScan, Mount, ScanError,
+    self, DeviceNumber, Facts, HASH_BUFFER_BYTES, HashPolicy, Hashed, LiveIdentity, LocalScan,
+    Mount, ScanError,
 };
 use super::trash::{LocateTrashError, PutError, XdgTrash};
 use super::{
@@ -100,7 +101,8 @@ pub struct DiskFs {
     /// Without links, for the trash's `Path=`.
     canonical_root: PathBuf,
     root: OwnedFd,
-    root_identity: LocalIdentity,
+    /// As read when opened: its device is what keeps every effect on the root's file system.
+    root_identity: LiveIdentity,
     temporaries: OwnedFd,
     data_home: PathBuf,
     /// Located at the first need: most cycles trash nothing.
@@ -199,7 +201,7 @@ struct LocatedError(#[from] LocateTrashError);
 fn located<'t>(
     slot: &'t mut Option<XdgTrash>,
     canonical_root: &Path,
-    device: u64,
+    device: DeviceNumber,
     data_home: &Path,
 ) -> Result<&'t XdgTrash, LocatedError> {
     let trash = match slot.take() {
@@ -265,16 +267,24 @@ enum Checked {
     Differs,
 }
 
-/// Pure: whether `facts` are what `expected` describes.
-fn matches_expectation(facts: &Facts, expected: &LocalExpectation) -> bool {
-    match expected {
-        LocalExpectation::Folder(identity) => {
-            facts.file_type == FileType::Directory && facts.identity == *identity
+/// Pure: whether `facts` are what `expected` describes, on the root's file system (whose device
+/// this run read: `root_device`). The expectation holds the inode only (ticket 028); the device
+/// keeps a mount point that has the same inode number in its own file system from passing.
+fn matches_expectation(
+    facts: &Facts,
+    expected: &LocalExpectation,
+    root_device: DeviceNumber,
+) -> bool {
+    let on_root_file_system = facts.identity.device == root_device && facts.mount == Mount::Inside;
+    on_root_file_system
+        && match expected {
+            LocalExpectation::Folder(identity) => {
+                facts.file_type == FileType::Directory && facts.identity.inode == *identity
+            }
+            LocalExpectation::File(state) => {
+                facts.file_type == FileType::RegularFile && facts.file_state() == Some(*state)
+            }
         }
-        LocalExpectation::File(state) => {
-            facts.file_type == FileType::RegularFile && facts.file_state() == Some(*state)
-        }
-    }
 }
 
 impl DiskFs {
@@ -354,9 +364,16 @@ impl DiskFs {
     }
 
     /// Whether `name` in `folder` is still what `expected` describes.
-    fn check(folder: &OwnedFd, name: &CStr, expected: &LocalExpectation) -> Result<Checked, Errno> {
+    fn check(
+        &self,
+        folder: &OwnedFd,
+        name: &CStr,
+        expected: &LocalExpectation,
+    ) -> Result<Checked, Errno> {
         match statx_facts(folder, name)? {
-            Some(facts) if matches_expectation(&facts, expected) => Ok(Checked::Holds),
+            Some(facts) if matches_expectation(&facts, expected, self.root_identity.device) => {
+                Ok(Checked::Holds)
+            }
             _ => Ok(Checked::Differs),
         }
     }
@@ -437,12 +454,12 @@ impl DiskFs {
                 FileType::Directory if same_file_system => {
                     let below = scan::open_folder(folder, &child.name).ok()?;
                     self.observe_folder(&below, &path, into)?;
-                    SnapshotEntry::Folder(facts.identity)
+                    SnapshotEntry::Folder(facts.identity.inode)
                 }
                 FileType::RegularFile if same_file_system => {
                     SnapshotEntry::File(facts.file_state()?)
                 }
-                _ => SnapshotEntry::Other(facts.identity),
+                _ => SnapshotEntry::Other(facts.identity.inode),
             };
             into.insert(path, entry);
         }
@@ -454,11 +471,17 @@ impl DiskFs {
         let Ok(folder) = scan::open_folder(parent, name) else {
             return false;
         };
-        let identity = scan::statx_of(&folder)
+        let still = scan::statx_of(&folder)
             .ok()
             .and_then(|stat| scan::facts(&stat))
-            .map(|facts| facts.identity);
-        if identity != Some(snapshot.identity()) {
+            .is_some_and(|facts| {
+                matches_expectation(
+                    &facts,
+                    &LocalExpectation::Folder(snapshot.identity()),
+                    self.root_identity.device,
+                )
+            });
+        if !still {
             return false;
         }
         let mut found = BTreeMap::new();
@@ -516,7 +539,10 @@ impl DiskFs {
         };
         let (from_folder, _, from_name) = self.open_parent(from).map_err(unreachable)?;
         let (to_folder, _, to_name) = self.open_parent(to).map_err(unreachable)?;
-        match Self::check(&from_folder, &from_name, expected).map_err(RenameFailure::Io)? {
+        match self
+            .check(&from_folder, &from_name, expected)
+            .map_err(RenameFailure::Io)?
+        {
             Checked::Holds => {}
             Checked::Differs => return Err(RenameFailure::SourceChanged),
         }
@@ -578,9 +604,13 @@ impl LocalFs for DiskFs {
         };
         // Checked on the descriptor that will be read: what is sent is the file that was checked.
         let opened = scan::statx_of(&descriptor).map_err(|error| io(error.into()))?;
-        let Some(opened) = scan::facts(&opened)
-            .filter(|facts| matches_expectation(facts, &LocalExpectation::File(*expected)))
-        else {
+        let Some(opened) = scan::facts(&opened).filter(|facts| {
+            matches_expectation(
+                facts,
+                &LocalExpectation::File(*expected),
+                self.root_identity.device,
+            )
+        }) else {
             return Err(OpenSourceError::SourceChanged(path.clone()));
         };
         Ok(DiskSource {
@@ -787,7 +817,11 @@ impl LocalFs for DiskFs {
         };
         let proved_unchanged = match (&previous, expected.sha1) {
             (Ok(Some(facts)), Some(recorded))
-                if matches_expectation(facts, &LocalExpectation::File(expected.state)) =>
+                if matches_expectation(
+                    facts,
+                    &LocalExpectation::File(expected.state),
+                    self.root_identity.device,
+                ) =>
             {
                 let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
                 matches!(
@@ -904,7 +938,7 @@ impl LocalFs for DiskFs {
             })
     }
 
-    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalIdentity, CreateDirError> {
+    fn create_dir(&mut self, path: &LocalPath) -> Result<LocalInode, CreateDirError> {
         let io = |source: std::io::Error| CreateDirError::Io {
             path: path.clone(),
             source,
@@ -925,7 +959,7 @@ impl LocalFs for DiskFs {
         let created = scan::open_folder(&folder, &name).map_err(|error| io(error.into()))?;
         let stat = scan::statx_of(&created).map_err(|error| io(error.into()))?;
         scan::facts(&stat)
-            .map(|facts| facts.identity)
+            .map(|facts| facts.identity.inode)
             .ok_or_else(|| io(std::io::Error::other("cannot examine the new folder")))
     }
 
@@ -967,7 +1001,7 @@ impl LocalFs for DiskFs {
                 })?;
         let holds = match expected {
             TrashExpectation::File(state) => matches!(
-                Self::check(&folder, &name, &LocalExpectation::File(*state)),
+                self.check(&folder, &name, &LocalExpectation::File(*state)),
                 Ok(Checked::Holds)
             ),
             TrashExpectation::Folder(snapshot) => self.folder_matches(&folder, &name, snapshot),
@@ -1073,6 +1107,50 @@ mod tests {
 
     use super::super::fail_on_this_thread;
     use super::*;
+
+    #[test]
+    fn an_expectation_holds_on_the_root_file_system_only() {
+        // The expectation names an inode (ticket 028); the same number on another file system,
+        // or at a mount point of the same one, is another node.
+        let instant = scan::Instant {
+            seconds: 1_700_000_000,
+            nanoseconds: 0,
+        };
+        let folder = |device, mount| Facts {
+            identity: LiveIdentity {
+                device: DeviceNumber(device),
+                inode: LocalInode(7),
+            },
+            file_type: FileType::Directory,
+            links: 2,
+            size: 0,
+            modified: instant,
+            changed: instant,
+            mount,
+        };
+        let expected = LocalExpectation::Folder(LocalInode(7));
+        let root = DeviceNumber(1);
+        assert!(matches_expectation(
+            &folder(1, Mount::Inside),
+            &expected,
+            root
+        ));
+        assert!(!matches_expectation(
+            &folder(2, Mount::Inside),
+            &expected,
+            root
+        ));
+        assert!(!matches_expectation(
+            &folder(1, Mount::Root),
+            &expected,
+            root
+        ));
+        assert!(!matches_expectation(
+            &folder(1, Mount::Inside),
+            &LocalExpectation::Folder(LocalInode(8)),
+            root
+        ));
+    }
 
     struct World {
         scratch: tempfile::TempDir,

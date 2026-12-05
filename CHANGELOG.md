@@ -28,6 +28,10 @@ What changes for pdrive users, version by version. Nothing has been released yet
 
 - Right after a download, `pdrive status` no longer says `Syncing` for a few seconds: the daemon's
   own writes no longer come back to it as changes (ticket 026).
+- After a reboot, sync no longer stops with "the local folder was replaced by another folder" when
+  the disk comes back under another device number (btrfs subvolumes, LVM, USB disks). The state
+  database changes format: an existing one is refused until `pdrive reset`, which moves it aside
+  (nothing is deleted) and keeps the settings (ticket 028).
 - A network loss during an upload, a download, a move or a move to the trash now gives `Offline`
   and sync resumes as soon as the network is back. Before, each remaining action went to `Error`
   and waited up to an hour before a new attempt (ticket 025).

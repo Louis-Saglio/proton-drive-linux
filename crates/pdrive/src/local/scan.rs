@@ -35,7 +35,7 @@ use pdrive_engine::guards::{LocalRootState, RootMarker};
 use pdrive_engine::{
     Completeness, ContentSignature, FileSize, HardLinks, HashRequest, InvalidLocalObservation,
     LocalEntry, LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState,
-    LocalIdentity, LocalName, LocalObservation, LocalPath, ModificationTime, NodeName,
+    LocalInode, LocalName, LocalObservation, LocalPath, ModificationTime, NodeName,
     RESERVED_ROOT_NAME, Sha1Digest, SyncedFile, SyncedKind, SyncedTree, UnknownReason,
     UnsupportedKind,
 };
@@ -80,10 +80,48 @@ pub(crate) enum Mount {
     Inside,
 }
 
+/// A device number (`st_dev`) as read during this run. Compared within the run only, to keep to
+/// the root's file system; never recorded: it is not stable across boots (ticket 028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeviceNumber(pub(crate) u64);
+
+/// Outside the unit tests, the device number the kernel reports.
+#[cfg(not(test))]
+pub(crate) fn device_number(raw: u64) -> DeviceNumber {
+    DeviceNumber(raw)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread: added to every device number read, as a reboot can renumber a file
+    /// system (ticket 028).
+    static DEVICE_SHIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn device_number(raw: u64) -> DeviceNumber {
+    DeviceNumber(raw.wrapping_add(DEVICE_SHIFT.with(std::cell::Cell::get)))
+}
+
+/// From now on, on this thread, every device number read is the kernel's plus `shift`.
+#[cfg(test)]
+pub(crate) fn shift_devices_on_this_thread(shift: u64) {
+    DEVICE_SHIFT.with(|current| current.set(shift));
+}
+
+/// A node as the kernel names it during this run: what the scan and the effects compare while
+/// they work (the same folder before and after its listing, a file not replaced while it was
+/// hashed, a node on the root's file system). Only its inode is recorded or handed to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LiveIdentity {
+    pub(crate) device: DeviceNumber,
+    pub(crate) inode: LocalInode,
+}
+
 /// What the scan learns about one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
-    pub(crate) identity: LocalIdentity,
+    pub(crate) identity: LiveIdentity,
     pub(crate) file_type: FileType,
     pub(crate) links: u32,
     pub(crate) size: u64,
@@ -98,7 +136,7 @@ impl Facts {
         ModificationTime::new(self.modified.seconds, self.modified.nanoseconds)
             .ok()
             .map(|modified| LocalFileState {
-                identity: self.identity,
+                identity: self.identity.inode,
                 signature: ContentSignature {
                     size: FileSize(self.size),
                     modified,
@@ -123,9 +161,9 @@ pub(crate) fn facts(stat: &Statx) -> Option<Facts> {
         Mount::Inside
     };
     Some(Facts {
-        identity: LocalIdentity {
-            device: makedev(stat.stx_dev_major, stat.stx_dev_minor),
-            inode: stat.stx_ino,
+        identity: LiveIdentity {
+            device: device_number(makedev(stat.stx_dev_major, stat.stx_dev_minor)),
+            inode: LocalInode(stat.stx_ino),
         },
         file_type: FileType::from_raw_mode(stat.stx_mode.into()),
         links: stat.stx_nlink,
@@ -160,7 +198,7 @@ enum Classified {
 
 /// Pure: the kind of an entry, given the root's device. `None` for a type the kernel did not
 /// tell.
-fn classify(facts: &Facts, root_device: u64) -> Option<Classified> {
+fn classify(facts: &Facts, root_device: DeviceNumber) -> Option<Classified> {
     if facts.identity.device != root_device || facts.mount == Mount::Root {
         return Some(Classified::Unsupported(UnsupportedKind::OtherFileSystem));
     }
@@ -191,7 +229,7 @@ pub(crate) struct Child {
 /// held all along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
-    identity: LocalIdentity,
+    identity: LiveIdentity,
     modified: Instant,
     changed: Instant,
 }
@@ -278,8 +316,8 @@ pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListF
 /// would only cost: the engine asks for what it is missing.
 #[derive(Debug, Clone, Default)]
 pub struct HashPolicy {
-    synced: HashSet<(LocalIdentity, ContentSignature)>,
-    synced_identities: HashSet<LocalIdentity>,
+    synced: HashSet<(LocalInode, ContentSignature)>,
+    synced_identities: HashSet<LocalInode>,
     requested: HashSet<LocalPath>,
 }
 
@@ -317,7 +355,7 @@ impl HashPolicy {
 
     pub(crate) fn wants(
         &self,
-        identity: LocalIdentity,
+        identity: LocalInode,
         signature: ContentSignature,
         path: impl FnOnce() -> Option<LocalPath>,
     ) -> bool {
@@ -412,7 +450,7 @@ pub struct HashFailure {
 pub struct LocalScan {
     /// The root that was scanned: the folder's identity and marker were read through the same
     /// descriptor as its content.
-    pub root: LocalIdentity,
+    pub root: LocalInode,
     pub marker: Option<RootMarker>,
     pub observation: LocalObservation,
     pub hash_failures: Vec<HashFailure>,
@@ -466,7 +504,7 @@ pub enum ScanError {
 struct PendingFolder {
     entry: LocalEntryId,
     name: CString,
-    identity: LocalIdentity,
+    identity: LiveIdentity,
     /// From the root, for the final check.
     relative: Vec<u8>,
     /// `None` below a name that is not UTF-8: no `LocalPath` reaches it.
@@ -527,8 +565,8 @@ enum EntriesOfError {
 fn entries_of(
     children: Vec<Child>,
     placement: &Placement<'_>,
-    root_device: u64,
-    seen: &mut HashSet<LocalIdentity>,
+    root_device: DeviceNumber,
+    seen: &mut HashSet<LocalInode>,
 ) -> Result<Listed, EntriesOfError> {
     let unreadable = |reason: &str| EntriesOfError::Unreadable(UnknownReason(reason.to_owned()));
     let mut listed = Listed {
@@ -587,20 +625,22 @@ fn entries_of(
             }
             Classified::Unsupported(kind) => LocalEntryKind::Unsupported(kind),
         };
+        // Everything but a mount point is on the root's file system, where the inode alone names
+        // a node; a mount point's inode is numbered by its own file system.
         let shared = matches!(
             kind,
             LocalEntryKind::File(LocalFile {
                 links: HardLinks::Multiple,
                 ..
-            })
+            }) | LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem)
         );
         if !shared {
-            met.push(child.facts.identity);
+            met.push(child.facts.identity.inode);
         }
         listed.entries.push(LocalEntry {
             parent: placement.parent,
             name,
-            identity: child.facts.identity,
+            identity: child.facts.identity.inode,
             kind,
         });
     }
@@ -668,7 +708,7 @@ fn read_marker(root: &OwnedFd) -> Result<Option<RootMarker>, ReadMarkerError> {
 
 /// The digests already computed, by file state: a walk done again does not read again a file
 /// that did not change.
-type DigestCache = HashMap<(LocalIdentity, u64, Instant, Instant), Sha1Digest>;
+type DigestCache = HashMap<(LiveIdentity, u64, Instant, Instant), Sha1Digest>;
 
 /// What one walk of the tree gave.
 enum Walk {
@@ -699,7 +739,7 @@ fn walk(
 ) -> Result<Walk, WalkError> {
     let moving = |relative: &[u8]| Walk::Moving(String::from_utf8_lossy(relative).into_owned());
     let root_device = root_facts.identity.device;
-    let mut seen = HashSet::from([root_facts.identity]);
+    let mut seen = HashSet::from([root_facts.identity.inode]);
     let mut entries: Vec<LocalEntry> = Vec::new();
     let mut hash_failures = Vec::new();
     // Every folder listed, with its state then, for the final check.
@@ -717,7 +757,7 @@ fn walk(
             else {
                 continue;
             };
-            if !policy.wants(facts.identity, file.signature, || {
+            if !policy.wants(facts.identity.inode, file.signature, || {
                 child_path(folder_path, entry_name).and_then(LocalPath::new)
             }) {
                 continue;
@@ -911,7 +951,7 @@ pub fn scan(root: &Path, policy: &HashPolicy) -> Result<LocalScan, ScanError> {
             } => match LocalObservation::new(entries) {
                 Ok(observation) => {
                     return Ok(LocalScan {
-                        root: root_facts.identity,
+                        root: root_facts.identity.inode,
                         marker,
                         observation,
                         hash_failures,
@@ -1030,7 +1070,7 @@ pub fn create_root_marker(root: &Path) -> Result<RootMarker, CreateRootMarkerErr
 /// What one component of a path is now, classified as the scan classifies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoundLocal {
-    Folder(LocalIdentity),
+    Folder(LocalInode),
     File {
         state: LocalFileState,
         links: HardLinks,
@@ -1040,11 +1080,11 @@ pub enum FoundLocal {
     Other,
 }
 
-/// A path as it is now on the disk: the root's identity, then each component from the root
+/// A path as it is now on the disk: the root's inode, then each component from the root
 /// down, up to the first one that is absent (not listed) or not a folder (listed, last).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundAlong {
-    pub root: LocalIdentity,
+    pub root: LocalInode,
     pub found: Vec<FoundLocal>,
 }
 
@@ -1095,7 +1135,7 @@ pub fn look_along(root: &Path, path: &LocalPath) -> Result<FoundAlong, LookAlong
                     found.push(FoundLocal::Other);
                     break;
                 }
-                found.push(FoundLocal::Folder(opened_facts.identity));
+                found.push(FoundLocal::Folder(opened_facts.identity.inode));
                 folder = opened;
             }
             Classified::File => {
@@ -1115,7 +1155,7 @@ pub fn look_along(root: &Path, path: &LocalPath) -> Result<FoundAlong, LookAlong
         }
     }
     Ok(FoundAlong {
-        root: root_facts.identity,
+        root: root_facts.identity.inode,
         found,
     })
 }
@@ -1130,9 +1170,10 @@ pub enum RootIdentityError {
     Untold,
 }
 
-/// The identity of the folder `root` (followed if it is a link, as the scan does), as the scan
-/// reports it: what `pdrive init` records for the root guard.
-pub fn root_identity(root: &Path) -> Result<LocalIdentity, RootIdentityError> {
+/// The inode of the folder `root` (followed if it is a link, as the scan does), as the scan
+/// reports it: what `pdrive init` records for the root guard (with the marker; its device is not
+/// recorded, being renumbered at will across boots, ticket 028).
+pub fn root_identity(root: &Path) -> Result<LocalInode, RootIdentityError> {
     let descriptor = openat(
         CWD,
         root,
@@ -1142,7 +1183,7 @@ pub fn root_identity(root: &Path) -> Result<LocalIdentity, RootIdentityError> {
     .map_err(|error| RootIdentityError::Open(error.into()))?;
     let stat = statx_of(&descriptor).map_err(|error| RootIdentityError::Examine(error.into()))?;
     facts(&stat)
-        .map(|facts| facts.identity)
+        .map(|facts| facts.identity.inode)
         .ok_or(RootIdentityError::Untold)
 }
 
@@ -1177,7 +1218,10 @@ mod tests {
             nanoseconds: 0,
         };
         Facts {
-            identity: LocalIdentity { device, inode },
+            identity: LiveIdentity {
+                device: DeviceNumber(device),
+                inode: LocalInode(inode),
+            },
             file_type,
             links,
             size: 0,
@@ -1190,6 +1234,7 @@ mod tests {
     #[test]
     fn every_kind_of_entry_is_classified_and_mounts_are_never_crossed() {
         let root = 42;
+        let classify = |facts: &Facts, root: u64| classify(facts, DeviceNumber(root));
         for (file_type, expected) in [
             (FileType::Directory, Classified::Folder),
             (FileType::RegularFile, Classified::File),
@@ -1258,12 +1303,14 @@ mod tests {
     fn an_inode_met_twice_means_something_moved_during_the_walk() {
         let file = |inode, links| facts_of(FileType::RegularFile, 1, inode, links);
         // Already met elsewhere in this walk.
-        let mut seen = HashSet::from([LocalIdentity {
-            device: 1,
-            inode: 5,
-        }]);
+        let mut seen = HashSet::from([LocalInode(5)]);
         assert!(matches!(
-            entries_of(vec![child(c"a", file(5, 1))], &at_root(), 1, &mut seen),
+            entries_of(
+                vec![child(c"a", file(5, 1))],
+                &at_root(),
+                DeviceNumber(1),
+                &mut seen
+            ),
             Err(EntriesOfError::Changed)
         ));
         // Twice in the same listing.
@@ -1271,7 +1318,7 @@ mod tests {
             entries_of(
                 vec![child(c"a", file(6, 1)), child(c"b", file(6, 1))],
                 &at_root(),
-                1,
+                DeviceNumber(1),
                 &mut seen
             ),
             Err(EntriesOfError::Changed)
@@ -1282,12 +1329,47 @@ mod tests {
         let listed = entries_of(
             vec![child(c"a", file(5, 2)), child(c"b", file(5, 2))],
             &at_root(),
-            1,
+            DeviceNumber(1),
             &mut seen,
         )
         .ok()
         .unwrap();
         assert_eq!(listed.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_mount_point_is_never_taken_for_an_inode_met_twice() {
+        // Its inode is numbered by its own file system: equal to a node's here by chance, it
+        // says nothing about a move (and the engine never pairs it).
+        let mut seen = HashSet::from([LocalInode(5)]);
+        let mounted = facts_of(FileType::Directory, 2, 5, 2);
+        let bind_mount = Facts {
+            mount: Mount::Root,
+            ..facts_of(FileType::Directory, 1, 6, 2)
+        };
+        let listed = entries_of(
+            vec![
+                child(c"mounted", mounted),
+                child(c"bound", bind_mount),
+                child(c"folder", facts_of(FileType::Directory, 1, 6, 2)),
+            ],
+            &at_root(),
+            DeviceNumber(1),
+            &mut seen,
+        )
+        .ok()
+        .unwrap();
+        let kinds: Vec<_> = listed.entries.iter().map(|entry| &entry.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                &LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem),
+                &LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem),
+                &LocalEntryKind::Folder(Completeness::Complete),
+            ]
+        );
+        assert_eq!(listed.folders.len(), 1);
+        assert_eq!(seen, HashSet::from([LocalInode(5), LocalInode(6)]));
     }
 
     #[test]
@@ -1297,7 +1379,7 @@ mod tests {
         let at_root = entries_of(
             vec![child(c".pdrive", folder(1)), child(c"a", folder(2))],
             &at_root(),
-            1,
+            DeviceNumber(1),
             &mut seen,
         )
         .ok()
@@ -1311,7 +1393,7 @@ mod tests {
                 path: None,
                 first_id: 1,
             },
-            1,
+            DeviceNumber(1),
             &mut seen,
         )
         .ok()

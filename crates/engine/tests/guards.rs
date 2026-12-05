@@ -10,12 +10,9 @@ use pdrive_engine::guards::{
     RemoteRootObservation, RemoteRootRecord, RemoteRootStatus, RootMarker, RootProblem,
     check_roots, hold_deletions,
 };
-use pdrive_engine::{ActionId, LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
+use pdrive_engine::{ActionId, LinkId, LocalInode, LocalObservation, SyncedTree, VolumeId};
 
-const ROOT_IDENTITY: LocalIdentity = LocalIdentity {
-    device: 1,
-    inode: 2,
-};
+const ROOT_IDENTITY: LocalInode = LocalInode(2);
 
 fn local_record() -> LocalRootRecord {
     LocalRootRecord {
@@ -103,10 +100,7 @@ fn a_replaced_local_root_stops_everything() {
     let world = synced_world();
     let (observation, _) = world.observation();
     let replaced = LocalRootState::Present {
-        identity: LocalIdentity {
-            device: 1,
-            inode: 99,
-        },
+        identity: LocalInode(99),
         marker: Some(RootMarker("marker".to_owned())),
     };
     assert_eq!(
@@ -149,6 +143,65 @@ fn a_missing_or_foreign_marker_stops_everything() {
             &world.synced_tree()
         ),
         Err(RootProblem::LocalMarkerDifferent)
+    );
+}
+
+/// Ticket 028: after a reboot, the root's file system may come back under another device number;
+/// the root is the same inode with the same marker, and nothing else is asked of it. Another
+/// inode, a missing or foreign marker, an emptied root are still refused.
+#[test]
+fn the_root_is_its_inode_and_its_marker_whatever_the_device() {
+    let world = synced_world();
+    let (observation, _) = world.observation();
+    let synced = world.synced_tree();
+    let after_reboot = LocalRootState::Present {
+        identity: LocalInode(ROOT_IDENTITY.0),
+        marker: Some(RootMarker("marker".to_owned())),
+    };
+    assert_eq!(
+        check(&after_reboot, &observation, &healthy_remote(), &synced),
+        Ok(())
+    );
+    let refused = [
+        (
+            LocalRootState::Present {
+                identity: LocalInode(ROOT_IDENTITY.0 + 1),
+                marker: Some(RootMarker("marker".to_owned())),
+            },
+            RootProblem::LocalRootReplaced,
+        ),
+        (
+            LocalRootState::Present {
+                identity: ROOT_IDENTITY,
+                marker: None,
+            },
+            RootProblem::LocalMarkerMissing,
+        ),
+        (
+            LocalRootState::Present {
+                identity: ROOT_IDENTITY,
+                marker: Some(RootMarker("another setup".to_owned())),
+            },
+            RootProblem::LocalMarkerDifferent,
+        ),
+    ];
+    for (state, problem) in refused {
+        assert_eq!(
+            check(&state, &observation, &healthy_remote(), &synced),
+            Err(problem)
+        );
+    }
+    let mut emptied = synced_world();
+    emptied.local_remove("a.txt");
+    let (empty, _) = emptied.observation();
+    assert_eq!(
+        check(
+            &after_reboot,
+            &empty,
+            &healthy_remote(),
+            &emptied.synced_tree()
+        ),
+        Err(RootProblem::LocalRootEmptied)
     );
 }
 

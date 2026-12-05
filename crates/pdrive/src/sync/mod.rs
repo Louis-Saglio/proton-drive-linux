@@ -2648,3 +2648,160 @@ pub fn recover<L: LocalFs>(
     verify.dedup();
     Ok(Recovery { verify })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use pdrive_engine::guards::{LocalRootRecord, RemoteRootRecord};
+    use pdrive_engine::{DeviceName, VolumeId};
+    use pdrive_proton::drive::DisplayPath;
+    use pdrive_proton::ids::ShareId;
+
+    use super::*;
+    use crate::local::fs::DiskFs;
+    use crate::local::scan::{create_root_marker, root_identity, shift_devices_on_this_thread};
+    use crate::remote::memory::{MEMORY_VOLUME, MemoryDrive, RemoteContent};
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&mut self) -> Now {
+            Now {
+                unix: UnixSeconds(1_800_000_000),
+                local: ConflictTime::new(2027, 1, 15, 8, 0, 0).unwrap(),
+            }
+        }
+
+        // The memory drive has no read delay: nothing is ever waited for.
+        fn wait_until(&mut self, _at: UnixSeconds) {}
+    }
+
+    /// One process on the real disk: open the database, recover, sync once. How the run ended,
+    /// the effects done and the problems reported.
+    fn run(
+        root: &Path,
+        home: &Path,
+        settings: &Settings,
+        remote: &mut MemoryDrive,
+    ) -> (Outcome, Vec<Effect>, Vec<Problem>) {
+        let mut db = StateDb::open(&home.join("state")).unwrap();
+        let mut local = DiskFs::open(root, &home.join("data")).unwrap();
+        let mut reports = Vec::new();
+        let mut sink = |report: Report| reports.push(report);
+        let recovery = recover(&mut db, &mut local, FixedClock.now(), &mut sink).unwrap();
+        let outcome = sync_once(
+            &mut db,
+            settings,
+            &mut local,
+            remote,
+            SyncOptions::once(DeletionAllowance::Confirmed),
+            &recovery,
+            &mut FixedClock,
+            &mut Uninterrupted,
+            &mut sink,
+        )
+        .unwrap();
+        let mut effects = Vec::new();
+        let mut problems = Vec::new();
+        for report in reports {
+            match report {
+                Report::Done(effect) => effects.push(effect),
+                Report::Problem(problem) => problems.push(problem),
+                Report::Pending(_) => {}
+            }
+        }
+        (outcome, effects, problems)
+    }
+
+    /// Ticket 028: a reboot can give the root's file system another device number (a btrfs
+    /// subvolume does). Nothing recorded holds it: after the reboot the root passes its guard,
+    /// every node pairs with its row by inode, and a rename is one remote move (no upload, no
+    /// deletion).
+    #[test]
+    fn a_reboot_that_renumbers_the_file_system_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("ProtonDrive");
+        std::fs::create_dir_all(root.join("docs/deep")).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("docs/b.txt"), b"b").unwrap();
+        std::fs::write(root.join("docs/deep/c.txt"), b"c").unwrap();
+        let marker = create_root_marker(&root).unwrap();
+        let mut remote = MemoryDrive::new();
+        let settings = Settings {
+            local_root: root.clone(),
+            local_root_record: LocalRootRecord {
+                identity: root_identity(&root).unwrap(),
+                marker,
+            },
+            remote_root: RemoteRootRecord {
+                volume: VolumeId(MEMORY_VOLUME.to_owned()),
+                link: remote.root().clone(),
+            },
+            share: ShareId::new("memory-share".to_owned()).unwrap(),
+            remote_display_path: DisplayPath::parse("/sync").unwrap(),
+            device: DeviceName::new("test-host".to_owned()).unwrap(),
+        };
+        {
+            let mut db = StateDb::open(&home.path().join("state")).unwrap();
+            let transaction = db.begin().unwrap();
+            transaction.save_settings(&settings).unwrap();
+            transaction.commit().unwrap();
+        }
+        let (outcome, effects, problems) = run(&root, home.path(), &settings, &mut remote);
+        assert_eq!(outcome, Outcome::UpToDate, "{effects:?} {problems:?}");
+        let uploads = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Uploaded(_)))
+            .count();
+        assert_eq!(uploads, 3, "{effects:?}");
+        let synced_tree = remote.tree();
+
+        // The reboot: the same disk, under another device number.
+        shift_devices_on_this_thread(1_000);
+        let (outcome, effects, problems) = run(&root, home.path(), &settings, &mut remote);
+        assert_eq!(outcome, Outcome::UpToDate);
+        assert_eq!(effects, [], "nothing changed: nothing is done");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(remote.tree(), synced_tree);
+
+        // A rename and a move after the reboot are still recognized by their inodes.
+        std::fs::rename(root.join("docs/b.txt"), root.join("docs/renamed.txt")).unwrap();
+        std::fs::rename(root.join("docs/deep"), root.join("moved")).unwrap();
+        let (outcome, effects, problems) = run(&root, home.path(), &settings, &mut remote);
+        assert_eq!(outcome, Outcome::UpToDate, "{effects:?} {problems:?}");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::MovedRemotely { .. })),
+            "{effects:?}"
+        );
+        let tree = remote.tree();
+        let at = |path: &[&str]| {
+            tree.get(&path.iter().map(ToString::to_string).collect::<Vec<_>>())
+                .cloned()
+        };
+        assert_eq!(
+            at(&["docs", "renamed.txt"]),
+            Some(RemoteContent::File(b"b".to_vec()))
+        );
+        assert_eq!(
+            at(&["moved", "c.txt"]),
+            Some(RemoteContent::File(b"c".to_vec()))
+        );
+        assert_eq!(at(&["docs", "b.txt"]), None);
+        assert_eq!(at(&["empty"]), Some(RemoteContent::Folder));
+        assert_eq!(tree.len(), synced_tree.len());
+        assert!(!home.path().join("data/Trash/files").exists());
+
+        // Another reboot later: nothing again.
+        shift_devices_on_this_thread(2_000);
+        let (outcome, effects, _) = run(&root, home.path(), &settings, &mut remote);
+        assert_eq!(outcome, Outcome::UpToDate);
+        assert_eq!(effects, []);
+        shift_devices_on_this_thread(0);
+    }
+}

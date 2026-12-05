@@ -30,10 +30,10 @@ use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootM
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth, mark};
 use pdrive_engine::{
     Completeness, ContentSignature, DeviceName, FileSize, InvalidRemoteObservation, LinkId,
-    LocalFileBinding, LocalFileState, LocalFolderBinding, LocalIdentity, LocalPath,
-    ModificationTime, NodeName, RemoteBinding, RemoteFile, RemoteGone, RemoteKind, RemoteName,
-    RemoteNode, RemoteObservation, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind,
-    SyncedNode, SyncedParent, SyncedTree, UnknownReason, VolumeId,
+    LocalFileBinding, LocalFileState, LocalFolderBinding, LocalInode, LocalPath, ModificationTime,
+    NodeName, RemoteBinding, RemoteFile, RemoteGone, RemoteKind, RemoteName, RemoteNode,
+    RemoteObservation, RevisionId, Sha1Digest, SyncedFile, SyncedId, SyncedKind, SyncedNode,
+    SyncedParent, SyncedTree, UnknownReason, VolumeId,
 };
 use pdrive_proton::drive::DisplayPath;
 use pdrive_proton::ids::{self, ShareId};
@@ -41,7 +41,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -50,11 +50,12 @@ const APPLICATION_ID: i64 = 0x7064_7276;
 pub const DATABASE_FILE: &str = "state.db";
 pub const LOCK_FILE: &str = "lock";
 
+// A local node is recorded by its inode alone, never its device (`st_dev`): a reboot can give
+// the same file system another device number (ticket 028).
 const SCHEMA: &str = "
 CREATE TABLE settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     local_root BLOB NOT NULL,
-    local_root_device INTEGER NOT NULL,
     local_root_inode INTEGER NOT NULL,
     root_marker TEXT NOT NULL,
     volume_id TEXT NOT NULL,
@@ -72,7 +73,6 @@ CREATE TABLE synced (
     name TEXT NOT NULL,
     link_id TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL CHECK (kind IN ('folder', 'file')),
-    local_device INTEGER,
     local_inode INTEGER,
     size INTEGER,
     mtime_seconds INTEGER,
@@ -82,21 +82,18 @@ CREATE TABLE synced (
     remote_binding TEXT NOT NULL CHECK (remote_binding IN ('bound', 'vacant')),
     CHECK (
         (kind = 'folder'
-            AND ((local_device IS NOT NULL AND local_inode IS NOT NULL)
-                OR (local_device IS NULL AND local_inode IS NULL))
             AND size IS NULL AND mtime_seconds IS NULL AND mtime_nanoseconds IS NULL
             AND sha1 IS NULL AND revision_id IS NULL)
         OR (kind = 'file' AND sha1 IS NOT NULL AND revision_id IS NOT NULL AND (
-            (local_device IS NOT NULL AND local_inode IS NOT NULL AND size IS NOT NULL
+            (local_inode IS NOT NULL AND size IS NOT NULL
                 AND mtime_seconds IS NOT NULL AND mtime_nanoseconds IS NOT NULL)
-            OR (local_device IS NULL AND local_inode IS NULL AND size IS NULL
+            OR (local_inode IS NULL AND size IS NULL
                 AND mtime_seconds IS NULL AND mtime_nanoseconds IS NULL)))
     )
 ) STRICT;
 -- Ids start at 1: 0 stands for the root. NULLs are distinct in a plain UNIQUE constraint.
 CREATE UNIQUE INDEX synced_place ON synced (coalesce(parent_id, 0), name);
-CREATE UNIQUE INDEX synced_folder_identity ON synced (local_device, local_inode)
-    WHERE kind = 'folder';
+CREATE UNIQUE INDEX synced_folder_identity ON synced (local_inode) WHERE kind = 'folder';
 
 CREATE TABLE remote_node (
     link_id TEXT PRIMARY KEY,
@@ -159,11 +156,9 @@ CREATE TABLE intent (
         'create_local_folder', 'create_remote_folder', 'move_local', 'move_remote',
         'trash_local', 'trash_remote', 'conflict_copy')),
     copy_path TEXT,
-    copy_device INTEGER,
     copy_inode INTEGER,
     sets_aside INTEGER,
     CHECK ((kind = 'conflict_copy') = (copy_path IS NOT NULL)
-        AND (copy_path IS NULL) = (copy_device IS NULL)
         AND (copy_path IS NULL) = (copy_inode IS NULL)
         AND (sets_aside IS NULL OR kind = 'conflict_copy'))
 ) STRICT;
@@ -750,7 +745,7 @@ impl StateTransaction<'_> {
 // Stored values
 // =============================================================================================
 
-// Device and inode numbers, sizes are `u64`; SQLite integers are `i64`. The bits are kept as
+// Inode numbers and sizes are `u64`; SQLite integers are `i64`. The bits are kept as
 // they are (an inode number above 2^63 comes back intact); SQL never compares them by order.
 
 fn stored_u64(value: u64) -> i64 {
@@ -901,14 +896,12 @@ impl StateTransaction<'_> {
     pub fn save_settings(&self, settings: &Settings) -> Result<(), SaveSettingsError> {
         self.transaction
             .execute(
-                "INSERT OR REPLACE INTO settings (id, local_root, local_root_device,
-                     local_root_inode, root_marker, volume_id, share_id, remote_root_link_id,
-                     remote_root_path, device_name)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR REPLACE INTO settings (id, local_root, local_root_inode, root_marker,
+                     volume_id, share_id, remote_root_link_id, remote_root_path, device_name)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     settings.local_root.as_os_str().as_bytes(),
-                    stored_u64(settings.local_root_record.identity.device),
-                    stored_u64(settings.local_root_record.identity.inode),
+                    stored_u64(settings.local_root_record.identity.0),
                     settings.local_root_record.marker.0,
                     settings.remote_root.volume.0,
                     settings.share.as_str(),
@@ -941,7 +934,6 @@ pub enum ReadSettingsError {
 /// One row of `settings`, as stored.
 struct StoredSettings {
     local_root: Vec<u8>,
-    device: i64,
     inode: i64,
     marker: String,
     volume: String,
@@ -967,21 +959,20 @@ impl StateDb {
 fn read_settings(connection: &Connection) -> Result<Option<Settings>, ReadSettingsError> {
     let stored = connection
         .query_row(
-            "SELECT local_root, local_root_device, local_root_inode, root_marker, volume_id,
-                     share_id, remote_root_link_id, remote_root_path, device_name
+            "SELECT local_root, local_root_inode, root_marker, volume_id, share_id,
+                     remote_root_link_id, remote_root_path, device_name
                  FROM settings WHERE id = 1",
             [],
             |row| {
                 Ok(StoredSettings {
                     local_root: row.get(0)?,
-                    device: row.get(1)?,
-                    inode: row.get(2)?,
-                    marker: row.get(3)?,
-                    volume: row.get(4)?,
-                    share: row.get(5)?,
-                    link: row.get(6)?,
-                    display_path: row.get(7)?,
-                    device_name: row.get(8)?,
+                    inode: row.get(1)?,
+                    marker: row.get(2)?,
+                    volume: row.get(3)?,
+                    share: row.get(4)?,
+                    link: row.get(5)?,
+                    display_path: row.get(6)?,
+                    device_name: row.get(7)?,
                 })
             },
         )
@@ -993,10 +984,7 @@ fn read_settings(connection: &Connection) -> Result<Option<Settings>, ReadSettin
     Ok(Some(Settings {
         local_root: PathBuf::from(std::ffi::OsString::from_vec(stored.local_root)),
         local_root_record: LocalRootRecord {
-            identity: LocalIdentity {
-                device: loaded_u64(stored.device),
-                inode: loaded_u64(stored.inode),
-            },
+            identity: LocalInode(loaded_u64(stored.inode)),
             marker: RootMarker(stored.marker),
         },
         remote_root: RemoteRootRecord {
@@ -1022,7 +1010,6 @@ const FILE: &str = "file";
 /// The columns of a `synced` row after `id`, `parent_id`, `name`, `link_id`.
 struct SyncedColumns {
     kind: &'static str,
-    device: Option<i64>,
     inode: Option<i64>,
     size: Option<i64>,
     mtime_seconds: Option<i64>,
@@ -1050,8 +1037,7 @@ fn synced_columns(kind: &SyncedKind) -> SyncedColumns {
             };
             SyncedColumns {
                 kind: FOLDER,
-                device: bound.map(|identity| stored_u64(identity.device)),
-                inode: bound.map(|identity| stored_u64(identity.inode)),
+                inode: bound.map(|identity| stored_u64(identity.0)),
                 size: None,
                 mtime_seconds: None,
                 mtime_nanoseconds: None,
@@ -1066,8 +1052,7 @@ fn synced_columns(kind: &SyncedKind) -> SyncedColumns {
             };
             SyncedColumns {
                 kind: FILE,
-                device: bound.map(|state| stored_u64(state.identity.device)),
-                inode: bound.map(|state| stored_u64(state.identity.inode)),
+                inode: bound.map(|state| stored_u64(state.identity.0)),
                 size: bound.map(|state| stored_u64(state.signature.size.0)),
                 mtime_seconds: bound.map(|state| state.signature.modified.seconds()),
                 mtime_nanoseconds: bound.map(|state| state.signature.modified.nanoseconds()),
@@ -1116,15 +1101,14 @@ impl StateTransaction<'_> {
         let columns = synced_columns(kind);
         self.transaction
             .execute(
-                "INSERT INTO synced (parent_id, name, link_id, kind, local_device, local_inode,
-                     size, mtime_seconds, mtime_nanoseconds, sha1, revision_id, remote_binding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'bound')",
+                "INSERT INTO synced (parent_id, name, link_id, kind, local_inode, size,
+                     mtime_seconds, mtime_nanoseconds, sha1, revision_id, remote_binding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'bound')",
                 params![
                     stored_parent(parent)?,
                     name.as_str(),
                     remote.0,
                     columns.kind,
-                    columns.device,
                     columns.inode,
                     columns.size,
                     columns.mtime_seconds,
@@ -1166,8 +1150,8 @@ impl StateTransaction<'_> {
             .transaction
             .execute(
                 "UPDATE synced SET parent_id = ?2, name = ?3, link_id = ?4, kind = ?5,
-                     local_device = ?6, local_inode = ?7, size = ?8, mtime_seconds = ?9,
-                     mtime_nanoseconds = ?10, sha1 = ?11, revision_id = ?12, remote_binding = ?13
+                     local_inode = ?6, size = ?7, mtime_seconds = ?8, mtime_nanoseconds = ?9,
+                     sha1 = ?10, revision_id = ?11, remote_binding = ?12
                  WHERE id = ?1",
                 params![
                     stored_synced_id(node.id)?,
@@ -1175,7 +1159,6 @@ impl StateTransaction<'_> {
                     node.name.as_str(),
                     node.remote.0,
                     columns.kind,
-                    columns.device,
                     columns.inode,
                     columns.size,
                     columns.mtime_seconds,
@@ -1256,8 +1239,8 @@ impl StateTransaction<'_> {
     pub fn mark_vacant(&self, id: SyncedId, side: VacantSide) -> Result<(), MarkVacantError> {
         let sql = match side {
             VacantSide::Local => {
-                "UPDATE synced SET local_device = NULL, local_inode = NULL, size = NULL,
-                     mtime_seconds = NULL, mtime_nanoseconds = NULL
+                "UPDATE synced SET local_inode = NULL, size = NULL, mtime_seconds = NULL,
+                     mtime_nanoseconds = NULL
                  WHERE id = ?1"
             }
             VacantSide::Remote => "UPDATE synced SET remote_binding = 'vacant' WHERE id = ?1",
@@ -1309,7 +1292,6 @@ struct StoredSynced {
     name: String,
     link: String,
     kind: String,
-    device: Option<i64>,
     inode: Option<i64>,
     size: Option<i64>,
     mtime_seconds: Option<i64>,
@@ -1325,41 +1307,32 @@ fn loaded_synced(
 ) -> Result<SyncedNode, InvalidSyncedRow> {
     let kind = match (
         stored.kind.as_str(),
-        stored.device,
         stored.inode,
         stored.sha1,
         stored.revision,
     ) {
-        (FOLDER, device, inode, None, None)
+        (FOLDER, inode, None, None)
             if stored.size.is_none()
                 && stored.mtime_seconds.is_none()
                 && stored.mtime_nanoseconds.is_none() =>
         {
             SyncedKind::Folder {
-                local: match (device, inode) {
-                    (Some(device), Some(inode)) => LocalFolderBinding::Bound(LocalIdentity {
-                        device: loaded_u64(device),
-                        inode: loaded_u64(inode),
-                    }),
-                    (None, None) => LocalFolderBinding::Vacant,
-                    _ => return Err(InvalidSyncedRow::Shape),
+                local: match inode {
+                    Some(inode) => LocalFolderBinding::Bound(LocalInode(loaded_u64(inode))),
+                    None => LocalFolderBinding::Vacant,
                 },
             }
         }
-        (FILE, device, inode, Some(sha1), Some(revision)) => {
+        (FILE, inode, Some(sha1), Some(revision)) => {
             let local = match (
-                device,
                 inode,
                 stored.size,
                 stored.mtime_seconds,
                 stored.mtime_nanoseconds,
             ) {
-                (Some(device), Some(inode), Some(size), Some(seconds), Some(nanoseconds)) => {
+                (Some(inode), Some(size), Some(seconds), Some(nanoseconds)) => {
                     LocalFileBinding::Bound(LocalFileState {
-                        identity: LocalIdentity {
-                            device: loaded_u64(device),
-                            inode: loaded_u64(inode),
-                        },
+                        identity: LocalInode(loaded_u64(inode)),
                         signature: ContentSignature {
                             size: FileSize(loaded_u64(size)),
                             modified: ModificationTime::new(seconds, nanoseconds)
@@ -1367,7 +1340,7 @@ fn loaded_synced(
                         },
                     })
                 }
-                (None, None, None, None, None) => LocalFileBinding::SetAside,
+                (None, None, None, None) => LocalFileBinding::SetAside,
                 _ => return Err(InvalidSyncedRow::Shape),
             };
             SyncedKind::File(SyncedFile {
@@ -1408,8 +1381,8 @@ impl StateDb {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, parent_id, name, link_id, kind, local_device, local_inode, size,
-                     mtime_seconds, mtime_nanoseconds, sha1, revision_id, remote_binding
+                "SELECT id, parent_id, name, link_id, kind, local_inode, size, mtime_seconds,
+                     mtime_nanoseconds, sha1, revision_id, remote_binding
                  FROM synced",
             )
             .map_err(LoadSyncedSharingError::Read)?;
@@ -1421,14 +1394,13 @@ impl StateDb {
                     name: row.get(2)?,
                     link: row.get(3)?,
                     kind: row.get(4)?,
-                    device: row.get(5)?,
-                    inode: row.get(6)?,
-                    size: row.get(7)?,
-                    mtime_seconds: row.get(8)?,
-                    mtime_nanoseconds: row.get(9)?,
-                    sha1: row.get(10)?,
-                    revision: row.get(11)?,
-                    remote_binding: row.get(12)?,
+                    inode: row.get(5)?,
+                    size: row.get(6)?,
+                    mtime_seconds: row.get(7)?,
+                    mtime_nanoseconds: row.get(8)?,
+                    sha1: row.get(9)?,
+                    revision: row.get(10)?,
+                    remote_binding: row.get(11)?,
                 })
             })
             .map_err(LoadSyncedSharingError::Read)?;
@@ -1476,7 +1448,7 @@ impl StateDb {
 /// inotify reports a path (ticket 026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedLocal {
-    Folder(LocalIdentity),
+    Folder(LocalInode),
     /// A folder pdrive is putting back ([`LocalFolderBinding::Vacant`]): whatever is on the disk
     /// there is news.
     VacantFolder,
@@ -1501,8 +1473,7 @@ impl StateDb {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, local_device, local_inode, size, mtime_seconds,
-                     mtime_nanoseconds
+                "SELECT id, kind, local_inode, size, mtime_seconds, mtime_nanoseconds
                  FROM synced WHERE coalesce(parent_id, 0) = ?1 AND name = ?2",
             )
             .map_err(RecordedAlongError::Read)?;
@@ -1512,7 +1483,6 @@ impl StateDb {
             type Row = (
                 i64,
                 String,
-                Option<i64>,
                 Option<i64>,
                 Option<i64>,
                 Option<i64>,
@@ -1527,18 +1497,14 @@ impl StateDb {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                        row.get(6)?,
                     ))
                 })
                 .optional()
                 .map_err(RecordedAlongError::Read)?;
-            let Some((id, kind, device, inode, size, seconds, nanoseconds)) = row else {
+            let Some((id, kind, inode, size, seconds, nanoseconds)) = row else {
                 break;
             };
-            let identity = device.zip(inode).map(|(device, inode)| LocalIdentity {
-                device: loaded_u64(device),
-                inode: loaded_u64(inode),
-            });
+            let identity = inode.map(|inode| LocalInode(loaded_u64(inode)));
             let local = match (kind.as_str(), identity) {
                 (FOLDER, Some(identity)) => RecordedLocal::Folder(identity),
                 (FOLDER, None) => RecordedLocal::VacantFolder,
@@ -2325,7 +2291,7 @@ impl StateTransaction<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictCopyIntent {
     pub copy: LocalPath,
-    pub identity: LocalIdentity,
+    pub identity: LocalInode,
     /// The synced file whose local place the rename vacates. Not a foreign key: the row may be
     /// gone at recovery, and ids are never reused.
     pub sets_aside: Option<SyncedId>,
@@ -2404,13 +2370,12 @@ impl StateTransaction<'_> {
             .transpose()?;
         self.transaction
             .execute(
-                "INSERT INTO intent (kind, copy_path, copy_device, copy_inode, sets_aside)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO intent (kind, copy_path, copy_inode, sets_aside)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     stored_intent_kind(&intent.kind),
                     copy.map(|copy| stored_path(&copy.copy)),
-                    copy.map(|copy| stored_u64(copy.identity.device)),
-                    copy.map(|copy| stored_u64(copy.identity.inode)),
+                    copy.map(|copy| stored_u64(copy.identity.0)),
                     sets_aside,
                 ],
             )
@@ -2533,17 +2498,13 @@ struct StoredIntent {
     id: i64,
     kind: String,
     copy_path: Option<String>,
-    copy_device: Option<i64>,
     copy_inode: Option<i64>,
     sets_aside: Option<i64>,
 }
 
 fn loaded_intent_kind(stored: StoredIntent) -> Result<IntentKind, InvalidIntentRow> {
     let simple = |kind| {
-        if stored.copy_path.is_none()
-            && stored.copy_device.is_none()
-            && stored.copy_inode.is_none()
-            && stored.sets_aside.is_none()
+        if stored.copy_path.is_none() && stored.copy_inode.is_none() && stored.sets_aside.is_none()
         {
             Ok(kind)
         } else {
@@ -2561,14 +2522,11 @@ fn loaded_intent_kind(stored: StoredIntent) -> Result<IntentKind, InvalidIntentR
         "move_remote" => simple(IntentKind::MoveRemote),
         "trash_local" => simple(IntentKind::TrashLocal),
         "trash_remote" => simple(IntentKind::TrashRemote),
-        "conflict_copy" => match (stored.copy_path, stored.copy_device, stored.copy_inode) {
-            (Some(path), Some(device), Some(inode)) => {
+        "conflict_copy" => match (stored.copy_path, stored.copy_inode) {
+            (Some(path), Some(inode)) => {
                 Ok(IntentKind::RenameLocalToConflictCopy(ConflictCopyIntent {
                     copy: loaded_path(path)?,
-                    identity: LocalIdentity {
-                        device: loaded_u64(device),
-                        inode: loaded_u64(inode),
-                    },
+                    identity: LocalInode(loaded_u64(inode)),
                     sets_aside: stored.sets_aside.map(loaded_synced_id).transpose()?,
                 }))
             }
@@ -2585,7 +2543,7 @@ impl StateDb {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, copy_path, copy_device, copy_inode, sets_aside
+                "SELECT id, kind, copy_path, copy_inode, sets_aside
                  FROM intent ORDER BY id",
             )
             .map_err(LoadIntentsError::Read)?;
@@ -2595,9 +2553,8 @@ impl StateDb {
                     id: row.get(0)?,
                     kind: row.get(1)?,
                     copy_path: row.get(2)?,
-                    copy_device: row.get(3)?,
-                    copy_inode: row.get(4)?,
-                    sets_aside: row.get(5)?,
+                    copy_inode: row.get(3)?,
+                    sets_aside: row.get(4)?,
                 })
             })
             .map_err(LoadIntentsError::Read)?;

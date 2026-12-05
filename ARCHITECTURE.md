@@ -728,13 +728,18 @@ Laid down in ticket 012 (`crates/pdrive/src/state.rs`):
   set aside), unique place (`coalesce(parent_id, 0), name`), unique link, unique identity among
   folders, existing parent (**deferred** foreign key: the rows of a folder moved to the trash are
   erased in any order, checked at `commit`). `AUTOINCREMENT`: a row identifier is never reused (an
-  intent that names a row erased in the meantime cannot designate another one). Device, inode and
-  sizes (`u64`) are stored bit for bit in signed integers.
+  intent that names a row erased in the meantime cannot designate another one). Inodes and sizes
+  (`u64`) are stored bit for bit in signed integers. **No device number (`st_dev`) is stored**
+  (ticket 028, § 6.2): it is not stable across boots.
 - Tables laid down: `settings`, `synced`, `remote_node`, `volume_state`, `intent` (+
   `intent_local`, `intent_remote`), `audit` in ticket 013, `retry` in ticket 014, `remote_dirty`
   and `folder_scan` in ticket 015 (`SCHEMA_VERSION` = 4), `exclusion` in ticket 019
   (`SCHEMA_VERSION` = 6, § 6.5); in ticket 027, `synced.remote_binding` (`bound`/`vacant`) and the
-  folder row without local identity (vacant folder, § 6.2) (`SCHEMA_VERSION` = 7).
+  folder row without local identity (vacant folder, § 6.2) (`SCHEMA_VERSION` = 7); in ticket
+  028, the device columns removed (`settings.local_root_device`, `synced.local_device`,
+  `intent.copy_device`): a local identity is the inode alone (`SCHEMA_VERSION` = 8). A database of
+  schema 7 is refused like any other version (`pdrive reset` moves it aside, never deletes it, and
+  carries its settings over: they are read without the device).
 - `remote_dirty` (ticket 015): `link_id`, `reason` (`verify` < `deleted` < `enumerated` <
   `created` < `updated`: two marks merge into the stronger one), `first_seen_at` (the 15 min
   patience counts from here), `not_before` (retry and backoff, which a new mark moves forward),
@@ -760,12 +765,12 @@ Laid down in ticket 012 (`crates/pdrive/src/state.rs`):
 
 | Table | Contents |
 | --- | --- |
-| `settings` | local root (path, `dev`, `ino`, identifier of the `.pdrive/root-id` marker), synced remote folder (`volume_id`, `share_id`, `root_link_id`, display path), host name. (This machine's `ClientUID` lives with the session, § 4.2: the diagnostic commands, which have no state database, need it too.) |
-| `synced` | **Last synced state**, one node per row: `id`, `parent_id`, `name` (bytes, valid UTF-8), `kind` (file/folder), local identity (`dev`, `ino`), `link_id` (unique), and for a file: `size`, local `mtime` (seconds and nanoseconds), `sha1` of the plaintext, remote `revision_id` — or, in place of the local identity and signature, the **"set aside"** state (`SetAside`, ticket 010): pdrive renamed the local version to a conflicted copy, the place is empty by its doing, it is never a deletion by the user (since ticket 027, also a file that a folder being restored will put back); a folder can likewise lose its local identity (**vacant folder**), and every row carries `remote_binding` (`bound`, or `vacant`: deleted remotely, pdrive puts it back there), § 6.2. Constraint `UNIQUE(parent_id, name)`, held after **each** action (§ 6.3, order). The local identity is unique among folders, and a folder shares its own with no file; two files can share it (the links of a multi-link file, synced by path, one row each: ticket 011) — no `UNIQUE` index on `(dev, ino)`. |
+| `settings` | local root (path, `ino` — not its `dev`, ticket 028 —, identifier of the `.pdrive/root-id` marker), synced remote folder (`volume_id`, `share_id`, `root_link_id`, display path), host name. (This machine's `ClientUID` lives with the session, § 4.2: the diagnostic commands, which have no state database, need it too.) |
+| `synced` | **Last synced state**, one node per row: `id`, `parent_id`, `name` (bytes, valid UTF-8), `kind` (file/folder), local identity (`ino` only, ticket 028), `link_id` (unique), and for a file: `size`, local `mtime` (seconds and nanoseconds), `sha1` of the plaintext, remote `revision_id` — or, in place of the local identity and signature, the **"set aside"** state (`SetAside`, ticket 010): pdrive renamed the local version to a conflicted copy, the place is empty by its doing, it is never a deletion by the user (since ticket 027, also a file that a folder being restored will put back); a folder can likewise lose its local identity (**vacant folder**), and every row carries `remote_binding` (`bound`, or `vacant`: deleted remotely, pdrive puts it back there), § 6.2. Constraint `UNIQUE(parent_id, name)`, held after **each** action (§ 6.3, order). The local identity is unique among folders, and a folder shares its own with no file; two files can share it (the links of a multi-link file, synced by path, one row each: ticket 011) — the `UNIQUE` index on `ino` covers folders only. |
 | `remote_node` | **Remote mirror** of the scope (note 10 § 10.2): `link_id`, `parent_link_id`, `kind`, `presence` (`active`; `pending`: under a folder that received a verdict, not yet re-read — neither present nor gone, the engine freezes it; or the verdict that took it out: `trashed`, `left_scope`, `confirmed_absent` — the engine's `RemoteGone` proof, kept as long as a `synced` row names the node), `name` (the decrypted name as is, even if inapplicable; `NULL` = undecryptable), for a folder `listing` (`complete`/`unknown` + reason; a folder that has just appeared is `unknown` until its children have been listed), for a file `revision_id`, `previous_revision_id`, `size`, `sha1` (absent without xattr), `seen_generation`. No path stored. The types (`MirrorNode`…) are the engine's (`remote_decision`). `state::remote_observation(racine, miroir)` turns it into the engine's observation (pure function). |
 | `volume_state` | event cursor (`NULL` before the bootstrap), mode (`Bootstrap`/`Steady`/`Resync`, the engine's `RemoteMode`; a stop is a state of the daemon, not of the mirror), generation, `renewed_at` (Unix time at which the last bootstrap or renewal set the cursor: floor of the re-reads, § 7.2; schema 5, ticket 017). |
 | `remote_dirty`, `folder_scan` | remote nodes to re-read by ID and folders to examine (note 10 § 10.2, ticket 015), written in the same transaction as what marked them (cursor included). |
-| `intent` | journal of the side effects in progress (§ 9): the kind of action (`upload`, …, `conflict_copy`), the local paths to rescan (`intent_local`, ordered) and the remote links to re-read (`intent_remote`, completed by `add_intent_link` as soon as a link is known, the draft of an upload); for a rename to a conflicted copy, the path of the copy, the expected identity and the row set aside (not a foreign key: the row may have disappeared at recovery). |
+| `intent` | journal of the side effects in progress (§ 9): the kind of action (`upload`, …, `conflict_copy`), the local paths to rescan (`intent_local`, ordered) and the remote links to re-read (`intent_remote`, completed by `add_intent_link` as soon as a link is known, the draft of an upload); for a rename to a conflicted copy, the path of the copy, the expected identity (its inode) and the row set aside (not a foreign key: the row may have disappeared at recovery). |
 | `exclusion` | excluded folders (selective sync, ticket 019): `link_id` (key: the exclusion follows the folder when another client moves it, and survives a move to the trash followed by a restore, same link), `path` (the path under which it was excluded, shown when the mirror no longer places it), `stage` (`removing_local`: recorded, local copy not yet in the trash, `synced` rows kept; `active`). `reset` keeps it (the user's choice). The audit cause `excluded` denotes a local copy moved to the trash by an exclusion. |
 | `retry` | failures per item: attempts, next due time, last error. |
 | `audit` | one row per destructive or conflict action: date, action, path, cause. Kept 90 days. |
@@ -814,8 +819,9 @@ yet what share was due to pdrive.
 - **Synced** (`synced`): what both sides had in common at the last successful synchronization of
   each node. It is the only source that makes it possible to tell "created here" from "deleted
   over there".
-- **Observed local**: the result of the scan (paths, `dev`/`ino`, type, size, `mtime_ns`, SHA-1
-  computed on demand), with a **completeness status** for each folder: `Complete`, or
+- **Observed local**: the result of the scan (paths, `ino`, type, size, `mtime_ns`, SHA-1
+  computed on demand; the scan reads `dev` too, but only to leave out what is on another file
+  system, § 6.2), with a **completeness status** for each folder: `Complete`, or
   `Unknown(reason)` if `read_dir`/`stat` failed. An `Unknown` subtree is frozen: nothing in it is
   deleted, nothing in it is inferred.
 - **Remote**: the `remote_node` mirror, kept up to date by events and by re-reads by ID. A node can
@@ -823,8 +829,8 @@ yet what share was due to pdrive.
 
 ### 6.2 Pairing and deltas (pure)
 
-On the local side, an observed node is paired with a `synced` row by its **identity (`dev`,
-`ino`)**: a rename or a move keeps the inode. Fallback: a file whose inode has disappeared and
+On the local side, an observed node is paired with a `synced` row by its **identity, the inode
+(`ino`)**: a rename or a move keeps the inode. Fallback: a file whose inode has disappeared and
 whose path is taken over by a new inode is treated as an **edit of the same node** (editor save:
 temporary file, then `rename`). Files with multiple links (`nlink > 1`): identity by path. On the
 remote side, pairing is by `link_id`.
@@ -903,6 +909,35 @@ Revised in ticket 027 (defects E1, E2, E5 of the ticket 025 review):
   what has disappeared) until it becomes readable again. The finer variant (keeping the proof as
   long as each unreadable folder has its mtime recorded) would require the folder mtimes in the
   scan and in `synced`: not done.
+
+Revised in ticket 028 (**the local identity is the inode alone**):
+
+- **Why.** `st_dev` is not stable across boots: a btrfs subvolume gets an anonymous device number
+  at mount time (seen on a real machine: the same subvolume came back under another number after
+  a reboot, its inodes unchanged); device-mapper/LVM minors, USB disks and NFS do the same. With
+  `(dev, ino)` recorded, the first reboot stopped everything on the root guard (`LocalRootReplaced`,
+  at every boot), and lifting the guard alone would have left no node paired with its row by
+  identity (conflict copies, re-uploads, deletions).
+- **Why the inode suffices.** Everything pdrive syncs is on the root's file system: the scan
+  classifies an entry whose live `dev` differs from the root's live `dev` (or a mount point's root,
+  `STATX_ATTR_MOUNT_ROOT`) as `OtherFileSystem`, never entered, never paired; the effects reach a
+  path only through folders of the root's file system. Among those nodes the inode is unique.
+- **What is recorded and compared across runs**: the engine's `LocalInode` (`model.rs`), in
+  `synced`, `settings` (the root) and the intent journal (the conflict copy's expected identity);
+  pairing, the hash policy, the actions' expectations (§ 8.1), `TrashExpectation` snapshots,
+  `daemon/echo.rs` and the exclusion's checks compare inodes.
+- **What is compared within one run only, with the device** (`scan::LiveIdentity`, never
+  recorded): the scan's "same folder before and after its listing" and final check, a file not
+  replaced while it is hashed (and the digest cache of one scan), the upload source re-examined on
+  its descriptor at the end of its reading (`DiskSource`), "on the root's file system" (the scan's
+  classification, `DiskFs::open_parent`, the snapshot of a folder to trash, `.pdrive/tmp/` at
+  opening), and each action's precondition: the node must have the expected inode **and** be on the
+  root's file system (`matches_expectation`), so that a mount point with the same inode number in
+  its own file system never passes. The trash's placement (home trash or `$topdir`) compares the
+  devices of the moment, as before.
+- An `OtherFileSystem` entry keeps the inode it has in its own file system; the engine does not
+  require it to be unique (`LocalObservation::new`), the scan does not count it as "an inode met
+  twice", and it is never paired (as before).
 
 ### 6.3 Reconciliation
 
@@ -1140,9 +1175,12 @@ reschedule, draft → reschedule, undecryptable → kept as is). Implemented in 
 
 ### 6.7 Guards (pure, tested as such)
 
-- **Root**: if the local root no longer exists, has changed `(dev, ino)`, no longer has its
+- **Root**: if the local root no longer exists, has changed inode, no longer has its
   `.pdrive/root-id` marker, or is empty while `synced` is not (mount point unmounted, folder
-  recreated) → stop, no action, state "intervention required". The same applies if the synced
+  recreated) → stop, no action, state "intervention required". The root's identity is its inode
+  plus the marker, never its device (ticket 028: `st_dev` is not stable across boots, § 6.2): the
+  marker catches a recreated folder and an unmounted mount point, the inode a copy restored at the
+  same path. The same applies if the synced
   remote folder changes ID or volume, is moved to the trash, or leaves "My files".
 - **Mass deletions**: if a cycle wants to move to the trash (on either side) more than 50 items or
   more than 10% of the synced items, nothing is deleted; the daemon goes into a waiting state
@@ -1178,8 +1216,8 @@ reschedule, draft → reschedule, undecryptable → kept as is). Implemented in 
 - Laid down in ticket 012 (`crates/pdrive/src/local/scan.rs`, `scan(root, HashPolicy)`): by
   descriptors (`openat(O_NOFOLLOW | O_DIRECTORY)` relative to the parent, `statx` without following
   links, `rustix`), never a followed link nor a crossed mount (other `dev`, or
-  `STATX_ATTR_MOUNT_ROOT` for a bind mount of the same filesystem). Each entry: type, `dev`/`ino`,
-  `nlink` (`> 1` → `HardLinks::Multiple`), size, `mtime` to the nanosecond; the `ctime` is used for
+  `STATX_ATTR_MOUNT_ROOT` for a bind mount of the same filesystem). Each entry: type, `dev`/`ino`
+  (the engine receives the `ino` only, ticket 028), `nlink` (`> 1` → `HardLinks::Multiple`), size, `mtime` to the nanosecond; the `ctime` is used for
   checks (not by the engine). **A snapshot or nothing**: a folder is kept only if it did not change
   while it was being read (identity, `mtime`, `ctime` identical before and after, no entry vanished
   between `getdents` and `statx`; re-read up to 3 times), and once the whole tree is read, **each
@@ -1787,7 +1825,7 @@ Set in ticket 014:
   already configured; remote folder resolved (a folder whose key opens); in an imported session
   (the only login before ticket 020) **only `/proton-drive-linux-tests` or a folder inside it**
   (otherwise usage, nothing created); local root created if absent (`create_dir_all`, an existing
-  root is merged), identity read by the same `statx` as the scan (`scan::root_identity`)
+  root is merged), inode read by the same `statx` as the scan (`scan::root_identity`)
   **before** the `.pdrive/root-id` mark (a failure to read leaves no mark, which would make the
   next `init` refuse), host name (`/proc/sys/kernel/hostname`, `/` and control characters
   replaced, ≤ 64 bytes, `linux` by default or if it is unreadable); `Settings` registered. Output:

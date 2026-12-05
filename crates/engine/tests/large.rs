@@ -12,9 +12,9 @@ use common::{digest, label};
 use pdrive_engine::{
     Action, Completeness, ContentSignature, Exclusions, FileSize, HardLinks, LinkId, LocalEntry,
     LocalEntryId, LocalEntryKind, LocalFile, LocalFileBinding, LocalFileState, LocalFolderBinding,
-    LocalIdentity, LocalName, LocalObservation, ModificationTime, NodeName, RemoteBinding,
-    RemoteFile, RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId, SyncedFile,
-    SyncedId, SyncedKind, SyncedNode, SyncedParent, SyncedTree, reconcile,
+    LocalInode, LocalName, LocalObservation, ModificationTime, NodeName, RemoteBinding, RemoteFile,
+    RemoteKind, RemoteName, RemoteNode, RemoteObservation, RevisionId, SyncedFile, SyncedId,
+    SyncedKind, SyncedNode, SyncedParent, SyncedTree, reconcile,
 };
 
 const FOLDERS: u64 = 100;
@@ -45,10 +45,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
         let folder_id = next;
         next += 1;
         let folder_link = LinkId(format!("F{folder}").into());
-        let folder_identity = LocalIdentity {
-            device: 1,
-            inode: folder_id,
-        };
+        let folder_identity = LocalInode(folder_id);
         synced.push(SyncedNode {
             id: SyncedId(folder_id),
             parent: SyncedParent::Root,
@@ -76,10 +73,7 @@ fn twenty_thousand_nodes_are_planned_quickly() {
             let id = next;
             next += 1;
             let content = format!("{folder}-{file}");
-            let identity = LocalIdentity {
-                device: 1,
-                inode: id,
-            };
+            let identity = LocalInode(id);
             let file_name = format!("file{file}.txt");
             let link = LinkId(format!("L{folder}-{file}").into());
             let revision = RevisionId(format!("R{folder}-{file}").into());

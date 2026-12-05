@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::model::{LinkId, LocalIdentity, LocalObservation, SyncedTree, VolumeId};
+use crate::model::{LinkId, LocalInode, LocalObservation, SyncedTree, VolumeId};
 use crate::reconcile::{Action, ActionId, Plan, PlannedAction};
 
 /// More deletions than this on one side in one cycle is a mass deletion.
@@ -26,7 +26,7 @@ pub struct RootMarker(pub String);
 /// The local root as recorded at `pdrive init`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRootRecord {
-    pub identity: LocalIdentity,
+    pub identity: LocalInode,
     pub marker: RootMarker,
 }
 
@@ -35,7 +35,7 @@ pub struct LocalRootRecord {
 pub enum LocalRootState {
     Missing,
     Present {
-        identity: LocalIdentity,
+        identity: LocalInode,
         marker: Option<RootMarker>,
     },
 }

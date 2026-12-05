@@ -11,7 +11,7 @@
 //! set aside without this look at the disk, made after its event was read, so an edit made right
 //! after a download (before or after its own event) still differs from what the run recorded.
 
-use pdrive_engine::{HardLinks, LocalFileBinding, LocalIdentity};
+use pdrive_engine::{HardLinks, LocalFileBinding, LocalInode};
 
 use crate::local::scan::{FoundAlong, FoundLocal};
 use crate::state::RecordedLocal;
@@ -26,10 +26,11 @@ pub enum Seen {
 }
 
 /// Pure: compares what the synced state records along a path with what the disk has along it.
-/// `root` is the identity recorded for the local folder (another folder at its path is a
-/// change, which the run's root guard handles).
+/// `root` is the inode recorded for the local folder (another folder at its path is a change,
+/// which the run's root guard handles). Inodes only, as recorded (ticket 028): `look_along`
+/// already reports what is on another file system as [`FoundLocal::Other`].
 #[must_use]
-pub fn seen(root: LocalIdentity, recorded: &[RecordedLocal], along: &FoundAlong) -> Seen {
+pub fn seen(root: LocalInode, recorded: &[RecordedLocal], along: &FoundAlong) -> Seen {
     if along.root != root {
         return Seen::Changed;
     }
@@ -61,13 +62,10 @@ mod tests {
     use super::*;
     use pdrive_engine::{ContentSignature, FileSize, LocalFileState, ModificationTime};
 
-    const ROOT: LocalIdentity = LocalIdentity {
-        device: 7,
-        inode: 1,
-    };
+    const ROOT: LocalInode = LocalInode(1);
 
-    fn folder(inode: u64) -> LocalIdentity {
-        LocalIdentity { device: 7, inode }
+    fn folder(inode: u64) -> LocalInode {
+        LocalInode(inode)
     }
 
     fn file(inode: u64, size: u64, nanoseconds: u32) -> LocalFileState {

@@ -133,12 +133,16 @@ impl fmt::Debug for LocalPath {
     }
 }
 
-/// What identifies a local file or folder across renames and moves: its `(st_dev, st_ino)`.
+/// What identifies a local file or folder across renames, moves and runs: its inode number
+/// (`st_ino`). Everything pdrive syncs is on the root's file system (the observer leaves every
+/// other one out), where the inode alone tells nodes apart.
+///
+/// The device number (`st_dev`) is not part of it (ticket 028): it is not stable across boots
+/// (a btrfs subvolume, a device-mapper volume, a USB disk can come back under another number), and
+/// an identity that held it would make the root and every synced node look replaced after a
+/// reboot. The observer still compares devices within a run, to keep to the root's file system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct LocalIdentity {
-    pub device: u64,
-    pub inode: u64,
-}
+pub struct LocalInode(pub u64);
 
 /// The key of a row of the `synced` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -232,7 +236,7 @@ pub struct ContentSignature {
 /// § 8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalFileState {
-    pub identity: LocalIdentity,
+    pub identity: LocalInode,
     pub signature: ContentSignature,
 }
 
@@ -267,7 +271,7 @@ pub enum LocalFileBinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalFolderBinding {
     /// The local folder that was synced.
-    Bound(LocalIdentity),
+    Bound(LocalInode),
     /// Deleted locally, and being put back by pdrive (the remote side moved it, or it was in
     /// such a folder): its absence is pdrive's doing, never a deletion (ticket 027). Only a
     /// folder in this state is recognized by its place alone, as the one pdrive created there.
@@ -320,7 +324,7 @@ impl SyncedNode {
     }
 
     #[must_use]
-    pub fn local_identity(&self) -> Option<LocalIdentity> {
+    pub fn local_identity(&self) -> Option<LocalInode> {
         match &self.kind {
             SyncedKind::Folder {
                 local: LocalFolderBinding::Bound(identity),
@@ -572,7 +576,9 @@ pub struct LocalEntry {
     /// `None`: directly under the local root.
     pub parent: Option<LocalEntryId>,
     pub name: LocalName,
-    pub identity: LocalIdentity,
+    /// For an entry of [`UnsupportedKind::OtherFileSystem`], an inode of that other file
+    /// system: it names nothing among the synced nodes, and is never paired nor compared.
+    pub identity: LocalInode,
     pub kind: LocalEntryKind,
 }
 
@@ -624,7 +630,7 @@ impl std::error::Error for InvalidLocalObservation {}
 impl LocalObservation {
     pub fn new(entries: Vec<LocalEntry>) -> Result<Self, InvalidLocalObservation> {
         let mut names = HashSet::new();
-        let mut identities: HashMap<LocalIdentity, HardLinks> = HashMap::new();
+        let mut identities: HashMap<LocalInode, HardLinks> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             let id = LocalEntryId(index);
             if let Some(parent) = entry.parent {
@@ -647,8 +653,11 @@ impl LocalObservation {
                 }
             }
             // The links of one hard-linked file, and only they, share an inode: a folder or a
-            // singly linked file with the inode of another entry is no snapshot of a disk.
+            // singly linked file with the inode of another entry is no snapshot of a disk. A
+            // mount point's inode is numbered by its own file system, and may equal anything's
+            // here.
             let links = match &entry.kind {
+                LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem) => continue,
                 LocalEntryKind::File(file) => file.links,
                 LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_) => HardLinks::Single,
             };
@@ -836,10 +845,7 @@ mod tests {
         LocalEntry {
             parent: None,
             name: LocalName::Valid(NodeName::new(name.to_owned()).unwrap()),
-            identity: LocalIdentity {
-                device: 1,
-                inode: 7,
-            },
+            identity: LocalInode(7),
             kind,
         }
     }
@@ -877,6 +883,26 @@ mod tests {
                     LocalObservation::new(vec![entry("a", earlier), entry("b", later)]).err(),
                     Some(InvalidLocalObservation::DuplicateIdentity(LocalEntryId(1))),
                     "{first:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mount_point_may_have_the_inode_of_an_entry_of_the_root_file_system() {
+        // Its inode is numbered by its own file system (ticket 028: the identity holds no
+        // device to tell the two apart, and needs none).
+        let mount = || LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem);
+        for other in [
+            LocalEntryKind::Folder(Completeness::Complete),
+            file(HardLinks::Single),
+            file(HardLinks::Multiple),
+            mount(),
+        ] {
+            for (earlier, later) in [(mount(), other.clone()), (other.clone(), mount())] {
+                assert!(
+                    LocalObservation::new(vec![entry("a", earlier), entry("b", later)]).is_ok(),
+                    "{other:?}"
                 );
             }
         }

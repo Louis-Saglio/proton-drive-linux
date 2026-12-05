@@ -22,7 +22,7 @@ use pdrive::local::{
 };
 use pdrive_engine::{
     ConflictLabel, ConflictTime, DeviceName, LocalEntryKind, LocalExpectation, LocalFileState,
-    LocalIdentity, LocalName, LocalPath, NodeName, Sha1Digest,
+    LocalInode, LocalName, LocalPath, NodeName, Sha1Digest,
 };
 
 fn path(text: &str) -> LocalPath {
@@ -366,7 +366,7 @@ impl World for Memory {
 }
 
 /// Scans and returns, by path, each entry's identity and, for a file, its state.
-fn observed<W: World>(world: &mut W) -> BTreeMap<String, (LocalIdentity, Option<LocalFileState>)> {
+fn observed<W: World>(world: &mut W) -> BTreeMap<String, (LocalInode, Option<LocalFileState>)> {
     let scan = world.fs().scan(&HashPolicy::default()).unwrap();
     let entries = scan.observation.entries();
     let mut paths: Vec<String> = Vec::new();
@@ -397,7 +397,7 @@ fn file_state<W: World>(world: &mut W, text: &str) -> LocalFileState {
     observed(world)[text].1.unwrap()
 }
 
-fn folder_identity<W: World>(world: &mut W, text: &str) -> LocalIdentity {
+fn folder_identity<W: World>(world: &mut W, text: &str) -> LocalInode {
     observed(world)[text].0
 }
 
@@ -763,10 +763,7 @@ fn an_edit_inside_a_folder_since_the_scan_keeps_it_out_of_the_trash<W: World>(wo
     ));
     // Wrong identity: another folder of the same name.
     let other = TrashExpectation::for_action(
-        &LocalExpectation::Folder(LocalIdentity {
-            device: identity.device,
-            inode: identity.inode + 1000,
-        }),
+        &LocalExpectation::Folder(LocalInode(identity.0 + 1000)),
         &path("f"),
         &scan.observation,
     );
@@ -811,10 +808,7 @@ fn moves_check_the_identity_and_never_replace<W: World>(world: &mut W) {
     let refused = world.fs().move_node(
         &path("e"),
         &path("f"),
-        &LocalExpectation::Folder(LocalIdentity {
-            device: d.device,
-            inode: d.inode + 1000,
-        }),
+        &LocalExpectation::Folder(LocalInode(d.0 + 1000)),
     );
     assert!(
         matches!(refused, Err(MoveError::SourceChanged(_))),
