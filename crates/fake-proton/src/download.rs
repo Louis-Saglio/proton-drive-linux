@@ -1,5 +1,6 @@
-//! Reading content from the fake: the revision listing with its blocks (note 03 § 10.1), the
-//! block storage (§ 10.2) and the public keys of other users (`core/v4/keys/all`).
+//! Reading content from the fake: the revision listing with its blocks
+//! (docs/protocol/06-upload-download.md § Revision and blocks (E13)), the block storage (§ Block
+//! (E14) of the same file) and the public keys of other users (`core/v4/keys/all`).
 //!
 //! Rule sources as in `lib.rs`: `[V]` official code, `[R]` reported, `[O]` observed by pdrive's
 //! real-account tests, `[S]` assumed, and then stricter than the real server is known to be.
@@ -174,7 +175,7 @@ pub(crate) fn revision(
                 "Hash": block.hash,
                 "BareURL": format!("{base_url}{STORAGE_PATH}"),
                 "Token": token,
-                // [V] deprecated, still sent (`driveTypes.ts:7040-7052`); [O] ticket 009: strings
+                // [V] deprecated, still sent (`driveTypes.ts:7040-7052`); [O] strings
                 // on our own uploads (the `EncSignature` and signer sent, and a full URL).
                 "EncSignature": block.enc_signature,
                 "SignatureEmail": block.enc_signature.as_ref().and(signature_email.clone()),
@@ -182,7 +183,7 @@ pub(crate) fn revision(
             })
         })
         .collect();
-    // [O] ticket 009: a draft revision is read with its uploader's `ClientUID` and empty signer
+    // [O] a draft revision is read with its uploader's `ClientUID` and empty signer
     // fields; a committed one with `ClientUID` null.
     let signer = if state == 0 {
         Some(String::new())
@@ -200,7 +201,7 @@ pub(crate) fn revision(
             "State": state,
             "ManifestSignature": manifest_signature,
             "SignatureEmail": signer,
-            // [O] ticket 009: the deprecated fields are still sent.
+            // [O] the deprecated fields are still sent.
             "SignatureAddress": signer,
             "Thumbnail": 0,
             "ThumbnailHash": null,
@@ -223,7 +224,7 @@ pub(crate) fn revision(
 }
 
 /// [V] `GET drive/v2/volumes/{v}/files/{l}/revisions` (`ListRevisionsResponseDto`,
-/// `driveTypes.ts:5122-5176`): the file's revisions, without blocks. [O] ticket 009: the open
+/// `driveTypes.ts:5122-5176`): the file's revisions, without blocks. [O] the open
 /// draft is listed, with its uploader's `ClientUID` (the JS SDK filters drafts out,
 /// `nodes/apiService.ts:600-610`). [S] Order: obsolete ones oldest first, the active one, the
 /// draft (pdrive does not depend on it). [S] The size is that of the revision's encrypted blocks.
@@ -257,7 +258,7 @@ pub(crate) fn revisions(drive: &FakeDrive, link_id: &str) -> Reply {
                 "ThumbnailSize": 0,
                 "Thumbnails": [],
                 "ChecksumVerified": false,
-                // [O] ticket 009: null once committed, even for ours.
+                // [O] null once committed, even for ours.
                 "ClientUID": null,
                 "IsImported": false,
                 "ThirdParty": false,

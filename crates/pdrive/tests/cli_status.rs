@@ -1,9 +1,8 @@
-//! `pdrive status`, `filestatus`, `pause`, `resume`, `reset`, `start`, `stop` end to end (ticket
-//! 018), and `exclude` (ticket 019): the real binary as daemon and as command line, the fake
-//! Proton server, a temporary home with its own `XDG_RUNTIME_DIR` (the control socket), the
-//! daemon's delays shortened.
+//! `pdrive status`, `filestatus`, `pause`, `resume`, `reset`, `start`, `stop` and `exclude` end
+//! to end: the real binary as daemon and as command line, the fake Proton server, a temporary
+//! home with its own `XDG_RUNTIME_DIR` (the control socket), the daemon's delays shortened.
 //!
-//! What another user's process sees cannot be tested without a second account on the machine:
+//! What another user's process sees cannot be tested without a second user account:
 //! the decision is a pure function tested in `ipc.rs` (`only_the_same_user_is_answered`), the
 //! socket's folder is checked here to be the user's only (0700), and `SO_PEERCRED` is checked to
 //! accept the same user.
@@ -923,7 +922,7 @@ impl Drop for Reaper {
 }
 
 #[test]
-fn start_and_stop_drive_the_unit_and_answer_like_dropbox() {
+fn start_and_stop_drive_the_unit_and_report_the_result() {
     let world = World::new();
     let script = world.home.path().join("fake-systemctl");
     std::fs::write(&script, FAKE_SYSTEMCTL).unwrap();

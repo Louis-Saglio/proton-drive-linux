@@ -1,7 +1,7 @@
 //! Test-account factory: user keys, address keys, tokens and signatures, made directly with
-//! `proton_rpgp` the way the web client makes them (`refs/WebClients/packages/shared/lib/keys/
-//! addressKeys.ts`), and never with pdrive's own `crypto` module, so that the two
-//! implementations check each other.
+//! `proton_rpgp` the way the web client makes them
+//! (<https://github.com/ProtonMail/WebClients/blob/2fe725ce51d4befbca9acf8806172f8197d753c8/packages/shared/lib/keys/addressKeys.ts>),
+//! and never with pdrive's own `crypto` module, so that the two implementations check each other.
 
 use std::hash::{BuildHasher, RandomState};
 use std::string::FromUtf8Error;

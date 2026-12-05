@@ -1,5 +1,5 @@
 //! The machine's local time, for the names of conflict copies and the `DeletionDate=` of the XDG
-//! trash (decision of ticket 014, inherited from tickets 010 and 013): read from the zone file
+//! trash: read from the zone file
 //! the system uses, `/etc/localtime` (`TZif`, RFC 8536), without a date library. Its transitions
 //! give the offset up to the last one; after it, the POSIX TZ rule of its footer
 //! (`CET-1CEST,M3.5.0,M10.5.0/3`). A zone that cannot be read or understood falls back to UTC:

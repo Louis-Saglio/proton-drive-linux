@@ -1,5 +1,5 @@
 //! Nothing in pdrive's production code deletes nor truncates a file outside `.pdrive/tmp/`
-//! (ticket 013): every call that could is found by reading the sources, and each one must sit in
+//! every call that could is found by reading the sources, and each one must sit in
 //! one of the functions below, which only reach pdrive's own files.
 
 #![cfg(test)]
@@ -35,7 +35,7 @@ const ALLOWED: [(&str, &str, &str); 4] = [
     ),
     // The part file of `pdrive get`, created with `O_EXCL` by the same process.
     ("local/mod.rs", "remove_part", "std::fs::remove_file(path)"),
-    // The daemon's control socket, only if it is a socket (ticket 018), in
+    // The daemon's control socket, only if it is a socket, in
     // `$XDG_RUNTIME_DIR/pdrive/`.
     ("ipc.rs", "remove_socket", "std::fs::remove_file(path)"),
 ];

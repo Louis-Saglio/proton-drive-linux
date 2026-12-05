@@ -1,4 +1,4 @@
-//! Safety guards (ARCHITECTURE § 6.7).
+//! Safety guards (`DEVELOPER_GUIDE` § Guards).
 
 #![cfg(test)]
 
@@ -146,7 +146,7 @@ fn a_missing_or_foreign_marker_stops_everything() {
     );
 }
 
-/// Ticket 028: after a reboot, the root's file system may come back under another device number;
+/// After a reboot, the root's file system may come back under another device number;
 /// the root is the same inode with the same marker, and nothing else is asked of it. Another
 /// inode, a missing or foreign marker, an emptied root are still refused.
 #[test]
@@ -205,7 +205,7 @@ fn the_root_is_its_inode_and_its_marker_whatever_the_device() {
     );
 }
 
-/// Note 12 B54: an empty folder where a mount point was.
+/// The community client's bug B54: an empty folder where a mount point was.
 #[test]
 fn an_emptied_local_root_stops_everything() {
     let mut world = synced_world();
@@ -424,7 +424,7 @@ fn what_needs_a_held_deletion_is_held_too() {
     );
 }
 
-/// Ticket 027 (review E3): a node to trash that sits where another must go is parked under a
+/// A node to trash that sits where another must go is parked under a
 /// hidden name first; while its trash waits, so does the parking, or the user's folder would
 /// stay hidden under `.pdrive-swap-…` for as long as the deletion waits.
 #[test]

@@ -1,4 +1,4 @@
-//! The requests of `pdrive exclude add|remove|list` (ticket 019), carried out by the daemon's
+//! The requests of `pdrive exclude add|remove|list`, carried out by the daemon's
 //! control thread between two runs or, when no daemon runs, by the command itself: the paths as
 //! the user gave them (absolute), placed in the synced folder, then
 //! [`crate::sync::exclusion`].

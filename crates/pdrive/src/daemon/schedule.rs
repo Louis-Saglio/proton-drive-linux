@@ -1,4 +1,4 @@
-//! When the daemon works (ARCHITECTURE § 10, ticket 017): pure, the time given by the caller as
+//! When the daemon works: pure, the time given by the caller as
 //! the time elapsed since the daemon started (monotonic), the randomness as a number. The control
 //! loop asks [`Schedule::due`] what to do now and [`Schedule::next_wake`] how long it may sleep,
 //! and tells it what happened.
@@ -6,6 +6,15 @@
 //! Two kinds of work: a **run** (`sync_once`: full local scan, remote refresh, plan, actions)
 //! and a **poll** (one page of the volume's events, nothing written, to learn whether a run is
 //! worth it: at rest the daemon costs Proton one request per poll).
+//!
+//! Cadence. Polls come every 30 s, give or take 20 %: the official clients' rhythm
+//! (`docs/protocol/07-events.md § Cadence`), with a jitter that spreads the polls of several
+//! clients over time. After a failure to reach Proton the wait grows as
+//! the Fibonacci numbers (× 1, 1, 2, 3, 5, 8, 13…) of a base delay, up to a cap; the first
+//! answer ends it. A local change starts a run only once the folder has been quiet for the settle
+//! delay, so that a file still being written is not uploaded half-written; a file written
+//! without end is held alone after the settle limit, not the others with it. A run also starts
+//! on a timer even when nothing is reported, as a safety net against what inotify may lose.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,18 +40,18 @@ impl Elapsed {
 /// `PDRIVE_DAEMON_TIMINGS` (accepted only against a server on the loopback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timings {
-    /// Between two polls of the event stream, ±20 % (note 10 § 10.7: the SDK's 30 s).
+    /// Between two polls of the event stream, ±20 % (Proton asks for at most one poll every 30 s).
     pub poll: Duration,
-    /// A file is uploaded only once it has had no event for this long (ARCHITECTURE § 7.1).
+    /// A file is uploaded only once it has had no event for this long: it is not written any more.
     pub settle: Duration,
     /// A run waits no longer than this after a first local change for the folder to be quiet:
     /// a file written without end does not hold the others back (it is held alone).
     pub settle_limit: Duration,
-    /// First wait after a failure to reach Proton, then × 1, 1, 2, 3, 5, 8, 13… (note 10
-    /// § 10.7), at most `offline_cap`.
+    /// First wait after a failure to reach Proton, then × 1, 1, 2, 3, 5, 8, 13…, at most
+    /// `offline_cap`.
     pub offline_base: Duration,
     pub offline_cap: Duration,
-    /// A full run even without any event, as a safety net (ARCHITECTURE § 7.1).
+    /// A full run even without any event, as a safety net.
     pub full_rescan: Duration,
     /// The same while some folders have no watch (limit reached, inotify unavailable).
     pub unwatched_rescan: Duration,
@@ -500,8 +509,9 @@ mod tests {
         assert_eq!(schedule.due(at(14)), None);
     }
 
-    /// Found by `daemon.rs` on a loaded machine: a file held back at the start of a run that
-    /// outlasted its settling was never run for again (the run seemed to see it settled).
+    /// Found by the daemon's integration tests on a loaded machine: a file held back at the
+    /// start of a run that outlasted its settling was never run for again (the run seemed to see
+    /// it settled).
     #[test]
     fn a_file_held_back_by_a_run_longer_than_its_settling_is_run_for_at_its_end() {
         let mut schedule = quiet(at(0));

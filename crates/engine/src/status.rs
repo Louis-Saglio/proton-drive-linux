@@ -1,11 +1,9 @@
-//! What `pdrive status` and `pdrive filestatus` say (ARCHITECTURE § 11, ticket 018), decided
-//! from what the daemon knows: pure, so that every state and every priority between them is
-//! tested without a daemon.
+//! What `pdrive status` and `pdrive filestatus` say, decided from what the daemon knows: pure,
+//! so that every state and every priority between them is tested without a daemon.
 //!
 //! The daemon gathers the facts (its activity, the paths it still has work for, the problems of
 //! its last run, what a path is on the disk and in the synced state); these functions only rank
-//! them. The texts are Dropbox's where Dropbox has one (`Up to date`, `Syncing 3 files`,
-//! `up to date`, `syncing`, `unsyncable`, `unwatched`).
+//! them.
 
 use std::collections::BTreeSet;
 use std::fmt;

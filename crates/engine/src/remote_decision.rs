@@ -1,4 +1,9 @@
-//! What the remote events make of the mirror (ARCHITECTURE § 6.6, note 10 § 10), purely.
+//! What the remote events make of the mirror (`DEVELOPER_GUIDE` § Change detection, remote),
+//! purely.
+//!
+//! The design (reading, ingestion, bootstrap, guards) and the safety invariants S1–S15 live in
+//! the module doc of `crates/pdrive/src/sync/remote_mirror.rs`; protocol facts are in
+//! `docs/protocol/07-events.md`. This module holds the decisions, which need no I/O.
 //!
 //! An event is a hint, not an instruction: "this link is to be read again". What it becomes is
 //! decided on the node **read by ID**, never on the event (whose order, duplicates and grouping
@@ -11,7 +16,7 @@
 //! - the mirror's own types ([`MirrorNode`] and its parts), which the state database stores;
 //! - [`ingest`]: a page of events to "to read" marks ([`DirtyReason`]);
 //! - [`ancestry`]: whether a node read by ID is inside the synced folder;
-//! - [`decide`]: the table of note 10 § 10.4, one marked node at a time;
+//! - [`decide`]: the table of decisions, one marked node at a time;
 //! - [`examine`]: what a folder's children listing says to read again;
 //! - [`descendants`]: what a verdict on a folder reaches.
 
@@ -57,15 +62,15 @@ pub enum MirrorPresence {
     /// (the engine freezes it) until its own read says.
     Pending,
     /// A gone node stays in the mirror while a `synced` row names it: its verdict is the
-    /// engine's proof of a remote deletion (ARCHITECTURE § 6.2).
+    /// engine's proof of a remote deletion (`DEVELOPER_GUIDE` § Pairing and identity).
     Gone(RemoteGone),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorFile {
     pub revision: RevisionId,
-    /// The active revision before the current one: a read that gives it back is stale (note
-    /// 10 § 10.4, S9), never a change.
+    /// The active revision before the current one: a read that gives it back is stale (invariant
+    /// S9, `sync/remote_mirror.rs`), never a change.
     pub previous_revision: Option<RevisionId>,
     /// Declared in the revision's extended attributes; unknown without them.
     pub size: Option<FileSize>,
@@ -95,12 +100,14 @@ pub struct MirrorNode {
 /// The completeness of a folder the mirror has just learnt of, until its children are listed.
 pub const LISTING_PENDING: &str = "its content is still being read from Proton Drive";
 
-/// Seconds at least between the two reads that confirm an absence (note 10 § 10.8, point 2).
+/// Seconds at least between the two reads that confirm an absence: the guard before any local
+/// deletion rests on a node absent from two reads this far apart.
 pub const ABSENCE_INTERVAL_SECONDS: DelaySeconds = DelaySeconds(30);
 
 /// How long a node is read again when what the server says contradicts the event that marked
 /// it (announced but absent, still a draft, an older revision, parent not readable): a read that
-/// lags behind the write (note 10 § 8.2, I6). Then the mark is given up.
+/// lags behind the write (Proton's replicas, `docs/protocol/07-events.md` § Pitfalls of the
+/// service, I6). Then the mark is given up.
 pub const PATIENCE_SECONDS: DelaySeconds = DelaySeconds(15 * 60);
 
 /// Deepest chain of parents followed to place a node; beyond, it is not placed (read again).
@@ -120,7 +127,7 @@ pub enum DirtyReason {
     /// A `Create` event.
     Created,
     /// An `Update`, `UpdateMetadata`, or unknown event: a folder's own children may have changed
-    /// without events of theirs (note 10 § 3.3, rule 3).
+    /// without events of theirs (`docs/protocol/07-events.md` § Subtrees, rule 3).
     Updated,
 }
 
@@ -166,10 +173,13 @@ impl DirtyLine {
 }
 
 /// The line of `link` after a new mark: a merge with the line it may already have, so that
-/// marking twice is the same as marking once (S6) and a pending absence keeps its first read.
+/// marking twice is the same as marking once (invariant S6, `sync/remote_mirror.rs`) and a
+/// pending absence keeps its first read. The strongest reason wins (the order of
+/// [`DirtyReason`]); `first_seen`, which starts the patience, and `absent_since` are kept.
 ///
 /// `read_after` is the earliest the caller allows the read: a read by ID may lag behind the
-/// write an event describes (Proton's replicas, note 10 § 8.2, I6), and a stale read identical
+/// write an event describes (Proton's replicas, `docs/protocol/07-events.md` § Pitfalls of the
+/// service, I6), and a stale read identical
 /// to the mirror would hide the change for good, so a node an event marks is not read before
 /// the read delay is over. That floor only ever rises; the backoff of a line, on the contrary,
 /// is cut short by a new mark (it may be news: a folder that appeared, a node that moved), and
@@ -211,7 +221,7 @@ pub fn mark(
 // Ingestion
 // ---------------------------------------------------------------------------------------------
 
-/// The type of a remote event (note 10 § 2.1).
+/// The type of a remote event (`docs/protocol/07-events.md` § Event types).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     Delete,
@@ -234,7 +244,7 @@ pub struct RemoteEvent {
 pub enum Attribution {
     Complete,
     /// A known type without a link: something changed, nobody knows what. Everything is to be
-    /// checked again (note 10 § 10.3).
+    /// checked again.
     Lost,
 }
 
@@ -245,7 +255,7 @@ pub struct Ingestion {
     pub attribution: Attribution,
 }
 
-/// The marks a page of events leaves (note 10 § 10.3): every named link is to be read again,
+/// The marks a page of events leaves: every named link is to be read again,
 /// whatever the type (an unknown type too: reading is always safe); a known type without a link
 /// loses the attribution; an unknown type without a link is a future event of no concern.
 #[must_use]
@@ -363,7 +373,7 @@ pub enum Ancestry {
     NeedsPlacement(LinkId),
 }
 
-/// Where the node whose parent is `parent` stands (note 10 § 10.4, « Ascendance »), up the
+/// Where the node whose parent is `parent` stands, up the
 /// chain of parents: the fresh `placements` of this round of reads first (an absent ancestor is
 /// `None`), else the mirror for its active folders and its trashed ones. An ancestor known
 /// neither way is asked for ([`Ancestry::NeedsPlacement`]).
@@ -481,7 +491,7 @@ fn ancestors_delay(attempts: u32) -> DelaySeconds {
     }
 }
 
-/// The table of note 10 § 10.4 for one marked node: `known` is what the mirror says of it,
+/// The table of decisions for one marked node: `known` is what the mirror says of it,
 /// `read` what the server says now (`None`: absent from the answer), `scope` where the read
 /// places it (meaningful for an active read only). Pure.
 #[must_use]
@@ -572,7 +582,7 @@ pub fn decide(
         (Scope::Inside, Some(parent)) => parent,
     };
     // A file read back as a folder is a new node too: Proton is not expected to change the kind
-    // of a link, but if it did, nobody listed the folder's children (ticket 027).
+    // of a link, but if it did, nobody listed the folder's children.
     let tracked = tracked.filter(|known| {
         !matches!(
             (kind, &known.kind),
@@ -617,7 +627,8 @@ pub fn decide(
                 && mirrored.previous_revision.as_ref() == Some(&read.revision)
                 && patient
             {
-                // The revision the mirror had before: an older state, not a change (S9).
+                // The revision the mirror had before: an older state, not a change (invariant
+                // S9, `sync/remote_mirror.rs`).
                 return Decision::Retry {
                     at: now.plus(patience_delay(line.attempts)),
                 };
@@ -654,7 +665,8 @@ pub fn decide(
         && node.kind == known.kind
         && known.presence == MirrorPresence::Active;
     if same {
-        // How the echo of pdrive's own writes is absorbed (S8).
+        // How the echo of pdrive's own writes is absorbed (invariant S8,
+        // `sync/remote_mirror.rs`).
         let scan = (matches!(node.kind, MirrorKind::Folder(_))
             && line.reason == DirtyReason::Updated)
             .then_some(ScanDepth::Shallow);
@@ -667,12 +679,13 @@ pub fn decide(
 // Folders
 // ---------------------------------------------------------------------------------------------
 
-/// What a folder's children listing says (note 10 § 10.5).
+/// What a folder's children listing says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Examination {
     /// Listed, but not known in this folder: to read (and insert).
     pub new: Vec<LinkId>,
-    /// Known in this folder, but not listed: to verify by ID — **never** removed here (S3).
+    /// Known in this folder, but not listed: to verify by ID — **never** removed here
+    /// (invariant S3, `sync/remote_mirror.rs`).
     pub missing: Vec<LinkId>,
     /// Listed and known here: seen in this generation.
     pub seen: Vec<LinkId>,

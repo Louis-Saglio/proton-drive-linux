@@ -1,7 +1,7 @@
 //! Real-account test (read-only): identity, keys, bootstrap of "My files" and listing of its root.
 //!
-//! The live test is ignored by default and never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand:
+//! The live test is ignored by default and never run by `gate.sh`. Rules: `docs/DEVELOPER_GUIDE.md`
+//! § Tests on a real account. Run once, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -15,7 +15,7 @@
 //! fake server's, so that every difference can become a rule of the fake server.
 //!
 //! The same report also runs against the fake server, in the gate (`rehearsal_…`): the live run
-//! happens once per ticket and must not be wasted on a bug of the test itself.
+//! happens once and must not be wasted on a bug of the test itself.
 
 // Makes the helpers below test code for clippy's `allow-panic-in-tests`, like the tests.
 #![cfg(test)]
@@ -42,7 +42,7 @@ use pdrive_proton::drive::{
 };
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
-/// The folder the real tests may write in (ticket 005 creates it; this one only looks).
+/// The folder the real tests may write in (the write tests create it; this one only looks).
 const SANDBOX: &str = pdrive_proton::sandbox::TEST_FOLDER_NAME;
 
 /// Raw responses of the three Drive read routes, as shapes, plus what the raw children page says.
@@ -528,7 +528,7 @@ fn shape_differences(real: &Probe, fake: &Probe) -> String {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see docs/DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn reading_my_files_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

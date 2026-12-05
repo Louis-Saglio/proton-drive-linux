@@ -1,4 +1,4 @@
-//! New revisions of existing files against the fake server (ticket 008): content replaced and
+//! New revisions of existing files against the fake server: content replaced and
 //! read back, never on top of a revision committed elsewhere, in the format of the file's first
 //! revision, and the drafts left by interrupted uploads — this installation's deleted, another
 //! client's left alone.
@@ -335,7 +335,7 @@ fn a_revision_committed_elsewhere_since_the_listing_stops_the_upload() {
 }
 
 /// The same race, in the instant between pdrive's fresh read and its draft: the server's own
-/// check of `CurrentRevisionID` stops it. Its answer, seen on the real server (ticket 009), is
+/// check of `CurrentRevisionID` stops it. Its answer, seen on the real server, is
 /// 409/2511 without any detail: pdrive learns the new revision only by reading the file again.
 #[test]
 fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_server() {
@@ -374,8 +374,9 @@ fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_serve
     );
 }
 
-/// The server refuses a revision in another format than the file's (note 08 § 5.1 line 26): the
-/// file's own content key keeps the format of its first revision.
+/// The server refuses a revision in another format than the file's
+/// (docs/protocol/08-server-behavior.md § Checks the real server makes, rule 26): the file's own
+/// content key keeps the format of its first revision.
 #[test]
 fn a_seipdv1_file_gets_a_seipdv1_revision() {
     let (opened, file) = with_file(FIRST, ContentFormat::SeipdV1, fast_policy());
@@ -933,7 +934,7 @@ fn the_version_history_lists_every_revision_with_its_state_and_uploader() {
             UploadRevisionSeenError::RevisionChanged { .. }
         ))
     ));
-    // Like the real server (ticket 009): no `ClientUID` once committed, even for ours.
+    // Like the real server: no `ClientUID` once committed, even for ours.
     assert_eq!(
         listed(&drive),
         [

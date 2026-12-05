@@ -1,7 +1,7 @@
-//! Selective sync (ARCHITECTURE § 6.5): a folder the user excluded stays in Proton Drive and
-//! leaves the disk; excluding it never deletes anything remotely (note 12 B197: adding an
-//! exclusion pattern trashed the remote copy, "in the database, absent from the scan" read as a
-//! deletion).
+//! Selective sync (`DEVELOPER_GUIDE` § Selective sync): a folder the user excluded stays in Proton
+//! Drive and leaves the disk; excluding it never deletes anything remotely (the community client's
+//! bug B197: adding an exclusion pattern trashed the remote copy, "in the database, absent from the
+//! scan" read as a deletion).
 //!
 //! A folder is excluded by its link, so that the exclusion follows it when another client moves
 //! or renames it, and survives a trash and restore (same link). The engine applies the same
@@ -479,7 +479,7 @@ pub enum Removal {
         path: LocalPath,
         rows: Vec<SyncedId>,
     },
-    /// No longer on the disk where it was (trashed before the stop): these rows forgotten.
+    /// Gone from the disk where it was (trashed before the stop): these rows forgotten.
     Gone { rows: Vec<SyncedId> },
     /// It changed meanwhile: the exclusion is given up, nothing is removed.
     GiveUp(SyncedNotExcludable),

@@ -1,7 +1,8 @@
-//! The scenarios T1–T24 of note 10 § 10.11 (ticket 015): the remote side observed through the
-//! volume's event stream, against `MemoryDrive` (the volume in memory, with its stream and its
-//! faults), `MemoryFs` and the real state database, through `sync_once` as `pdrive sync --once`
-//! runs it. The model test of the invariants S1–S15 is `remote_events_model.rs`.
+//! Scenarios of the remote side observed through the volume's event stream, against
+//! `MemoryDrive` (the volume in memory, with its stream and its faults), `MemoryFs` and the real
+//! state database, through `sync_once` as `pdrive sync --once` runs it. Each test states its
+//! scenario in its own doc. The model test of the safety invariants (S1–S15 of
+//! `crates/pdrive/src/sync/remote_mirror.rs`) is `remote_events_model.rs`.
 
 #![cfg(test)]
 
@@ -475,8 +476,9 @@ fn base() -> World {
     world
 }
 
+/// A remote change made while the bootstrap examines the tree is seen once and applied once.
 #[test]
-fn t01_a_change_during_the_bootstrap_examination_is_seen_once_and_applied_once() {
+fn a_change_during_the_bootstrap_examination_is_seen_once_and_applied_once() {
     let mut world = World::new();
     world.remote_write("docs/a.txt", "a1");
     world.remote.before_listing = Some(Box::new(|drive: &mut MemoryDrive| {
@@ -499,8 +501,10 @@ fn t01_a_change_during_the_bootstrap_examination_is_seen_once_and_applied_once()
     assert!(world.run().effects().is_empty());
 }
 
+/// A hard stop between the server's answer and the ingestion transaction: the replay has no double
+/// effect.
 #[test]
-fn t02_a_crash_between_the_answer_and_the_ingestion_replays_without_a_double_effect() {
+fn a_crash_between_the_answer_and_the_ingestion_replays_without_a_double_effect() {
     let mut world = base();
     world.remote_write("new.txt", "new");
     let cursor = world.cursor();
@@ -521,8 +525,10 @@ fn t02_a_crash_between_the_answer_and_the_ingestion_replays_without_a_double_eff
     assert_eq!(world.local_tree(), world.remote_tree());
 }
 
+/// A hard stop after the ingestion, before the re-read: the marks are kept and handled at the
+/// restart.
 #[test]
-fn t03_a_crash_after_the_ingestion_keeps_the_marks_for_the_next_run() {
+fn a_crash_after_the_ingestion_keeps_the_marks_for_the_next_run() {
     let mut world = base();
     let new = world.remote_write("new.txt", "new");
     let cursor = world.cursor();
@@ -542,8 +548,10 @@ fn t03_a_crash_after_the_ingestion_keeps_the_marks_for_the_next_run() {
     assert!(world.dirty().is_empty());
 }
 
+/// Three pages with `More`, then `More` with an unchanged event id: everything is ingested and the
+/// run does not loop.
 #[test]
-fn t04_every_page_is_ingested_and_more_without_a_new_cursor_does_not_loop() {
+fn every_page_is_ingested_and_more_without_a_new_cursor_does_not_loop() {
     let mut world = base();
     world.drive().set_page_size(2);
     for index in 0..5 {
@@ -563,8 +571,10 @@ fn t04_every_page_is_ingested_and_more_without_a_new_cursor_does_not_loop() {
     assert!(world.remote.drive.requests.events - before <= 3);
 }
 
+/// A `Refresh` with the tree modified in the meantime: the cursor moves first, the mirror is checked
+/// again, and local deletions wait until the mirror is at rest.
 #[test]
-fn t05_a_refresh_moves_the_cursor_first_verifies_the_mirror_and_deletes_only_at_rest() {
+fn a_refresh_moves_the_cursor_first_verifies_the_mirror_and_deletes_only_at_rest() {
     let mut world = base();
     let c = world.link("docs/sub/c.txt");
     let b = world.link("b.txt");
@@ -604,8 +614,9 @@ fn t05_a_refresh_moves_the_cursor_first_verifies_the_mirror_and_deletes_only_at_
     assert_eq!(world.local_tree(), world.remote_tree());
 }
 
+/// An answer with no events and a new event id: the stored cursor moves.
 #[test]
-fn t06_an_empty_advance_still_moves_the_stored_cursor() {
+fn an_empty_advance_still_moves_the_stored_cursor() {
     let mut world = base();
     world.drive().advance_silently();
     let latest = world.remote.drive.clone().latest_event().unwrap();
@@ -614,8 +625,10 @@ fn t06_an_empty_advance_still_moves_the_stored_cursor() {
     assert_eq!(world.cursor(), Some(latest));
 }
 
+/// A file moved to Proton's trash and then restored: it goes to the local trash, then is downloaded
+/// again.
 #[test]
-fn t07_a_file_trashed_then_restored_goes_to_the_local_trash_then_comes_back() {
+fn a_file_trashed_then_restored_goes_to_the_local_trash_then_comes_back() {
     let mut world = base();
     let b = world.link("b.txt");
     assert!(world.drive().trash_link(&b));
@@ -630,8 +643,10 @@ fn t07_a_file_trashed_then_restored_goes_to_the_local_trash_then_comes_back() {
     assert_eq!(world.content("b.txt"), Some(b"b1".to_vec()));
 }
 
+/// A folder of 50 files trashed (one event) then restored (one event): the trash cascades to every
+/// file, then the folder is examined deeply.
 #[test]
-fn t08_a_folder_of_fifty_trashed_then_restored_with_one_event_each_time() {
+fn a_folder_of_fifty_trashed_then_restored_with_one_event_each_time() {
     let mut world = base();
     for index in 0..50 {
         world.remote_write(&format!("big/f{index:02}.txt"), &format!("f{index}"));
@@ -661,8 +676,9 @@ fn t08_a_folder_of_fifty_trashed_then_restored_with_one_event_each_time() {
     );
 }
 
+/// Permanent deletion of a node already in Proton's trash changes nothing locally.
 #[test]
-fn t09_deleting_for_good_what_is_already_in_the_trash_does_nothing_more() {
+fn deleting_for_good_what_is_already_in_the_trash_does_nothing_more() {
     let mut world = base();
     let b = world.link("b.txt");
     assert!(world.drive().trash_link(&b));
@@ -674,8 +690,10 @@ fn t09_deleting_for_good_what_is_already_in_the_trash_does_nothing_more() {
     assert_eq!(world.locally_trashed(), vec!["b.txt".to_owned()]);
 }
 
+/// A delete event on a node that is still active in the mirror: two findings of absence, then the
+/// local trash.
 #[test]
-fn t10_a_delete_event_on_an_active_node_needs_two_absences_then_the_local_trash() {
+fn a_delete_event_on_an_active_node_needs_two_absences_then_the_local_trash() {
     let mut world = base();
     let b = world.link("b.txt");
     assert!(world.drive().delete_link(&b));
@@ -695,8 +713,10 @@ fn t10_a_delete_event_on_an_active_node_needs_two_absences_then_the_local_trash(
     assert_eq!(world.presence(&b), None, "the verdict is pruned once used");
 }
 
+/// A move inside the synced folder is a local move; a move out of it goes to the local trash; a full
+/// folder moved into it is examined deeply.
 #[test]
-fn t11_moves_inside_out_of_and_into_the_synced_folder() {
+fn moves_inside_out_of_and_into_the_synced_folder() {
     let mut world = base();
     let b = world.link("b.txt");
     let x = world.link("x");
@@ -740,8 +760,9 @@ fn t11_moves_inside_out_of_and_into_the_synced_folder() {
     assert_eq!(world.local_tree(), world.remote_tree());
 }
 
+/// Successive renames (A to B to C) read after the fact give a single local move, to C.
 #[test]
-fn t12_renames_read_after_the_fact_give_one_local_move() {
+fn renames_read_after_the_fact_give_one_local_move() {
     let mut world = base();
     let b = world.link("b.txt");
     let root = world.remote.drive.root().clone();
@@ -758,8 +779,10 @@ fn t12_renames_read_after_the_fact_give_one_local_move() {
     );
 }
 
+/// A new remote revision is downloaded; the echo of pdrive's own upload does nothing; a re-read that
+/// returns the old revision is rescheduled without a download.
 #[test]
-fn t13_a_new_revision_the_echo_of_our_upload_and_a_stale_read() {
+fn a_new_revision_the_echo_of_our_upload_and_a_stale_read() {
     let mut world = base();
     world.drive().remember_state();
     world.remote_write("b.txt", "b2");
@@ -795,8 +818,10 @@ fn t13_a_new_revision_the_echo_of_our_upload_and_a_stale_read() {
     assert!(world.dirty().is_empty());
 }
 
+/// Hundreds of events elsewhere on the volume (a folder outside the synced one, creations of links
+/// with no parent) leave the mirror and the disk unchanged.
 #[test]
-fn t14_hundreds_of_events_elsewhere_on_the_volume_change_nothing() {
+fn hundreds_of_events_elsewhere_on_the_volume_change_nothing() {
     let mut world = base();
     let outside = world.remote.drive.my_files().clone();
     let elsewhere = world
@@ -824,8 +849,10 @@ fn t14_hundreds_of_events_elsewhere_on_the_volume_change_nothing() {
     assert_eq!(world.local_tree(), world.remote_tree());
 }
 
+/// A stream that fails again and again (40 polls, 30 s apart) moves no cursor, forces no resync and
+/// triggers no action; a read that fails keeps its mark for the next run.
 #[test]
-fn t16_a_stream_that_fails_moves_nothing_and_does_nothing() {
+fn a_stream_that_fails_moves_nothing_and_does_nothing() {
     let mut world = base();
     let cursor = world.cursor();
     world.remote_write("new.txt", "new");
@@ -847,8 +874,9 @@ fn t16_a_stream_that_fails_moves_nothing_and_does_nothing() {
     assert_eq!(run.effects(), vec![&Effect::Downloaded(path("new.txt"))]);
 }
 
+/// A stream Proton reports as unavailable (code 2501) stops the run with no local effect.
 #[test]
-fn t17_an_inaccessible_stream_stops_the_run_with_nothing_done() {
+fn an_inaccessible_stream_stops_the_run_with_nothing_done() {
     let mut world = base();
     let b = world.link("b.txt");
     assert!(world.drive().trash_link(&b));
@@ -859,8 +887,10 @@ fn t17_an_inaccessible_stream_stops_the_run_with_nothing_done() {
     assert_eq!(world.content("b.txt"), Some(b"b1".to_vec()));
 }
 
+/// An event of an unknown type that names a link is read by id; a change event without a link
+/// triggers a resync.
 #[test]
-fn t18_an_unknown_type_with_a_link_is_read_and_a_change_without_a_link_resyncs() {
+fn an_unknown_type_with_a_link_is_read_and_a_change_without_a_link_resyncs() {
     let mut world = base();
     let b = world.link("b.txt");
     world.drive().push_event(EventKind::Unknown, Some(b));
@@ -883,8 +913,9 @@ fn t18_an_unknown_type_with_a_link_is_read_and_a_change_without_a_link_resyncs()
     );
 }
 
+/// A node whose name cannot be decrypted is set aside; nothing is deleted.
 #[test]
-fn t19_an_undecryptable_name_freezes_the_node_and_deletes_nothing() {
+fn an_undecryptable_name_freezes_the_node_and_deletes_nothing() {
     let mut world = base();
     let b = world.link("b.txt");
     assert!(world.drive().spoil_name(&b));
@@ -902,8 +933,10 @@ fn t19_an_undecryptable_name_freezes_the_node_and_deletes_nothing() {
     assert!(world.locally_trashed().is_empty());
 }
 
+/// A creation announced while the node is still absent from reads, for several reads, is inserted
+/// once it appears.
 #[test]
-fn t20_a_creation_announced_before_it_can_be_read_is_inserted_in_the_end() {
+fn a_creation_announced_before_it_can_be_read_is_inserted_in_the_end() {
     let mut world = base();
     world.drive().remember_state();
     world.remote_write("late.txt", "late");
@@ -918,8 +951,10 @@ fn t20_a_creation_announced_before_it_can_be_read_is_inserted_in_the_end() {
     assert!(run.up_to_date());
 }
 
+/// A folder update whose children were added and removed without events of their own: the folder is
+/// examined shallowly; an addition is inserted, a removal is verified by id.
 #[test]
-fn t21_a_folder_updated_without_events_for_its_children_is_examined() {
+fn a_folder_updated_without_events_for_its_children_is_examined() {
     let mut world = base();
     let a = world.link("docs/a.txt");
     world.drive().without_events(|drive| {
@@ -943,8 +978,10 @@ fn t21_a_folder_updated_without_events_for_its_children_is_examined() {
     assert_eq!(world.locally_trashed(), vec!["docs/a.txt".to_owned()]);
 }
 
+/// 200 disappearances in one cycle: the run waits for confirmation (mass-deletion guard); once
+/// confirmed, all 200 go to the local trash.
 #[test]
-fn t22_two_hundred_disappearances_in_one_cycle_wait_for_confirmation() {
+fn two_hundred_disappearances_in_one_cycle_wait_for_confirmation() {
     let mut world = base();
     for index in 0..200 {
         world.remote_write(&format!("many/m{index:03}"), &format!("m{index}"));
@@ -966,8 +1003,9 @@ fn t22_two_hundred_disappearances_in_one_cycle_wait_for_confirmation() {
     assert_eq!(world.locally_trashed().len(), 200);
 }
 
+/// A volume or root that differs from the recorded one stops the run before the mirror is touched.
 #[test]
-fn t23_another_volume_or_a_trashed_root_stops_everything_before_the_mirror_is_touched() {
+fn another_volume_or_a_trashed_root_stops_everything_before_the_mirror_is_touched() {
     let mut world = base();
     let cursor = world.cursor();
     world.remote_write("new.txt", "new");
@@ -998,8 +1036,10 @@ fn t23_another_volume_or_a_trashed_root_stops_everything_before_the_mirror_is_to
     assert!(world.content("new.txt").is_none());
 }
 
+/// A folder creation whose event arrives before the server's answer: the link id is adopted, with no
+/// duplicate.
 #[test]
-fn t24_a_folder_creation_whose_event_comes_before_its_answer_is_adopted() {
+fn a_folder_creation_whose_event_comes_before_its_answer_is_adopted() {
     let mut world = base();
     world.local.create_folder(&path("made-here")).unwrap();
     world.drive().lose_next_answer();
@@ -1035,7 +1075,7 @@ fn duplicated_and_reversed_pages_change_nothing_more() {
     let _ = RemoteGone::Trashed;
 }
 
-// The daemon's options (ticket 017).
+// The daemon's options.
 
 fn daemon_options(settling: &[&str]) -> SyncOptions {
     SyncOptions {

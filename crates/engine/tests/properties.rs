@@ -1,7 +1,10 @@
-//! Seeded property tests of the reconciliation, after Dropbox's `CanopyCheck` (ARCHITECTURE § 15.2,
-//! RESEARCH § 2.6): a synced tree is generated, perturbed on each side independently (in
-//! rounds, between which plans run with failing actions, lost answers and crashes), then
-//! planned and applied in memory until rest. Whatever the input:
+//! Seeded property tests of the reconciliation (`DEVELOPER_GUIDE` § Building and testing). The idea
+//! comes from "Testing sync at Dropbox" (Dropbox, 2020,
+//! <https://dropbox.tech/infrastructure/-testing-our-new-sync-engine>): randomized tests of the
+//! planner over the three trees, which shrink a failing input to a minimal one. Here, a synced tree
+//! is generated, perturbed on each side independently (in rounds, between which plans run with
+//! failing actions, lost answers and crashes), then planned and applied in memory until rest.
+//! Whatever the input:
 //!
 //! - every plan respects the strict executor of `common` (each action's expected state holds),
 //!   keeps the `synced` rows unique, and never gives up (`Stalled`, `NoConflictName`);
@@ -20,7 +23,7 @@
 //!   every local deletion while the remote mirror is not settled;
 //! - whatever the sequence of exclusions (`pdrive exclude add`, `remove`) and changes, no plan
 //!   trashes, moves, downloads or writes into a folder excluded from the sync, nor trashes a
-//!   folder that holds one (ticket 019, note 12 B197); at rest, the local side equals Proton
+//!   folder that holds one (the community client's bug B197); at rest, the local side equals Proton
 //!   Drive outside the excluded folders and what is reported.
 //!
 //! On failure, the seed and the reduced input are printed. The gate runs a fixed seed (never
@@ -115,7 +118,8 @@ enum Hashing {
     Unhashed,
 }
 
-/// Whether a remote revision carries its SHA-1 (some real ones do not, ARCHITECTURE § 4.5).
+/// Whether a remote revision carries its SHA-1 (some real ones do not, `DEVELOPER_GUIDE` § Pairing
+/// and identity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sha1 {
     Known,
@@ -140,10 +144,10 @@ enum RemoteEdit {
 enum Mirror {
     /// The mirror learned the trash of the whole subtree.
     Whole,
-    /// The mirror cascades the verdict onto what it knew (the synced nodes), not onto nodes
-    /// created below since and never seen (proved gone by their ancestor). Never less: a
-    /// restored folder gets a new link, and only the mirror still knows its old descendants
-    /// (ARCHITECTURE § 6.2).
+    /// The mirror cascades the verdict onto what it knew (the synced nodes), not onto nodes created
+    /// below since and never seen (proved gone by their ancestor). Never less: a restored folder
+    /// gets a new link, and only the mirror still knows its old descendants (`DEVELOPER_GUIDE` §
+    /// Pairing and identity).
     Known,
 }
 
@@ -748,9 +752,9 @@ impl Run {
                     return;
                 }
                 let (link, path, _) = node.get(&nodes).clone();
-                // The mirror affirms a folder's trash only once it has read again what it
-                // believed was inside (ARCHITECTURE § 6.2): what left it since is seen where it
-                // went, and is not taken for gone.
+                // The mirror affirms a folder's trash only once it has read again what it believed
+                // was inside (DEVELOPER_GUIDE § Pairing and identity): what left it since is seen
+                // where it went, and is not taken for gone.
                 let believed_inside: Vec<String> = self
                     .world
                     .synced
@@ -1020,7 +1024,7 @@ impl Run {
             .collect()
     }
 
-    /// No action of the plan touches what is excluded (ticket 019).
+    /// No action of the plan touches what is excluded.
     fn assert_leaves_excluded_alone(&self, plan: &Plan) {
         if self.world.excluded.is_empty() {
             return;
@@ -1261,9 +1265,9 @@ impl Run {
         };
         // With the link whose absence from the mirror is the cause, if it is.
         let mut frozen_rows: Vec<(SyncedId, Option<String>)> = Vec::new();
-        // An unreadable folder inside another one is not seen: what it holds counts as gone
-        // from where the engine last saw it (a known limit, ARCHITECTURE § 6.2); the outer one
-        // protects it.
+        // An unreadable folder inside another one is not seen: what it holds counts as gone from
+        // where the engine last saw it (a known limit, DEVELOPER_GUIDE § Pairing and identity); the
+        // outer one protects it.
         let (_, observed) = self.world.observation();
         let observed: BTreeSet<Vec<String>> = observed.into_iter().collect();
         for (key, node) in &self.world.local {
@@ -1302,8 +1306,9 @@ impl Run {
             let unreadable = !matches!(entry.name, RemoteNameState::Valid(_));
             let reserved = entry.parent == ROOT
                 && matches!(&entry.name, RemoteNameState::Valid(name) if name == ".pdrive");
-            // Only a node the engine knows of (a row names it): trashing a folder takes along
-            // what the mirror never showed, to Proton's trash (ARCHITECTURE § 6.3).
+            // Only a node the engine knows of (a row names it): trashing a folder takes along what
+            // the mirror never showed, to Proton's trash (DEVELOPER_GUIDE § Deletions and the
+            // trash).
             let hidden = self.world.hidden.contains(link) && rows_of(link).is_some();
             let incomplete = matches!(
                 entry.content,
@@ -1526,10 +1531,10 @@ impl Run {
         assert_eq!(plan, self.world.plan(), "one more cycle does nothing");
     }
 
-    /// What the reports freeze, as the engine freezes it (ARCHITECTURE § 6.3): the reported
-    /// node, everything that hangs below it in the local, remote or synced tree, and the other
-    /// side of each as the engine pairs them, to a fixpoint. Returns local keys and remote links
-    /// (each with its subtree).
+    /// What the reports freeze, as the engine freezes it (`DEVELOPER_GUIDE` § Reconciliation): the
+    /// reported node, everything that hangs below it in the local, remote or synced tree, and the
+    /// other side of each as the engine pairs them, to a fixpoint. Returns local keys and remote
+    /// links (each with its subtree).
     fn excluded(&self, reports: &[&Subject]) -> (BTreeSet<Vec<String>>, BTreeSet<String>) {
         let (observation, paths) = self.world.observation();
         let remote_observation = self.world.remote_observation();

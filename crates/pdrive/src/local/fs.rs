@@ -1,8 +1,14 @@
 //! [`LocalFs`] on the disk, straight from the kernel (`rustix`): paths are walked from the
 //! root's descriptor, folder by folder, with `O_NOFOLLOW`; every rename is a `renameat2`
 //! (`RENAME_NOREPLACE`, or `RENAME_EXCHANGE` for a replacement) followed by an `fsync` of the
-//! folders it touched. The one removal, [`DiskFs::remove_temporary`], only reaches
+//! folders it touched. The one removal, `DiskFs::remove_temporary`, only reaches
 //! `.pdrive/tmp/`.
+//!
+//! Temporaries in `.pdrive/tmp/` are `part-<16 hex>`, created with `O_EXCL`, mode 0666 minus the
+//! umask (the published file gets the mode any new file of the user would). A download that was
+//! not exchanged already carries its `swap-` name: it is removed, and if that fails it takes a
+//! `part-` name again, since the startup cleanup sends a `swap-` to the XDG trash as a user's
+//! version.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -74,7 +80,7 @@ pub struct DiskSource {
 impl Read for DiskSource {
     /// At the end of the content (a read of 0 bytes), the file is checked again through the same
     /// descriptor: written to while it was read (size, mtime or ctime moved), what was read may
-    /// mix two versions — a "torn" read (ARCHITECTURE § 7.1, B40). The read then fails, the
+    /// mix two versions — a "torn" read (the community client's bug B40). The read then fails, the
     /// upload aborts before its commit, and the next cycle sends the file once it is stable.
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.file.read(buffer)?;
@@ -268,8 +274,9 @@ enum Checked {
 }
 
 /// Pure: whether `facts` are what `expected` describes, on the root's file system (whose device
-/// this run read: `root_device`). The expectation holds the inode only (ticket 028); the device
-/// keeps a mount point that has the same inode number in its own file system from passing.
+/// this run read: `root_device`). The expectation holds the inode only (a device number is not
+/// stable across boots); the device keeps a mount point that has the same inode number in its own
+/// file system from passing.
 fn matches_expectation(
     facts: &Facts,
     expected: &LocalExpectation,
@@ -1110,7 +1117,7 @@ mod tests {
 
     #[test]
     fn an_expectation_holds_on_the_root_file_system_only() {
-        // The expectation names an inode (ticket 028); the same number on another file system,
+        // The expectation names an inode; the same number on another file system,
         // or at a mount point of the same one, is another node.
         let instant = scan::Instant {
             seconds: 1_700_000_000,

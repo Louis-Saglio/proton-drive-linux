@@ -1,22 +1,25 @@
-//! The state database (ARCHITECTURE § 5): the last synced state, the remote mirror and the
-//! journal of side effects in progress, in SQLite.
+//! The state database (`docs/DEVELOPER_GUIDE.md § The state database`): the last synced state, the
+//! remote mirror and the journal of side effects in progress, in SQLite.
 //!
 //! What it guarantees:
-//! - **durability**: WAL with `synchronous=FULL` (note 12 B229: `NORMAL` loses the last
-//!   transactions on a power cut), so that a committed transaction is on the disk;
+//! - **durability**: WAL with `synchronous=FULL` (the community client's bug B229: `NORMAL` loses
+//!   the last transactions on a power cut), so that a committed transaction is on the disk;
 //! - **one writer**: an exclusive `flock` on `lock`, held as long as the [`StateDb`] lives, so that
 //!   two pdrive processes never sync the same folder;
-//! - **never repaired in silence** (note 12 B216): a database of another schema version, of another
-//!   application, or damaged is refused with an explicit error and left untouched. Only a fresh,
-//!   empty file receives the schema. There are no migrations before the first release: a new
-//!   schema means `pdrive reset`;
-//! - **explicit transactions**: every write goes through a [`StateTransaction`], which writes
+//! - **never repaired in silence** (the community client's bug B216): a database of another schema
+//!   version, of another application, or damaged is refused with an explicit error and left
+//!   untouched. Only a fresh, empty file receives the schema. There are no migrations before the
+//!   first release: a new schema means `pdrive reset`;
+//! - **explicit transactions**: every write goes through a [`StateTransaction`], opened with
+//!   `BEGIN IMMEDIATE` (the write lock taken at once, never upgraded halfway), which writes
 //!   nothing unless committed;
 //! - **valid content**: constraints in the schema (one shape per kind of row, unique places,
 //!   unique links) and full validation on load, by the engine's own constructors.
 //!
 //! The file is created 0600 (it holds file names in clear, as the disk does; never content nor
-//! keys), in a 0700 folder.
+//! keys), in a 0700 folder. On opening, the `flock` is taken before SQLite opens the file, and
+//! the header (`application_id`, `user_version`) is read before anything is written, so a
+//! refused database stays byte for byte as it was.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -51,7 +54,7 @@ pub const DATABASE_FILE: &str = "state.db";
 pub const LOCK_FILE: &str = "lock";
 
 // A local node is recorded by its inode alone, never its device (`st_dev`): a reboot can give
-// the same file system another device number (ticket 028).
+// the same file system another device number.
 const SCHEMA: &str = "
 CREATE TABLE settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -125,11 +128,11 @@ CREATE TABLE volume_state (
     mode TEXT NOT NULL CHECK (mode IN ('bootstrap', 'steady', 'resync')),
     generation INTEGER NOT NULL CHECK (generation >= 0),
     -- When the cursor was put in place by the last bootstrap or renewal (Unix seconds): until
-    -- the read delay after it, nothing is read (ticket 017: anchored, not counted from each run).
+    -- the read delay after it, nothing is read (module doc of sync/remote_mirror.rs).
     renewed_at INTEGER NOT NULL
 ) STRICT;
 
--- Remote nodes to read again by ID (ticket 015, note 10 § 10.2): marked by an event, a folder's
+-- Remote nodes to read again by ID (sync/remote_mirror.rs): marked by an event, a folder's
 -- listing, a verdict on a parent, a Refresh or an interrupted run, in the same transaction as
 -- what marked them.
 CREATE TABLE remote_dirty (
@@ -143,7 +146,7 @@ CREATE TABLE remote_dirty (
     absent_since INTEGER
 ) STRICT, WITHOUT ROWID;
 
--- Remote folders whose children are to be listed (note 10 § 10.5).
+-- Remote folders whose children are to be listed (sync/remote_mirror.rs).
 CREATE TABLE folder_scan (
     link_id TEXT PRIMARY KEY,
     depth TEXT NOT NULL CHECK (depth IN ('shallow', 'deep'))
@@ -190,7 +193,7 @@ CREATE TABLE audit (
 ) STRICT;
 CREATE INDEX audit_at ON audit (at);
 
--- One line per action that failed (ticket 014): what it is about, how many times it failed in a
+-- One line per action that failed: what it is about, how many times it failed in a
 -- row, when to try again, why. Cleared by the action's success.
 CREATE TABLE retry (
     subject TEXT PRIMARY KEY CHECK (length(subject) > 0),
@@ -200,7 +203,7 @@ CREATE TABLE retry (
     last_error TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- Folders excluded from the sync (ticket 019, `pdrive exclude add`): by link, so that the
+-- Folders excluded from the sync (`pdrive exclude add`): by link, so that the
 -- exclusion follows the folder when another client moves it; the path is the one it was excluded
 -- under, shown when the mirror no longer places the folder. `removing_local`: recorded, its local
 -- copy not yet in the trash and its synced rows not yet forgotten (both done in the transaction
@@ -832,8 +835,8 @@ struct StoredRevisionInvalid(ids::InvalidRevisionId);
 
 /// The identifiers of one cycle's loads, each held once: a link is in the synced state and in
 /// the mirror, a folder is the parent of each of its children, a revision is in both; Proton's
-/// identifiers are 88 characters, and a tree of 100 000 nodes would hold each up to four times
-/// (ticket 022). Dropped after the loads; what they returned keeps sharing.
+/// identifiers are 88 characters, and a tree of 100 000 nodes would hold each up to four times.
+/// Dropped after the loads; what they returned keeps sharing.
 #[derive(Debug, Default)]
 pub struct SharedIds(HashSet<Arc<str>>);
 
@@ -879,7 +882,7 @@ fn loaded_volume(value: String) -> Result<VolumeId, LoadedVolumeError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub local_root: PathBuf,
-    /// The root's identity and marker, for the root guard (ARCHITECTURE § 6.7).
+    /// The root's identity and marker, for the root guard.
     pub local_root_record: LocalRootRecord,
     pub remote_root: RemoteRootRecord,
     pub share: ShareId,
@@ -1232,7 +1235,7 @@ pub enum MarkVacantError {
 
 impl StateTransaction<'_> {
     /// Records that the node of row `id` is absent from `side` by pdrive's doing, until pdrive
-    /// puts it back there (ticket 027): locally, the row loses its local identity and signature
+    /// puts it back there: locally, the row loses its local identity and signature
     /// (a file is then [`LocalFileBinding::SetAside`], a folder [`LocalFolderBinding::Vacant`]);
     /// remotely, it is [`RemoteBinding::Vacant`]. A row that no longer exists has nothing to put
     /// back.
@@ -1445,7 +1448,7 @@ impl StateDb {
 }
 
 /// The local side of a synced row, as recorded: what the daemon compares with the disk when
-/// inotify reports a path (ticket 026).
+/// inotify reports a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedLocal {
     Folder(LocalInode),
@@ -1853,7 +1856,7 @@ pub fn remote_observation(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventCursor(pub String);
 
-/// The state of the remote mirror as a whole (note 10 § 10.2).
+/// The state of the remote mirror as a whole ([`crate::sync::remote_mirror`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeState {
     /// `None` before the bootstrap read the latest event.
@@ -1950,7 +1953,7 @@ impl StateDb {
 }
 
 // =============================================================================================
-// remote_dirty and folder_scan: what the mirror has yet to read (note 10 § 10.2)
+// remote_dirty and folder_scan: what the mirror has yet to read
 // =============================================================================================
 
 fn stored_reason(reason: DirtyReason) -> &'static str {
@@ -2283,11 +2286,11 @@ impl StateTransaction<'_> {
 }
 
 // =============================================================================================
-// intent: the journal of side effects in progress (ARCHITECTURE § 9)
+// intent: the journal of side effects in progress (`docs/DEVELOPER_GUIDE.md § Crash recovery`)
 // =============================================================================================
 
 /// A rename to a conflict copy: at recovery, a copy found with the expected identity records
-/// the set-aside row before any reconciliation (ARCHITECTURE § 9).
+/// the set-aside row before any reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictCopyIntent {
     pub copy: LocalPath,
@@ -2416,7 +2419,7 @@ pub enum AddIntentLinkError {
 
 impl StateTransaction<'_> {
     /// Records a link learned while the effect runs (the draft of an upload), so that a restart
-    /// reads it again — and the echo of the effect is recognized (ARCHITECTURE § 7.2).
+    /// reads it again — and the echo of the effect is recognized.
     pub fn add_intent_link(&self, id: IntentId, link: &LinkId) -> Result<(), AddIntentLinkError> {
         let write = |source| AddIntentLinkError::Write {
             link: link.clone(),
@@ -2456,7 +2459,7 @@ pub enum CloseIntentError {
 }
 
 impl StateTransaction<'_> {
-    /// In the transaction that records the effect's result (ARCHITECTURE § 9).
+    /// In the transaction that records the effect's result.
     pub fn close_intent(&self, id: IntentId) -> Result<(), CloseIntentError> {
         let changed = self
             .transaction
@@ -2609,7 +2612,7 @@ impl StateDb {
 }
 
 // =============================================================================================
-// audit: one line per destructive or conflict effect (ARCHITECTURE § 5, § 8.3)
+// audit: one line per destructive or conflict effect
 // =============================================================================================
 
 /// How long audit lines are kept: 90 days.
@@ -2811,7 +2814,7 @@ impl StateDb {
 // =============================================================================================
 
 // =============================================================================================
-// retry: actions that failed (ticket 014)
+// retry: actions that failed
 // =============================================================================================
 
 /// What a failed action is about, stable from one plan to the next: the plan is recomputed every
@@ -2981,10 +2984,10 @@ impl StateDb {
 }
 
 // =============================================================================================
-// exclusion: selective sync (ticket 019)
+// exclusion: selective sync
 // =============================================================================================
 
-/// Where an exclusion is (ARCHITECTURE § 6.5).
+/// Where an exclusion is, between the two durable steps of `pdrive exclude add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExclusionStage {
     /// Recorded; the local copy is not in the trash yet, the synced rows are not forgotten yet.
@@ -3104,7 +3107,7 @@ impl StateDb {
 }
 
 // =============================================================================================
-// Reset (ticket 018)
+// Reset
 // =============================================================================================
 
 #[derive(Debug, thiserror::Error)]
@@ -3119,8 +3122,8 @@ pub enum ForgetSyncError {
 
 impl StateTransaction<'_> {
     /// `pdrive reset`: forgets what was synced, the remote mirror and its cursor, the journal and
-    /// the retries; keeps the settings, the audit and the exclusions (the user's choice). The next run is a first sync: a merge of
-    /// both sides, which deletes nothing (ARCHITECTURE § 6.4).
+    /// the retries; keeps the settings, the audit and the exclusions (the user's choice). The next
+    /// run is a first sync: a merge of both sides, which deletes nothing.
     pub fn forget_sync(&self) -> Result<(), ForgetSyncError> {
         // `intent_local` and `intent_remote` follow `intent` (ON DELETE CASCADE).
         for table in [
@@ -3300,7 +3303,7 @@ impl StateDb {
 }
 
 // =============================================================================================
-// Reader (ticket 018)
+// Reader
 // =============================================================================================
 
 /// A read-only connection to the state of a running daemon, for `pdrive filestatus`: the daemon's

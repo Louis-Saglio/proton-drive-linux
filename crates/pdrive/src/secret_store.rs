@@ -1,10 +1,17 @@
-//! The session in the Secret Service (gnome-keyring on the author's machine, `KeePassXC` or `KWallet`
-//! elsewhere): one item, attributes `application = pdrive` and `account = <name>`, whose secret is
-//! the session as JSON (tokens, key passphrase, this installation's `ClientUID`). Nothing of it
-//! ever touches the disk outside the keyring (ARCHITECTURE § 4.2, § 13).
+//! The session in the Secret Service (`gnome-keyring`, `KeePassXC` or `KWallet`): one item,
+//! attributes `application = pdrive` and `account = <name>`, whose secret is the session as JSON
+//! (tokens, key passphrase, this installation's `ClientUID`). Nothing of it ever touches the disk
+//! outside the keyring.
 //!
 //! The transport to the service is encrypted (Diffie-Hellman session, `dh-ietf1024-…`): another
 //! process of the user listening on the session bus does not see the secret go by.
+//!
+//! No D-Bus connection is kept: the item is read when the store opens, and each save opens a fresh
+//! connection, so a daemon running for weeks does not depend on an old one. A command the user
+//! runs may let a locked keyring open its unlock dialog; the daemon never does (a locked keyring
+//! is `Needs attention` and a new attempt a minute later; never a `create_item` on a locked
+//! collection, which would wait for a dialog nobody sees). Several pdrive items, or an unreadable
+//! one, are an explicit refusal (`pdrive logout` erases them).
 //!
 //! Like the imported session file, the item is used by one process at a time: an exclusive
 //! `flock` on `session.lock` in the state folder, held for the life of the store. Two processes
@@ -547,7 +554,7 @@ mod tests {
 
     /// A signed-out daemon holds the lock a few seconds while it looks in the keyring for the
     /// session `pdrive login` is about to store: the login waits instead of telling the user to
-    /// stop it (review 025, A6).
+    /// stop it.
     #[test]
     fn a_lock_released_meanwhile_is_taken_and_one_kept_is_refused() {
         let state = tempfile::tempdir().unwrap();

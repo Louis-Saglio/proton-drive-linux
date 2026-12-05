@@ -1,4 +1,4 @@
-//! The scan of the local folder (ticket 012): each kind of entry classified, an unreadable
+//! The scan of the local folder: each kind of entry classified, an unreadable
 //! folder `Unknown` for its own subtree only, an unreadable root an error, the inode kept across
 //! a rename, SHA-1 only on demand, and the root's identity and marker for the guard.
 
@@ -579,7 +579,7 @@ fn a_file_moved_back_and_forth_during_the_scans_is_never_missing_from_an_observa
     assert!(done > 0);
 }
 
-/// `look_along` (ticket 026): what the daemon compares with the synced state when inotify
+/// `look_along`: what the daemon compares with the synced state when inotify
 /// reports a path — each component from the root, classified as the scan classifies it, never
 /// through a link, ending at the first absent entry or the first that is not a folder.
 #[test]

@@ -1,4 +1,4 @@
-//! `pdrive init` and `pdrive sync --once` end to end (ticket 014): the real binary, the fake
+//! `pdrive init` and `pdrive sync --once` end to end: the real binary, the fake
 //! Proton server, a temporary home. Changes "made elsewhere" go through the binary's own
 //! diagnostic commands (`put`, `mv`, `rm`, `mkdir`), as another device would make them; the
 //! remote tree is read back independently of pdrive, by decrypting the fake server's state with
@@ -393,7 +393,7 @@ fn stats_count_what_the_run_sent_and_read() {
         stderr.contains("(0 resynced), 0 session refreshes, 0.0 s waiting for reads to catch up, "),
         "{stderr}"
     );
-    // The kernel's high-water mark of the process, last (ticket 022).
+    // The kernel's high-water mark of the process, last.
     let peak = stderr
         .trim_end()
         .split_once(" s in all, peak memory ")
@@ -754,7 +754,7 @@ fn sync_needs_init_and_init_refuses_outside_the_test_folder() {
 }
 
 // =============================================================================================
-// The remote side through the event stream (ticket 015), on the real adapter
+// The remote side through the event stream, on the real adapter
 // =============================================================================================
 
 #[test]

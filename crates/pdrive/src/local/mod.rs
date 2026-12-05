@@ -2,7 +2,8 @@
 //! actions behind the [`LocalFs`] port ([`fs::DiskFs`] on the disk, [`memory::MemoryFs`] for the
 //! orchestrator's tests), the XDG trash ([`trash`]), and the part file of `pdrive get`.
 //!
-//! What the port guarantees, whatever the implementation (ARCHITECTURE § 8):
+//! What the port guarantees, whatever the implementation (`docs/DEVELOPER_GUIDE.md § Executing an
+//! action safely`):
 //! - **nothing is ever replaced nor deleted**: a name is taken only if free
 //!   (`renameat2(RENAME_NOREPLACE)`, `mkdirat`), a file is replaced only by an exchange
 //!   (`RENAME_EXCHANGE`) whose outgoing version is checked afterwards, what goes away goes to the
@@ -116,7 +117,7 @@ pub enum SnapshotEntry {
 
 /// What a folder held when it was scanned: the engine only carries the folder's identity, and
 /// a folder that received or changed anything since must not go to the trash on the strength of
-/// an older observation (ticket 010).
+/// an older observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderSnapshot {
     identity: LocalInode,
@@ -235,7 +236,7 @@ pub struct Trashed {
 }
 
 /// The synced version a replacement expects to exchange out: only that version, proved by its
-/// content, is removed (ARCHITECTURE § 8.2).
+/// content, is removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncedVersion {
     pub state: LocalFileState,
@@ -317,7 +318,7 @@ pub struct StuckLeftover {
     pub reason: String,
 }
 
-/// What the startup cleanup of `.pdrive/tmp/` did (ARCHITECTURE § 9).
+/// What the startup cleanup of `.pdrive/tmp/` did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cleanup {
     /// Downloads that were never published: removed.
@@ -492,7 +493,7 @@ pub enum CleanTemporariesError {
     Io(#[source] std::io::Error),
 }
 
-/// The local side of the sync, as the orchestrator acts on it (ARCHITECTURE § 3, § 8). Each
+/// The local side of the sync, as the orchestrator acts on it. Each
 /// effect checks its precondition just before acting; a failed precondition is an error the
 /// orchestrator treats as "replan", never as a reason to force.
 pub trait LocalFs {

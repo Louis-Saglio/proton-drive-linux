@@ -1,16 +1,16 @@
-//! Real-account trial of `pdrive daemon` (ticket 023): the daemon syncs a temporary local folder
+//! Real-account trial of `pdrive daemon`: the daemon syncs a temporary local folder
 //! with `/proton-drive-linux-tests/daemon-<UTC time>` while files are created, edited, renamed,
 //! moved and deleted on this side; it is stopped by `SIGTERM` in the middle of uploads, the same
 //! kinds of changes are made "elsewhere" meanwhile, and the restarted daemon converges. `status`
 //! and `filestatus` are checked along the way; the delays local → Proton and Proton → local, and
 //! the requests per minute while idle, are measured.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14
+//! Ignored by default, never run by `gate.sh`. Rules: `DEVELOPER_GUIDE` § Tests on a real account
 //! (never spam Proton): a few small files,
 //! **one** pass, every request counted (`--stats` of the daemon and of `init`, `traffic()` of the
 //! probe) against a budget of [`BUDGET`]; the trial stops at the first warning or error of the
 //! daemon (`Offline`, `Error`, a file not synced…), at the first retried request (a 429 among
-//! them), or when the budget is spent. Run once per ticket, by hand, never at the same time as
+//! them), or when the budget is spent. Run by hand, once, never at the same time as
 //! another real test:
 //!
 //! ```text
@@ -20,8 +20,8 @@
 //!
 //! The daemon runs with the production delays (`PDRIVE_DAEMON_TIMINGS` is refused against
 //! Proton), the imported session, and a temporary `HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and
-//! `XDG_RUNTIME_DIR`: Louis's state, trash and control socket are never touched. Every line it
-//! writes is checked to hold no token.
+//! `XDG_RUNTIME_DIR`: the user's own state, trash and control socket are never touched. Every
+//! line it writes is checked to hold no token.
 //!
 //! **One session, one process at a time.** The daemon holds the session file's lock for its whole
 //! life, and two clients on one session could each rotate the other's tokens (a lost
@@ -60,7 +60,8 @@ use rustix::process::{Pid, Signal, kill_process};
 const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
 const KEY_PASSPHRASE_BASE64: &str = "c2FsdGVkLWtleS1wYXNzLW9mLXRoaXJ0eS1vbmUtYg==";
 
-/// Requests to Proton (API and blocks) the whole trial may send (ARCHITECTURE § 14).
+/// Requests to Proton (API and blocks) the whole trial may send (`DEVELOPER_GUIDE` § Tests on a
+/// real account).
 const BUDGET: u64 = 200;
 
 /// The rehearsal's delays: the same scenario in seconds rather than minutes.
@@ -280,8 +281,8 @@ fn pdrive(target: &Target<'_>, report: &mut Report, args: &[&str]) -> Output {
 
 /// `pdrive status`: must be `Up to date`, at once or within a run (the run of the step may still
 /// be finishing when it is asked). pdrive's own writes on this side (a download, a local move)
-/// no longer show as `Syncing` once that run is over (ticket 026, proved against the fake in
-/// `daemon.rs`; this trial predates it).
+/// do not show as `Syncing` once that run is over (proved against the fake in
+/// `daemon.rs`).
 fn up_to_date(target: &Target<'_>, report: &mut Report, step: &str) {
     let asked = Instant::now();
     loop {
@@ -1051,7 +1052,7 @@ fn scenario(target: &Target<'_>) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn daemon_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

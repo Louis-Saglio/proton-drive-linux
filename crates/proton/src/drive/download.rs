@@ -1,11 +1,16 @@
-//! Download of a file's active revision, verified before it can be published (note 03 § 10).
+//! Download of a file's active revision, verified before it can be published
+//! (docs/protocol/06-upload-download.md § Download).
 //!
-//! The official SDKs write blocks out as they arrive and check the manifest at the end (note 03
-//! § 14). pdrive checks the signed manifest **first**, from the hashes of the block listing, so
-//! that every block is compared to a hash its author signed before a byte of it is written; then
-//! at the end the total size and SHA-1 against what the author declared. The caller still writes
-//! to a temporary file and publishes it only when [`DriveClient::download`] returns `Ok`: a
-//! failure halfway leaves a partial file behind.
+//! The official SDKs write blocks out as they arrive and check the manifest at the end
+//! (docs/protocol/06-upload-download.md § Verification). pdrive checks the signed manifest
+//! **first**, from the hashes of the block listing, so that every block is compared to a hash its
+//! uploader signed before a byte of it is written; then at the end the total size and SHA-1 against
+//! what the uploader declared. The caller still writes to a temporary file and publishes it only
+//! when [`DriveClient::download`] returns `Ok`: a failure halfway leaves a partial file behind.
+//!
+//! A file without extended attributes (one exists on real accounts) is downloaded on the signed
+//! manifest alone: the report says `NotDeclared` or `Unreadable`, and the SHA-1 computed during
+//! the download becomes the synced state's.
 //!
 //! Memory: one encrypted block and its plaintext at a time, whatever the size of the file.
 
@@ -45,7 +50,7 @@ const BLOCKS_PER_PAGE: usize = 10;
 /// broken, and following it would never end.
 const MAX_BLOCKS: usize = 4 * 1024 * 1024;
 
-/// How the plaintext compares to a value its author declared in the extended attributes.
+/// How the plaintext compares to a value its uploader declared in the extended attributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclaredCheck {
     Matched,
@@ -69,7 +74,7 @@ pub struct DownloadReport {
     pub declared_size: DeclaredCheck,
     pub declared_sha1: DeclaredCheck,
     /// `ContentKeyPacketSignature`; reported, not blocking, like the SDKs: the signed manifest
-    /// already ties the content to its author.
+    /// already ties the content to its uploader.
     pub content_key_signature: VerificationResult,
 }
 
@@ -277,7 +282,8 @@ pub enum RevisionPageError {
 }
 
 impl DriveClient<'_> {
-    /// One page of the revision's blocks, from `from_index` (note 03 § 10.1).
+    /// One page of the revision's blocks, from `from_index` (docs/protocol/06-upload-download.md §
+    /// Revision and blocks (E13)).
     fn revision_page(
         &self,
         file: &SeenFile<'_>,
@@ -653,7 +659,7 @@ impl DriveClient<'_> {
                 .collect()
         };
         // Uploaders sort thumbnails by type (both SDKs); the JS SDK checks them in the order of
-        // the listing, the C# SDK sorted. Either order the author signed is the author's.
+        // the listing, the C# SDK sorted. Either order the uploader signed is the uploader's.
         let listed_order = manifest(&thumbnails);
         thumbnails.sort_by_key(|(kind, _)| *kind);
         let sorted_order = manifest(&thumbnails);
@@ -690,7 +696,8 @@ impl DriveClient<'_> {
                             DownloadSeenError::BlockDecryption { index, error }
                         })?;
                     }
-                    // The storage says an expired token is not found (note 03 § 10.5).
+                    // The storage says an expired token is not found
+                    // (docs/protocol/06-upload-download.md § Block (E14)).
                     Err(RequestError::Send(SendError::Api { failure, .. }))
                         if failure.status == 404 =>
                     {

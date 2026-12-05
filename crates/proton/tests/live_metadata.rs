@@ -1,7 +1,7 @@
 //! Real-account test of the metadata writes, inside the sandbox.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand:
+//! Ignored by default, never run by `gate.sh`. Rules: `docs/DEVELOPER_GUIDE.md` § Tests on a real
+//! account. Run once, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -44,7 +44,7 @@ use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore};
 
 /// Waits before listing again when a write is not visible yet: Drive may answer a write before
-/// its listing shows it (B118, note 12 § 4.3). The retries are counted in the report.
+/// its listing shows it (the community client's bug B118). The retries are counted in the report.
 const LISTING_RETRIES: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_secs(1),
@@ -480,7 +480,7 @@ fn rehearsal() -> (Report, FakeProton) {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see docs/DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn metadata_writes_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

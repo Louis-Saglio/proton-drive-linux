@@ -273,7 +273,8 @@ pub struct DecryptAndVerifyError(String);
 
 /// Decrypts a message signed inside (names, hash keys, extended attributes) and checks that
 /// signature with `verification_keys`. A bad signature is reported, never an error: the
-/// official clients still show the data (note 02 § 6.4).
+/// official clients still show the data (docs/protocol/04-nodes-and-keys.md § When a signature
+/// does not verify).
 pub(crate) fn decrypt_and_verify(
     message: &ArmoredMessage,
     decryption_keys: &[&UnlockedPrivateKey],
@@ -298,16 +299,18 @@ pub(crate) fn decrypt_and_verify(
 pub enum UnlockWithEncryptedPassphraseError {
     #[error("its passphrase cannot be decrypted: {0}")]
     Passphrase(DecryptMessageError),
-    // The official clients decode the passphrase as strict UTF-8 (note 02 § 4.4).
+    // The official clients decode the passphrase as strict UTF-8
+    // (docs/protocol/04-nodes-and-keys.md § S-KEY: unlocking a share or node key).
     #[error("its passphrase is not UTF-8 text")]
     PassphraseNotText,
     #[error(transparent)]
     Key(UnlockKeyError),
 }
 
-/// Unlocks a share or node key whose passphrase is a message encrypted to `decryption_keys`
-/// (the parent's key) with a detached signature (sequence S-KEY, note 02 § 4.4). The result of
-/// the signature check comes with the key; it never prevents the unlocking.
+/// Unlocks a share or node key whose passphrase is a message encrypted to `decryption_keys` (the
+/// parent's key) with a detached signature (sequence S-KEY, docs/protocol/04-nodes-and-keys.md §
+/// S-KEY: unlocking a share or node key). The result of the signature check comes with the key; it
+/// never prevents the unlocking.
 pub(crate) fn unlock_with_encrypted_passphrase(
     key: &LockedPrivateKey,
     passphrase: &ArmoredMessage,
@@ -331,8 +334,9 @@ pub(crate) fn unlock_with_encrypted_passphrase(
     Ok((unlocked, verification))
 }
 
-/// The key of a folder's `NameHash`es: opaque bytes, used as they decrypt (the JS SDK makes
-/// 44 base64 characters, the C# SDK 32 raw bytes; both coexist, note 02 § 7.2).
+/// The key of a folder's `NameHash`es: opaque bytes, used as they decrypt (the JS SDK makes 44
+/// base64 characters, the C# SDK 32 raw bytes; both coexist, docs/protocol/04-nodes-and-keys.md §
+/// Name hash).
 pub struct NameHashKey(Zeroizing<Vec<u8>>);
 
 impl NameHashKey {
@@ -360,7 +364,8 @@ impl NameHash {
 
     /// As the server sent it (`NameHash`): kept byte for byte, because it goes back as the
     /// `OriginalHash` of a rename or move and must be the server's, not a recomputed one (an old
-    /// client may have hashed another form of the name, note 02 § 9.2).
+    /// client may have hashed another form of the name, docs/protocol/05-metadata-writes.md §
+    /// Rename).
     pub(crate) fn from_server(hash: String) -> Self {
         Self(hash)
     }
@@ -394,15 +399,16 @@ pub fn name_hash(parent_hash_key: &NameHashKey, name: &str) -> NameHash {
     NameHash(hex)
 }
 
-// ----- Writing: the primitives P1 to P6 of note 02 § 3.2 -----
+// ----- Writing: the primitives P1 to P6 (docs/protocol/03-cryptography.md) -----
 
-/// Generated keys are dated this much before the server's clock (ARCHITECTURE § 4.1): a key
-/// "from the future" makes the server refuse what it signs (200501), which is what a local clock
-/// a few seconds ahead would cause.
+/// Generated keys are dated this much before the server's clock (docs/protocol/03-cryptography.md §
+/// Clock): a key "from the future" makes the server refuse what it signs (200501), which is what a
+/// local clock a few seconds ahead would cause.
 const KEY_BACKDATING_SECONDS: u64 = 60;
 
 /// The symmetric key of one encrypted message. A rename or a move must reuse the session keys of
-/// the node's name and passphrase (note 02 § 4.3): shares pointing at the node depend on them.
+/// the node's name and passphrase (docs/protocol/04-nodes-and-keys.md § Session keys reused for
+/// life): shares pointing at the node depend on them.
 pub(crate) struct SessionKey(proton_rpgp::SessionKey);
 
 impl fmt::Debug for SessionKey {
@@ -477,11 +483,12 @@ pub enum GenerateNodeKeyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyPurpose {
     /// A folder's key: no AEAD preference (the SDKs force everything but file content to
-    /// `SEIPDv1`, note 03 § 2).
+    /// `SEIPDv1`, docs/protocol/06-upload-download.md § Who encrypts and signs what).
     Folder,
     /// A file's key announces `SEIPDv2` and the AEAD suites, like the official clients' (JS
-    /// `aeadProtect: true`, C# `PgpProfile.ProtonAead`, note 02 § 3.2). Still a v4 key: rclone's
-    /// v6 node keys made files the official apps could not read (note 03 § 14).
+    /// `aeadProtect: true`, C# `PgpProfile.ProtonAead`, docs/protocol/03-cryptography.md §
+    /// Primitives). Still a v4 key: rclone's v6 node keys made files the official apps could not
+    /// read (docs/protocol/03-cryptography.md § AEAD: the "crypto 1.5" format).
     File,
 }
 
@@ -532,8 +539,8 @@ pub(crate) enum Compression {
 }
 
 /// P4: `data` encrypted to `recipient` (under `session_key` when given, a new one otherwise) and
-/// signed inside by `signer`, as a binary literal, never AEAD (only file content is, note 02
-/// § 3.2). For names, hash keys and extended attributes.
+/// signed inside by `signer`, as a binary literal, never AEAD (only file content is,
+/// docs/protocol/03-cryptography.md § Primitives). For names, hash keys and extended attributes.
 pub(crate) fn encrypt_signed(
     data: &[u8],
     recipient: &PublicKey,
@@ -602,7 +609,7 @@ pub(crate) fn encrypt_with_detached_signature(
     Ok((ArmoredMessage(message), DetachedSignature(signature)))
 }
 
-// ----- File content: the primitives of the download (note 03 §§ 2, 10) -----
+// ----- File content: the download primitives (06-upload-download.md § Download) -----
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not a readable OpenPGP public key: {0}")]
@@ -650,8 +657,8 @@ pub(crate) fn verify_content_key(
 #[error("the block cannot be decrypted with the file's content key: {0}")]
 pub struct DecryptBlockError(String);
 
-/// Decrypts one block: a lone `OpenPGP` data packet, `SEIPDv1` or `SEIPDv2` as the session key says,
-/// whose integrity (modification detection code, or AEAD tags) the decryption itself checks:
+/// Decrypts one block: a lone `OpenPGP` data packet, `SEIPDv1` or `SEIPDv2` as the session key
+/// says, whose integrity (modification detection code, or AEAD tags) the decryption itself checks:
 /// a block that was altered or cut short is an error, never shorter plaintext.
 pub(crate) fn decrypt_block(
     data_packet: &[u8],
@@ -665,11 +672,11 @@ pub(crate) fn decrypt_block(
         .map_err(|error| DecryptBlockError(error.to_string()))
 }
 
-// ----- File content: the primitives of the upload (note 03 §§ 2–6) -----
+// ----- File content: the upload primitives (06-upload-download.md § Blocks) -----
 
-/// The content key of a new file: a session key for `SEIPDv2`, AES-256 (and then GCM, the
-/// library's suite for a 32-byte key, as the SDKs write it: note 03 § 2), like
-/// `PgpSessionKey.GenerateForAead()` of the C# SDK.
+/// The content key of a new file: a session key for `SEIPDv2`, AES-256 (and then GCM, the library's
+/// suite for a 32-byte key, as the SDKs write it: docs/protocol/06-upload-download.md § Who
+/// encrypts and signs what), like `PgpSessionKey.GenerateForAead()` of the C# SDK.
 pub(crate) fn generate_content_key() -> SessionKey {
     SessionKey(proton_rpgp::SessionKey::generate_for_seipdv2(
         proton_rpgp::pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
@@ -694,10 +701,10 @@ pub enum ContentKeyPacketError {
     Sign(String),
 }
 
-/// `ContentKeyPacket` and `ContentKeyPacketSignature` (note 03 § 3, U2.6): the content key
-/// encrypted to the file's own key (binary key packets; a PKESK v6 for a `SEIPDv2` key, even to
-/// a v4 key), and a detached signature of its raw bytes by the file's key
-/// (`NewFileDraftProvider.cs:120,143`).
+/// `ContentKeyPacket` and `ContentKeyPacketSignature` (docs/protocol/06-upload-download.md § U2 —
+/// keys and name): the content key encrypted to the file's own key (binary key packets; a PKESK v6
+/// for a `SEIPDv2` key, even to a v4 key), and a detached signature of its raw bytes by the file's
+/// key (`NewFileDraftProvider.cs:120,143`).
 pub(crate) fn content_key_packet(
     content_key: &SessionKey,
     file_key: &UnlockedPrivateKey,
@@ -738,10 +745,11 @@ pub(crate) fn sign_detached(
 #[error("cannot encrypt the block: {0}")]
 pub struct EncryptBlockError(String);
 
-/// One block of content (note 03 § 4.2, `ContentEncryptionOperations.cs:135-184`): the lone data
-/// packet under the content key, no key packet, uncompressed, appended to `out` (so that the
-/// caller can frame it without a copy); returns the binary detached signature of the plaintext
-/// by `signer` (the address key), which is not part of the block.
+/// One block of content (docs/protocol/06-upload-download.md § Encryption,
+/// `ContentEncryptionOperations.cs:135-184`): the lone data packet under the content key, no key
+/// packet, uncompressed, appended to `out` (so that the caller can frame it without a copy);
+/// returns the binary detached signature of the plaintext by `signer` (the address key), which is
+/// not part of the block.
 pub(crate) fn encrypt_block(
     plaintext: &[u8],
     content_key: &SessionKey,
@@ -766,9 +774,10 @@ pub(crate) fn encrypt_block(
 #[error("cannot encrypt the block: {0}")]
 pub struct EncryptBlockSignatureError(String);
 
-/// `EncSignature` of a block (note 03 § 4.3): its signature encrypted to the file's key under a
-/// fresh session key, never AEAD, as the C# SDK and rclone make it. Deprecated by the API but
-/// still sent by both SDKs, and checked by the Go clients when they download.
+/// `EncSignature` of a block (docs/protocol/06-upload-download.md § `EncSignature`): its signature
+/// encrypted to the file's key under a fresh session key, never AEAD, as the C# SDK and rclone make
+/// it. Deprecated by the API but still sent by both SDKs, and checked by the Go clients when they
+/// download.
 pub(crate) fn encrypt_block_signature(
     signature: &[u8],
     file_key: &PublicKey,
@@ -867,7 +876,8 @@ impl LoginPassword {
         Self(Zeroizing::new(password))
     }
 
-    /// In one-password mode, the same password locks the keys (note 04 § 5.1).
+    /// In one-password mode, the same password locks the keys (docs/protocol/02-authentication.md §
+    /// Key passphrase).
     #[must_use]
     pub fn as_key_password(&self) -> KeyPassword {
         KeyPassword::new(self.0.as_str().to_owned())
@@ -880,8 +890,9 @@ impl fmt::Debug for LoginPassword {
     }
 }
 
-/// The SRP password hash versions pdrive accepts: the salted ones, the only ones the official
-/// SDK modules handle (note 04 § 3.5). Older accounts are upgraded by one sign-in on the web.
+/// The SRP password hash versions pdrive accepts: the salted ones, the only ones the official SDK
+/// modules handle (docs/protocol/02-authentication.md § SRP versions). Older accounts are upgraded
+/// by one sign-in on the web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrpVersion {
     V3,

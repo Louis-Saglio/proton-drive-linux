@@ -1,4 +1,4 @@
-//! Names of conflict copies (ARCHITECTURE § 6.3).
+//! Names of conflict copies (`DEVELOPER_GUIDE` § Conflicts and conflicted-copy names).
 
 #![cfg(test)]
 
@@ -188,7 +188,8 @@ fn swap_names_are_hidden_and_free() {
     );
 }
 
-/// A row already parked for this name keeps its parking name (ticket 011, livelock).
+/// A row already parked for this name keeps its parking name: a new one every cycle would never
+/// settle.
 #[test]
 fn parking_names_are_recognized_as_such() {
     let original = name("a");
@@ -230,7 +231,7 @@ fn the_names_it_gives_are_recognized_as_conflict_copies_and_only_those() {
         }
     }
     let spaced = ConflictLabel {
-        device: DeviceName::new("Louis's laptop".to_owned()).unwrap(),
+        device: DeviceName::new("Sam's laptop".to_owned()).unwrap(),
         ..label()
     };
     let made =
@@ -240,7 +241,7 @@ fn the_names_it_gives_are_recognized_as_conflict_copies_and_only_those() {
         "rapport.pdf",
         "rapport (copy).pdf",
         "rapport (conflicted copy).pdf",
-        // Dropbox's own: no time.
+        // Another tool's conflict name: no time.
         "demo (Thor's conflicted copy 2014-09-14).png",
         "x (conflicted copy laptop 2026-11-28 14300).txt",
         "x (conflicted copy 2026-11-28 143005).txt",

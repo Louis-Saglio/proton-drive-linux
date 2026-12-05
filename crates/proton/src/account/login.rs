@@ -1,8 +1,9 @@
-//! Signing in with the password, as the official native clients do (note 04 § 3–6): SRP
-//! (`auth/v4/info`, `auth/v4`), then the second factor if the account has one (`auth/v4/2fa`),
-//! then the key salts while the sign-in window keeps their route open (`core/v4/keys/salts`), the
-//! user and its addresses, and the second password if the account has two; the key passphrase
-//! is derived and proven by unlocking the primary user key before anything is handed back.
+//! Signing in with the password, as the official native clients do
+//! (docs/protocol/02-authentication.md § Password sign-in): SRP (`auth/v4/info`, `auth/v4`), then
+//! the second factor if the account has one (`auth/v4/2fa`), then the key salts while the sign-in
+//! window keeps their route open (`core/v4/keys/salts`), the user and its addresses, and the second
+//! password if the account has two; the key passphrase is derived and proven by unlocking the
+//! primary user key before anything is handed back.
 //!
 //! A typed state machine: each step can only be reached from the one before it, and each state
 //! owns what the next step needs (the password only as long as it is needed). Nothing is ever
@@ -617,9 +618,9 @@ struct RawKeySalt {
     key_salt: Option<String>,
 }
 
-/// What the session opened with full scope gives, read at once: the salts' route is only open
-/// for a while after a password sign-in (note 04 § 5.2), and a second password may take the
-/// user some time to type.
+/// What the session opened with full scope gives, read at once: the salts' route is only open for a
+/// while after a password sign-in (docs/protocol/02-authentication.md § Key passphrase), and a
+/// second password may take the user some time to type.
 struct OpenedAccount {
     name: AccountName,
     user_keys: Vec<LockedUserKey>,
@@ -892,7 +893,8 @@ pub enum Revocation {
 #[error("cannot revoke the session: {0}")]
 pub struct LogoutError(#[source] RequestError);
 
-/// `DELETE auth/v4`: revokes the session, as the official CLI does not (note 04 § 7.3).
+/// `DELETE auth/v4`: revokes the session, as the official CLI does not
+/// (docs/protocol/02-authentication.md § Revocation).
 pub fn logout(client: &AuthenticatedClient) -> Result<Revocation, LogoutError> {
     match client.request(&Route::LOGOUT, None) {
         Ok(_) => Ok(Revocation::Revoked),

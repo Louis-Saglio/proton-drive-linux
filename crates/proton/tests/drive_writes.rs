@@ -161,7 +161,8 @@ fn well_formed(inspected: &InspectedNode, expected_name: &str) {
     assert!(inspected.name_hash_matches, "{inspected:?}");
 }
 
-/// P1 of note 02 § 3.2: 32 random bytes as standard base64 with padding, 44 characters.
+/// P1 (docs/protocol/03-cryptography.md § Primitives): 32 random bytes as standard base64 with
+/// padding, 44 characters.
 fn sdk_format(text: &[u8]) -> bool {
     text.len() == 44
         && text.ends_with(b"=")

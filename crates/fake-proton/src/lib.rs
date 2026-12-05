@@ -6,13 +6,13 @@
 //!
 //! Each rule cites where it comes from and how sure we are: `[V]` verified in official code,
 //! `[R]` reported by third parties against the real server, `[O]` observed by pdrive's own
-//! real-account tests (`crates/proton/tests/live_*.rs`, the ticket says when), `[S]` our
+//! real-account tests (`crates/proton/tests/live_*.rs`), `[S]` our
 //! assumption, in which case the fake is deliberately stricter than the real server is known
 //! to be.
 //!
 //! This crate is never linked into the `pdrive` binary.
 //!
-//! See `ARCHITECTURE.md` at the repository root.
+//! See `docs/DEVELOPER_GUIDE.md` § Building and testing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -163,7 +163,8 @@ pub enum Fault {
     /// Wait before processing the request normally.
     Delay(Duration),
     /// Process the request at once, then wait before answering: a write that happened but whose
-    /// answer a client that gives up sooner never gets (a lost commit answer, note 08 § 5.2).
+    /// answer a client that gives up sooner never gets (a lost commit answer,
+    /// docs/protocol/06-upload-download.md § Lost commit response).
     AnswerLate(Duration),
     /// Answer 200 with a body of this many bytes, without processing the request: a broken
     /// server or proxy that sends more than any answer can hold.
@@ -230,7 +231,7 @@ struct State {
     /// The volume's event stream, derived from every change of the Drive.
     journal: events::Journal,
     /// `volumes/{id}/links` answers from this older Drive for so many more batches: a read that
-    /// lags behind the writes ([R] note 10 § 8.2, I6).
+    /// lags behind the writes ([R] docs/protocol/07-events.md § Pitfalls of the service, I6).
     stale_links: Option<(u32, FakeDrive)>,
 }
 
@@ -291,7 +292,7 @@ pub enum ListenError {
 /// A server on `127.0.0.1:port` (0: any free port) whose connections send each write at once.
 /// `tiny_http` writes a response of more than 1 KiB in two writes; with Nagle's algorithm the
 /// second waits for the client's delayed acknowledgement of the first, 40 ms on Linux, which
-/// made a sync of a thousand files spend minutes waiting (ticket 022). Linux gives an accepted
+/// made a sync of a thousand files spend minutes waiting. Linux gives an accepted
 /// connection the `TCP_NODELAY` of its listening socket.
 fn listen(port: u16) -> Result<tiny_http::Server, ListenError> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(ListenError::Bind)?;
@@ -732,7 +733,8 @@ impl FakeProton {
         self.shared.state().journal.forget_cursors();
     }
 
-    /// The cursor moves on with no event for the user (note 10 § 4, « avance à vide »).
+    /// The cursor moves on with no event for the user (docs/protocol/07-events.md § Guarantees, row
+    /// "Empty advance").
     pub fn advance_events_silently(&self) {
         self.shared.state().journal.advance_silently();
     }
@@ -996,7 +998,8 @@ fn respond(request: tiny_http::Request, reply: Reply) {
 }
 
 /// `external-drive-{name}@{major}.{minor}.{patch}[-{channel}][+{suffix}]`, name in lowercase
-/// letters, digits and underscores ([V] `refs/sdk/README.md:49-62`).
+/// letters, digits and underscores ([V]
+/// <https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/README.md#L49-L62>).
 fn is_well_formed_app_version(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("external-drive-") else {
         return false;
@@ -1038,7 +1041,7 @@ fn leaves_links_alone(request: &RecordedRequest) -> bool {
 /// [`route`], and the events of whatever it changed.
 fn route_recorded(state: &mut State, request: &RecordedRequest) -> Reply {
     // Comparing the whole Drive before and after every request made a tree of 50 000 links
-    // quadratic to serve (ticket 022); a request that cannot change a link skips it, unless a
+    // quadratic to serve; a request that cannot change a link skips it, unless a
     // test changes the Drive at a block fetch.
     if leaves_links_alone(request) && state.change_at_fetch.is_none() {
         return route(state, request);
@@ -1051,7 +1054,8 @@ fn route_recorded(state: &mut State, request: &RecordedRequest) -> Reply {
 
 fn route(state: &mut State, request: &RecordedRequest) -> Reply {
     // [V] mandatory on every request; missing: 400, Code 5001 (go-proton-api
-    // `server/router.go:170-178`). Malformed: [R] 400, Code 2064 (RESEARCH.md).
+    // `server/router.go:170-178`). Malformed: [R] 400, Code 2064 (docs/protocol/01-api.md §
+    // x-pm-appversion).
     match request.header("x-pm-appversion") {
         None => return Reply::error(400, 5001, "Missing x-pm-appversion header"),
         Some(value) if !is_well_formed_app_version(value) => {
@@ -1134,7 +1138,8 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
     }
 }
 
-/// [V] 2501 for a volume, share or link that does not exist or is not active (note 02 § 12).
+/// [V] 2501 for a volume, share or link that does not exist or is not active
+/// (docs/protocol/01-api.md § Error codes).
 fn not_exists() -> Reply {
     Reply::error(422, 2501, "The requested item does not exist")
 }
@@ -1439,7 +1444,7 @@ fn my_files(drive: &FakeDrive) -> Reply {
             "Passphrase": drive.share.passphrase,
             "PassphraseSignature": drive.share.passphrase_signature,
             "AddressID": drive.share.address_id,
-            // [O] present and null on the real "My files" share (ticket 004).
+            // [O] present and null on the real "My files" share.
             "InviteeSharePassphraseSessionKeySignature": null,
             "InviterSharePassphraseKeyPacketSignature": null,
         },
@@ -1449,8 +1454,8 @@ fn my_files(drive: &FakeDrive) -> Reply {
 
 /// [V] `ListChildrenResponseDto` (`driveTypes.ts:4432-4444`): IDs only, `AnchorID` = last ID
 /// of the page, `More`. [O] `AnchorID` is set on the last page too (`More` false), and an
-/// `AnchorID` sent back, `=` encoded `%3D`, means "after this ID" (ticket 004). [O] trashed
-/// children are not listed (ticket 005: a folder just trashed vanished from its parent's
+/// `AnchorID` sent back, `=` encoded `%3D`, means "after this ID". [O] trashed
+/// children are not listed (a folder just trashed vanished from its parent's
 /// listing at once, and was back at once after its restoration).
 fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> Reply {
     let is_folder = drive
@@ -1494,7 +1499,8 @@ fn children(drive: &FakeDrive, folder: &str, query: &str, page_size: usize) -> R
     }))
 }
 
-/// [V] `LoadLinkDetailsResponseDto`: unknown IDs are left out, not an error (note 02 § 6.2).
+/// [V] `LoadLinkDetailsResponseDto`: unknown IDs are left out, not an error
+/// (docs/protocol/04-nodes-and-keys.md § Loading nodes in batches).
 fn links(drive: &FakeDrive, body: &[u8], missing: &[String]) -> Reply {
     let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return Reply::error(400, 2001, "Body is not JSON");
@@ -1547,7 +1553,7 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
         "File": link.file.as_ref().map(|file| json!({
             "MediaType": file.media_type,
             "TotalEncryptedSize": file.total_encrypted_size,
-            // [O] both strings on the real files (ticket 004).
+            // [O] both strings on the real files.
             "ContentKeyPacket": file.content_key_packet,
             "ContentKeyPacketSignature": file.content_key_packet_signature,
             "ActiveRevision": file.active_revision.as_ref().map(|revision| json!({
@@ -1558,9 +1564,9 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
                 "XAttr": revision.xattr,
                 "Thumbnails": [],
                 "SignatureEmail": revision.signature_email,
-                // [O] a string on the real files (ticket 004).
+                // [O] a string on the real files.
                 "ManifestSignature": revision.manifest_signature,
-                // [O] present on real files (ticket 004).
+                // [O] present on real files.
                 "Photo": null,
                 "IsImported": false,
                 "ThirdParty": false,
@@ -1568,7 +1574,7 @@ fn link_details(drive: &FakeDrive, link: &FakeLink) -> Value {
             })),
         })),
         "Album": null,
-        // [O] null even for the root of "My files", whose share is its own (ticket 004).
+        // [O] null even for the root of "My files", whose share is its own.
         "Sharing": null,
         "Membership": null,
     })

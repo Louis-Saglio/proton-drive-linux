@@ -1,12 +1,15 @@
-//! inotify on the synced folder (ARCHITECTURE § 7.1, ticket 017): one watch per folder, added as
-//! folders appear. The events are never read as operations: they only say *which paths* changed
-//! and *when*, which tells the daemon that a scan is worth doing and which files are still being
-//! written (the scan itself is the truth). Whatever makes events go missing — the kernel's queue
-//! overflowing, the watch limit, the root unmounted — is said to the daemon, which then scans
-//! everything instead of trusting the silence.
+//! inotify on the synced folder (`docs/DEVELOPER_GUIDE.md § Change detection, local`): one watch
+//! per folder, added as folders appear. The events are never read as operations: they only say
+//! *which paths* changed and *when*, which tells the daemon that a scan is worth doing and which
+//! files are still being written (the scan itself is the truth). Whatever makes events go missing —
+//! the kernel's queue overflowing, the watch limit, the root unmounted — is said to the daemon,
+//! which then scans everything instead of trusting the silence.
 //!
 //! The watcher runs on its own thread so that the kernel's queue is drained while the daemon's
 //! control thread is busy (a long transfer): events pile up in the channel, not in the kernel.
+//!
+//! A folder that vanished or is no longer a folder when its watch is added (`ENOENT`, `ENOTDIR`,
+//! `ELOOP`) has nothing to watch and is not held as unwatched.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -58,7 +61,7 @@ pub enum Coverage {
     Unavailable(Errno),
 }
 
-/// What the watcher asks of the kernel for each folder (ARCHITECTURE § 7.1).
+/// What the watcher asks of the kernel for each folder.
 const EVENTS: WatchFlags = WatchFlags::CREATE
     .union(WatchFlags::DELETE)
     .union(WatchFlags::MOVED_FROM)
@@ -471,8 +474,8 @@ mod tests {
     }
 
     /// A folder the kernel refuses to watch (here `EACCES`) is not called watched, and is
-    /// watched once it can be: before, it stayed unwatched with a `Complete` coverage, its
-    /// changes seen only by the scan of every 6 hours (review 025, B6).
+    /// watched once it can be: otherwise its changes would be seen only by the full scan of
+    /// every 6 hours.
     #[test]
     fn a_folder_refused_a_watch_is_said_unwatched_and_watched_again_later() {
         let scratch = tempfile::tempdir().unwrap();

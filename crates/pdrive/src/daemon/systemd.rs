@@ -1,6 +1,7 @@
 //! The two things the daemon tells systemd (`Type=notify`): `READY=1` once it is up, `STOPPING=1`
 //! when it starts to stop. One datagram to `$NOTIFY_SOCKET` each, by the standard library: the
-//! protocol is that line and nothing more (ARCHITECTURE § 2, `sd-notify` refused).
+//! protocol is that line and nothing more (`sd-notify` refused, `DEVELOPER_GUIDE` § Dependency
+//! policy).
 
 use std::ffi::OsStr;
 use std::os::linux::net::SocketAddrExt;

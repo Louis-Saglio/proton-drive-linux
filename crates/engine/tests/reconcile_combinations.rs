@@ -1,5 +1,5 @@
-//! Harder combinations of the rules of ARCHITECTURE § 6.3: conflicts after moves, nested
-//! salvages, moves into deleted folders, rotations and swaps of folders.
+//! Harder combinations of the rules of `DEVELOPER_GUIDE` § Reconciliation: conflicts after moves,
+//! nested salvages, moves into deleted folders, rotations and swaps of folders.
 
 #![cfg(test)]
 

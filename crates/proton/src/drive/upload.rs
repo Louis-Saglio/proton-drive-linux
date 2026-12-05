@@ -1,22 +1,30 @@
-//! Upload of a new file, in the format the official clients write today ("crypto 1.5", note 03
-//! § 3): a file key that announces AEAD, a `SEIPDv2` content key in a PKESK v6, blocks of 4 MiB
-//! encrypted under it and signed by the share's address, a verification token per block, a
-//! signed manifest and signed extended attributes; and upload of a new revision of an existing
-//! file (note 03 § 7), under the file's own key and content key, so in the format of its first
-//! revision (`SEIPDv1` stays `SEIPDv1`).
+//! Upload of a new file, in the format the official clients write today ("crypto 1.5",
+//! docs/protocol/06-upload-download.md § Upload of a new file): a file key that announces AEAD, a
+//! `SEIPDv2` content key in a PKESK v6, blocks of 4 MiB encrypted under it and signed by the
+//! share's address, a verification token per block, a signed manifest and signed extended
+//! attributes; and upload of a new revision of an existing file
+//! (docs/protocol/06-upload-download.md § New revision of an existing file), under the file's own
+//! key and content key, so in the format of its first revision (`SEIPDv1` stays `SEIPDv1`).
 //!
 //! Four rules matter more than the rest:
 //! - a new revision is only ever created on top of the revision the caller saw
 //!   (`CurrentRevisionID`, checked by a fresh read first and by the server then): a revision
 //!   another device committed meanwhile is never overwritten (the community client's bug B249);
 //! - every block is checked before it leaves: it must decrypt, with the server's copy of the
-//!   content key, back to the plaintext read (the JS SDK's check, note 03 § 4.4), so that a key
-//!   the server would not give back, or a damaged encryption, never reaches the storage;
+//!   content key, back to the plaintext read (the JS SDK's check, see
+//!   docs/protocol/06-upload-download.md § Verification token), so that a key the server would not
+//!   give back, or a damaged encryption, never reaches the storage;
 //! - a draft is deleted only if it is pdrive's own, after reading it back as a draft: the one an
 //!   upload created and could not finish, or one left by an earlier run that bears this
 //!   installation's `ClientUID`; another client's draft is never touched;
 //! - the commit is sent once; if its answer is lost, the file is read back and the answer is
-//!   what the server holds, never a second commit (note 03 § 6.4).
+//!   what the server holds, never a second commit (docs/protocol/06-upload-download.md § Lost
+//!   commit response).
+//!
+//! A stale `CurrentRevisionID` is refused by the real server with 409/2511 and no `Details`;
+//! pdrive does not rely on that code: any refusal of a revision draft is followed by a re-read,
+//! and a changed active revision is `RevisionChanged`. The replaced revision becomes obsolete and
+//! stays in the file's history; pdrive never deletes an obsolete revision.
 //!
 //! Memory: one block of plaintext, its encrypted copy and, while it is checked, its decryption,
 //! whatever the size of the file.
@@ -56,10 +64,12 @@ use crate::sandbox::{
 };
 use crate::session::{ClientUid, RequestError};
 
-/// Plaintext bytes per block: 4 MiB, like every official client (note 03 § 4.1).
+/// Plaintext bytes per block: 4 MiB, like every official client
+/// (docs/protocol/06-upload-download.md § Splitting).
 pub const UPLOAD_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
-/// What the official clients put in `MIMEType` when they do not know better (note 03 § 3).
+/// What the official clients put in `MIMEType` when they do not know better
+/// (docs/protocol/06-upload-download.md § U3 — draft).
 const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// Media types by lowercase extension. The web app previews a file, and picks its icon, from
@@ -174,7 +184,8 @@ fn intended_upload_size(size: ByteCount) -> Option<u64> {
         .then(|| size.get() / INTENDED_SIZE_PRECISION * INTENDED_SIZE_PRECISION)
 }
 
-/// Whose draft a 2500 names, if it names one (note 03 § 7.3).
+/// Whose draft a 2500 names, if it names one (docs/protocol/06-upload-download.md § Draft
+/// conflicts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DraftHolder {
     /// This installation's: same `ClientUID`.
@@ -773,7 +784,8 @@ impl DriveClient<'_> {
         let sha1 = Sha1Digest::from_bytes(sha1.finalize().into());
         let blocks = block_sizes.len();
 
-        // Thumbnails would come first, sorted by type; pdrive sends none (note 03 § 6.1).
+        // Thumbnails would come first, sorted by type; pdrive sends none
+        // (docs/protocol/06-upload-download.md § Manifest).
         let manifest_signature = sign_detached(&manifest, draft.signer, now)
             .map_err(|error| Failure::Abort(AbortCause::Manifest(error)))?;
         let mut common = serde_json::Map::new();
@@ -865,8 +877,8 @@ pub enum UploadBlockError {
 
 impl DriveClient<'_> {
     /// One block: encrypted, checked (re-encrypted once if the check fails, like both SDKs,
-    /// note 03 § 4.4), announced with its verification token, sent. Returns the SHA-256 of the
-    /// encrypted block, which the manifest signs.
+    /// docs/protocol/06-upload-download.md § Verification token), announced with its verification
+    /// token, sent. Returns the SHA-256 of the encrypted block, which the manifest signs.
     fn upload_block(
         &self,
         draft: &Draft<'_>,
@@ -929,8 +941,9 @@ impl DriveClient<'_> {
         loop {
             match self.client.upload_block(&url, &storage_token, &framed) {
                 Ok(_) => return Ok(hash),
-                // The storage says an expired token is not found (note 03 § 4.7): a new URL for
-                // the same block, once, like the C# SDK.
+                // The storage says an expired token is not found
+                // (docs/protocol/06-upload-download.md § Expiry and retries): a new URL for the
+                // same block, once, like the C# SDK.
                 Err(RequestError::Send(SendError::Api { failure, .. }))
                     if failure.status == 404 =>
                 {
@@ -972,7 +985,8 @@ pub enum UploadLinkError {
 }
 
 impl DriveClient<'_> {
-    /// `POST drive/blocks` for one block (note 03 § 4.5): its storage URL and token, checked.
+    /// `POST drive/blocks` for one block (docs/protocol/06-upload-download.md § Upload URLs (E5)):
+    /// its storage URL and token, checked.
     fn upload_link(
         &self,
         request: &str,
@@ -1415,8 +1429,9 @@ impl DriveClient<'_> {
         let key_packet = STANDARD
             .decode(key_packet.as_bytes())
             .map_err(|_| UploadRevisionSeenError::ContentKeyNotBase64)?;
-        // The file's own content key: its session key says `SEIPDv1` or `SEIPDv2`, and the
-        // blocks follow (the server refuses a revision in another format, note 08 § 5.1 l. 26).
+        // The file's own content key: its session key says `SEIPDv1` or `SEIPDv2`, and the blocks
+        // follow (the server refuses a revision in another format,
+        // docs/protocol/08-server-behavior.md § Checks the real server makes, rule 26).
         let content_key = decrypt_content_key(&key_packet, &file_key)
             .map_err(UploadRevisionSeenError::ContentKey)?;
 
@@ -1475,7 +1490,8 @@ impl DriveClient<'_> {
                 return Err(UploadRevisionSeenError::DraftUnknown(error));
             }
             // A refusal without a draft named: the code of a stale `CurrentRevisionID` is not
-            // documented (409, note 03 § 7.2), so the file says what happened.
+            // documented (409, docs/protocol/06-upload-download.md § Optimistic control), so the
+            // file says what happened.
             let reread = read_links(
                 self.client,
                 &self.my_files.volume,

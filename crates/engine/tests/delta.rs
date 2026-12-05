@@ -1,4 +1,4 @@
-//! Pairing and deltas (ARCHITECTURE § 6.2).
+//! Pairing and deltas (`DEVELOPER_GUIDE` § Pairing and identity).
 
 #![cfg(test)]
 
@@ -157,7 +157,7 @@ fn absent_under_an_unreadable_folder_is_unknown() {
 /// Locally, a complete scan sees whatever left a deleted folder (by inode): what is absent
 /// below it is deleted with it. Remotely, a node may have left the folder before its trash and
 /// be missing from the mirror since: each node needs its own verdict, which the mirror gives by
-/// cascading the folder's onto what it knew (ticket 011).
+/// cascading the folder's onto what it knew.
 #[test]
 fn absent_under_a_deleted_folder_is_deleted_locally_but_needs_its_own_proof_remotely() {
     let mut world = base();
@@ -239,7 +239,7 @@ fn a_remote_revision_without_sha1_is_an_edit() {
     assert_eq!(deltas(&world, "b.txt"), (Delta::Unchanged, Delta::Edited));
 }
 
-/// § 9: pdrive downloaded a node it was restoring and stopped before recording it.
+/// Crash recovery: pdrive downloaded a node it was restoring and stopped before recording it.
 #[test]
 fn a_local_restore_is_found_again_at_the_remote_place() {
     let mut world = base();
@@ -264,7 +264,7 @@ fn a_different_content_at_the_remote_place_is_not_the_restore() {
     );
 }
 
-/// § 9: pdrive uploaded a node it was restoring and stopped before recording it.
+/// Crash recovery: pdrive uploaded a node it was restoring and stopped before recording it.
 #[test]
 fn a_remote_restore_is_found_again_at_the_local_place() {
     let mut world = base();

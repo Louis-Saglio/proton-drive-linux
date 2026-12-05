@@ -1,11 +1,11 @@
-//! Real-account trial of selective sync (ticket 019): the binary syncs a temporary local folder
+//! Real-account trial of selective sync: the binary syncs a temporary local folder
 //! with `/proton-drive-linux-tests/exclude-<UTC time>`, excludes a folder (refused first, while a
 //! file in it is not uploaded), lets another device change it and move a synced file into it,
 //! then includes it again. Proton Drive must keep everything; nothing goes to its trash but the
 //! run's folder at the end.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand, never at the same time as another real test:
+//! Ignored by default, never run by `gate.sh`. Rules: `DEVELOPER_GUIDE` § Tests on a real account.
+//! Run by hand, once, never at the same time as another real test:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -13,7 +13,7 @@
 //! ```
 //!
 //! The binary runs with the imported session and a temporary `HOME`, `XDG_STATE_HOME` and
-//! `XDG_DATA_HOME`: Louis's own state database and trash are never touched. Every output is
+//! `XDG_DATA_HOME`: the user's own state database and trash are never touched. Every output is
 //! checked to hold no token. Changes "made elsewhere" are made by the binary's diagnostic
 //! commands (`put`, `mv`), each one process like another device; `ls` lists names in the run's
 //! folder only. The same scenario runs against the fake server in the gate (`rehearsal_…`), and
@@ -345,7 +345,7 @@ fn scenario(target: &Target<'_>) {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn exclude_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

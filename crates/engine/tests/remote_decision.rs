@@ -1,4 +1,4 @@
-//! The decisions on remote events (note 10 § 10.4), one row of the table at a time, and the pure
+//! The decisions on remote events, one row of the table of `decide` at a time, and the pure
 //! steps around them: ingestion, merge of marks, ancestry, a folder's examination, descendants.
 
 // Makes the helpers below test code for clippy's `allow-unwrap-in-tests`, like the tests.
@@ -344,7 +344,7 @@ fn a_new_or_restored_node_inside_is_inserted_a_folder_with_its_content_still_to_
     assert_eq!(node.kind, file_kind("r1", None));
 }
 
-/// Ticket 027 (review E6): Proton is not expected to turn a file's link into a folder; if it
+/// Proton is not expected to turn a file's link into a folder; if it
 /// did, the folder is a new node whose children nobody listed, never a complete empty one.
 #[test]
 fn a_known_file_read_back_as_a_folder_is_a_new_folder_to_list() {

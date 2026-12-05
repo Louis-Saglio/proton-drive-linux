@@ -1,5 +1,6 @@
-//! `pdrive-engine` stays pure (CLAUDE.md, ARCHITECTURE § 3): no I/O, no clock, no randomness,
-//! no production dependency. Checked on the sources, so that a slip fails the gate.
+//! `pdrive-engine` stays pure (CLAUDE.md, `DEVELOPER_GUIDE` § Crates and repository map): no I/O,
+//! no clock, no randomness, no production dependency. Checked on the sources, so that a slip fails
+//! the gate.
 
 #![cfg(test)]
 

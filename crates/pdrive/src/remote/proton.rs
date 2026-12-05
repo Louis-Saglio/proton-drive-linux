@@ -7,7 +7,8 @@
 //!
 //! **Only what is below the synced folder is decrypted**: a node read by ID is decrypted with
 //! its parent's key when that parent is the synced root or a folder below it; anything else on
-//! the volume (the stream gives events for all of it, note 10 § 8.2, I1) is only read in clear —
+//! the volume (the stream gives events for all of it: `docs/protocol/07-events.md § Pitfalls of
+//! the service`, I1) is only read in clear —
 //! where it is, whether it is active — never its name.
 
 use std::collections::{HashMap, HashSet};
@@ -41,9 +42,10 @@ use super::{
 use crate::local::fs::TornRead;
 use crate::state::EventCursor;
 
-/// How long a read by ID may lag behind a write on Proton (note 10 § 8.2, I6: the web client
-/// waits 500 ms after its own writes, its search indexer 5 s; [S] 3 s, the note's choice). The
-/// fake server of the tests has no replicas.
+/// How long a read by ID may lag behind a write on Proton (`docs/protocol/07-events.md § Pitfalls
+/// of the service`, I6: the web client waits 500 ms after its own writes, its search indexer 5 s;
+/// 3 s is an estimate between the two, not a measurement). The fake server of the tests has no
+/// replicas.
 const PROTON_READ_DELAY: DelaySeconds = DelaySeconds(3);
 
 /// Parents read by one batch of the walk up from a folder not yet unlocked.
@@ -200,8 +202,7 @@ pub struct ProtonDrive<'a> {
     /// The folders decrypted so far (all below the synced folder), with their key: unlocking
     /// one costs a key derivation, and every child needs its parent's. Files are not kept: a
     /// download or a new revision names a file by the mirror's view, and a move or a trash reads
-    /// it afresh; keeping every file read would hold kilobytes per node of a tree of 100 000
-    /// (ticket 022).
+    /// it afresh; keeping every file read would hold kilobytes per node of a tree of 100 000.
     listed: HashMap<ids::LinkId, ListedNode>,
     events_read: EventsRead,
 }
@@ -371,7 +372,7 @@ impl ProtonDrive<'_> {
     /// parents up to a folder already unlocked, then decrypts it downwards. `outside` remembers,
     /// for one read, the folders found not to be below it. The chain is read by batches of
     /// [`UNLOCK_BATCH`] until it ends: cut after one batch, a node deeper than that below the
-    /// synced root would read as elsewhere on the volume, at every call (review 025, B8).
+    /// synced root would read as elsewhere on the volume, at every call.
     fn unlock(
         &mut self,
         folder: &ids::LinkId,
@@ -1175,7 +1176,7 @@ mod tests {
 
     /// A new process has no folder key below the synced root but the root's: a node read by ID
     /// is decrypted by walking up its parents. Cut after one batch of them, a node deeper than
-    /// that read as one elsewhere on the volume, at every call (review 025, B8).
+    /// that read as one elsewhere on the volume, at every call.
     #[test]
     fn a_node_deeper_than_one_batch_of_parents_is_decrypted() {
         use fake_proton::{DriveBuilder, FakeProton, FakeUser, FileSpec};

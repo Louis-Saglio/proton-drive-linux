@@ -1,4 +1,4 @@
-//! The state database (ticket 012): every table round-trips, a transaction that is not committed
+//! The state database: every table round-trips, a transaction that is not committed
 //! writes nothing, a second instance is refused by the lock, and a database pdrive cannot use is
 //! refused without being touched.
 
@@ -374,7 +374,7 @@ fn every_table_round_trips_and_survives_a_reopening() {
     check(&state);
 }
 
-/// What the daemon compares with the disk at a path inotify reported (ticket 026): the local
+/// What the daemon compares with the disk at a path inotify reported: the local
 /// side of each synced row along the path, down to the first component without one.
 #[test]
 fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
@@ -446,7 +446,7 @@ fn the_local_side_is_read_along_a_path_down_to_the_first_missing_row() {
     );
 }
 
-/// Ticket 027: the rows of a folder pdrive puts back, and of what comes back with it, are
+/// The rows of a folder pdrive puts back, and of what comes back with it, are
 /// marked vacant on that side with the intent; they load as such, the daemon sees a vacant
 /// folder as news, and a rewrite of the row (the node recorded on both sides) clears the mark.
 #[test]
@@ -876,7 +876,7 @@ fn a_database_of_another_schema_version_is_refused_and_left_intact() {
     );
     assert!(error.to_string().contains("pdrive reset"), "{error}");
     assert_eq!(file_bytes(&database), before);
-    // The data is still there: only Louis decides to start over.
+    // The data is still there: only the user decides to start over.
     let raw = rusqlite::Connection::open(&database).unwrap();
     let rows: i64 = raw
         .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
@@ -884,7 +884,7 @@ fn a_database_of_another_schema_version_is_refused_and_left_intact() {
     assert_eq!(rows, 1);
 }
 
-/// Ticket 028: a database of schema 7 recorded the device numbers too. Refused with a clear
+/// A database of schema 7, which recorded the device numbers too, is refused with a clear
 /// message (nothing migrated), then moved aside by `pdrive reset`, never deleted; its settings,
 /// read without the device, carry over to the new database.
 #[test]

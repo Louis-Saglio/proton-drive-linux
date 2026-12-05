@@ -1,4 +1,4 @@
-//! `pdrive daemon` end to end (ticket 017): the real binary, the fake Proton server, a temporary
+//! `pdrive daemon` end to end: the real binary, the fake Proton server, a temporary
 //! home, the daemon's delays shortened by `PDRIVE_DAEMON_TIMINGS`. Changes "made elsewhere" go
 //! through the binary's diagnostic commands with a session of their own (another device); the
 //! remote tree is read back from the fake server's state, decrypted by `proton-rpgp` alone.
@@ -509,7 +509,7 @@ fn local_and_remote_changes_converge_while_the_daemon_runs_and_it_stops_on_sigte
 }
 
 /// What pdrive itself writes in the local folder — a folder created, a download, a new version,
-/// a local move, the XDG trash — comes back through inotify (ticket 026). Those events find the
+/// a local move, the XDG trash — comes back through inotify. Those events find the
 /// synced state as recorded: no run follows them (no request to Proton), and `Syncing` is never
 /// published once the run that wrote is over.
 #[test]
@@ -611,7 +611,7 @@ fn pdrives_own_local_writes_make_no_run_and_no_syncing() {
     assert!(status.success(), "{log}");
 }
 
-/// The other side of ticket 026: an edit made right after a download — before or after its
+/// The other side of that rule: an edit made right after a download — before or after its
 /// events reach the daemon, before or after the run records it — is still a change, and is
 /// uploaded. The edits keep the size of the download: only the modification time tells them.
 #[test]
@@ -743,7 +743,7 @@ fn a_stopped_server_makes_it_offline_then_everything_resumes_without_loss() {
 }
 
 /// `--stats`: after each poll and each run, what the daemon sent since it started, which is what
-/// the server received; nothing else. What the real-account trial counts (ticket 023).
+/// the server received; nothing else. What the real-account trial counts.
 #[test]
 fn stats_count_what_the_daemon_sent() {
     let world = World::new();

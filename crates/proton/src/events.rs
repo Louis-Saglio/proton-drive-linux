@@ -1,5 +1,5 @@
-//! The event stream of a Drive volume (note 10 §§ 1–4): its latest event, and the light (v2)
-//! events after a cursor.
+//! The event stream of a Drive volume (docs/protocol/07-events.md § Endpoints to § Guarantees): its
+//! latest event, and the light (v2) events after a cursor.
 //!
 //! An event only says "this link changed" (no name, no revision, no author): the caller reads the
 //! node by ID to know what became of it. The cursor is the client's, so a page may be read again
@@ -13,8 +13,8 @@ use crate::api::{ApiCode, Method, Route, RouteRefused, SendError};
 use crate::ids::{EventId, LinkId, VolumeId};
 use crate::session::{AuthenticatedClient, RequestError};
 
-/// What an event says happened to its link (`EventType`, note 10 § 2.1). The official clients
-/// draw almost nothing from it: the state read by ID decides.
+/// What an event says happened to its link (`EventType`, docs/protocol/07-events.md § Event types).
+/// The official clients draw almost nothing from it: the state read by ID decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     /// 0: deleted for good, **or** no longer visible to the user.
@@ -59,8 +59,9 @@ pub enum Pagination {
 /// What `events/{cursor}` answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventPage {
-    /// The events after the cursor, and the cursor to ask from next (which may differ from the
-    /// one asked even when `events` is empty: an advance to remember, note 10 § 4).
+    /// The events after the cursor, and the cursor to ask from next (which may differ from the one
+    /// asked even when `events` is empty: an advance to remember, docs/protocol/07-events.md §
+    /// Guarantees).
     Events {
         events: Vec<VolumeEvent>,
         next: EventId,
@@ -146,7 +147,7 @@ pub enum LatestEventError {
 }
 
 /// `GET drive/volumes/{volume}/events/latest`: the ID of the volume's latest event, the cursor
-/// to keep **before** anything of the volume is listed (note 10 § 7).
+/// to keep **before** anything of the volume is listed (docs/protocol/07-events.md § Bootstrap).
 pub fn latest_event(
     client: &AuthenticatedClient,
     volume: &VolumeId,
@@ -175,7 +176,7 @@ pub fn latest_event(
 #[derive(Debug, thiserror::Error)]
 pub enum EventsSinceError {
     /// `Code: 2061`: the server cannot read this cursor. Like a `Refresh`, after reading the
-    /// latest event again (note 10 § 1.4).
+    /// latest event again (docs/protocol/07-events.md § Errors).
     #[error("Proton does not recognize the event cursor (code 2061)")]
     CursorRefused,
     #[error("the volume's events are no longer accessible (Proton code 2501)")]
@@ -246,8 +247,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_real_page_of_appendix_a1_is_read() {
-        // Note 10, appendix A1 (osirison, 2026-11-02, Apache-2.0).
+    fn a_page_captured_from_a_real_account_is_read() {
+        // A page captured by a third-party client (osirison, 2026-11-02, Apache-2.0):
+        // docs/protocol/07-events.md § Captured page.
         let body = br#"{
           "Events": [
             { "EventID": "XjBkEFPgSWACqmqo2P1hbg", "EventType": 1,

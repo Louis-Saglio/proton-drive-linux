@@ -1,11 +1,12 @@
-//! Upload of a new file on the fake server (note 03 § 3): the draft, its verification data, the
-//! block URLs, the storage, the commit, and the deletion of drafts. Like the real server, the
-//! fake decrypts nothing; it checks what it can on bytes, hashes, IDs and public keys, and is
-//! stricter than the real server where we are unsure.
+//! Upload of a new file on the fake server (docs/protocol/06-upload-download.md § Upload of a new
+//! file): the draft, its verification data, the block URLs, the storage, the commit, and the
+//! deletion of drafts. Like the real server, the fake decrypts nothing; it checks what it can on
+//! bytes, hashes, IDs and public keys, and is stricter than the real server where we are unsure.
 //!
 //! Rule sources as in `lib.rs`: `[V]` official code, `[R]` reported, `[O]` observed by pdrive's
 //! real-account tests, `[S]` assumed, and then stricter than the real server is known to be. The
-//! numbers refer to the table of note 08 § 5.1.
+//! numbers refer to the rules of docs/protocol/08-server-behavior.md § Checks the real server
+//! makes.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -30,7 +31,8 @@ use crate::{FakeAddress, Reply, not_exists};
 /// are on other hosts; the token alone says which block is sent.
 pub(crate) const UPLOAD_PATH: &str = "storage/uploads";
 
-/// [V] `BlockMaxSizeInBytes` (`driveTypes.ts:3314`, note 08 § 5.1 line 28).
+/// [V] `BlockMaxSizeInBytes` (`driveTypes.ts:3314`, docs/protocol/08-server-behavior.md § Checks
+/// the real server makes, rule 28).
 const MAX_BLOCK_BYTES: usize = 5_300_000;
 
 /// A storage token handed out by `POST drive/blocks`, and the slot it opens.
@@ -63,7 +65,8 @@ pub fn packet_version(bytes: &[u8]) -> Option<u8> {
 }
 
 /// [V] 2500 with the details both SDKs read to tell a draft from a committed node
-/// (`driveTypes.ts:6949-6977`, note 08 § 5.1 line 9).
+/// (`driveTypes.ts:6949-6977`, docs/protocol/08-server-behavior.md § Checks the real server makes,
+/// rule 9).
 fn name_taken(holder: &FakeLink) -> Reply {
     let file = holder.file.as_ref();
     Reply {
@@ -243,9 +246,9 @@ fn draft_of_mut<'a>(
 /// [V] `POST drive/v2/volumes/{v}/files/{l}/revisions` (`upload/apiService.ts:149-156`,
 /// `driveTypes.ts:5067-5093, 9740-9775`): a draft revision on an active file, answered
 /// `{ Revision: { ID } }`. [V] One draft at a time: 409, 2500 with the open draft and its
-/// client (line 11, `NewRevisionDraftProvider.cs:83-111`; [O] ticket 009: our own open draft
+/// client (rule 11, `NewRevisionDraftProvider.cs:83-111`; [O] our own open draft
 /// named with our `ClientUID`). [V] 409 too when `CurrentRevisionID` is no longer the active
-/// revision; [O] ticket 009: code 2511, **without** `Details` (nothing names the active
+/// revision; [O] code 2511, **without** `Details` (nothing names the active
 /// revision: the client must read the file again). [S] stricter: `CurrentRevisionID` is
 /// required (the JS and C# SDKs always send it; only the Go clients do not).
 pub(crate) fn create_revision(
@@ -488,8 +491,9 @@ pub(crate) fn request_blocks(
     Reply::ok(json!({ "Code": 1000, "UploadLinks": links, "ThumbnailLinks": [] }))
 }
 
-/// The one part of a block upload: `multipart/form-data`, part `Block`, file name `blob`
-/// ([V] note 03 § 4.6). [S] Stricter than a real parser: exactly the framing the SDKs send.
+/// The one part of a block upload: `multipart/form-data`, part `Block`, file name `blob` ([V]
+/// docs/protocol/06-upload-download.md § Upload to storage (E6)). [S] Stricter than a real parser:
+/// exactly the framing the SDKs send.
 fn block_part<'a>(content_type: Option<&str>, body: &'a [u8]) -> Option<&'a [u8]> {
     let boundary = content_type?.strip_prefix("multipart/form-data; boundary=")?;
     let head = format!("--{boundary}\r\n");
@@ -520,8 +524,8 @@ pub(crate) enum UploadedContent {
     Discarded,
 }
 
-/// [V] `POST {BareURL}` with `pm-storage-token` (note 03 § 4.6): the block is stored with the
-/// SHA-256 the server computes itself (line 22).
+/// [V] `POST {BareURL}` with `pm-storage-token` (docs/protocol/06-upload-download.md § Upload to
+/// storage (E6)): the block is stored with the SHA-256 the server computes itself (rule 22).
 pub(crate) fn store_block(
     drive: Option<&mut FakeDrive>,
     tokens: &HashMap<String, UploadToken>,
@@ -688,7 +692,7 @@ pub(crate) fn commit(
         );
     }
     // [S] stricter: the manifest signature verifies, by the signer's address, over the SHA-256
-    // the fake computed of the blocks it received (note 03 § 6.1).
+    // the fake computed of the blocks it received (docs/protocol/06-upload-download.md § Manifest).
     let mut manifest = Vec::new();
     for block in &blocks {
         manifest.extend(BASE64.decode(&block.hash).unwrap_or_default());
@@ -1151,7 +1155,7 @@ mod tests {
         let on = |revision: &str, client: &str| json!({ "CurrentRevisionID": revision, "ClientUID": client, "IntendedUploadSize": null });
 
         // Stale or missing `CurrentRevisionID`: nothing opened. Stale: 409/2511 with no details,
-        // as the real server answered (ticket 009).
+        // as the real server answers.
         let stale = world.new_revision(&link, &on("other-revision", "client-1"));
         assert_eq!((stale.status, code_of(&stale)), (409, 2511));
         assert_eq!(stale.body["Details"], json!({}));

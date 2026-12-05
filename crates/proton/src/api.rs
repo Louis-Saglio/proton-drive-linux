@@ -4,6 +4,23 @@
 //! Everything that leaves the process goes through [`ApiClient::send`], which only accepts a
 //! [`Route`]; a route can only be built from the allow-list, so a call to Mail, Contacts,
 //! Calendar or account settings cannot even be expressed.
+//!
+//! Retries. The route's [`Effect`] decides, not its method: only a `ReadOnly` route is replayed
+//! automatically (the GETs and the one read `POST`, the batch of `volumes/{id}/links`). A write,
+//! the session refresh included, is never replayed: the caller re-reads and decides. A 429 or 503
+//! honors `Retry-After` in seconds (capped, with a default when absent or unreadable); other 5xx,
+//! a timeout or a lost connection back off exponentially with jitter. A body over its bound (the
+//! API's, or [`MAX_BLOCK_BYTES`] for a block) is a response, not a network failure: it is
+//! `ResponseTooLarge`, classified `Refused` and never replayed, whereas `ureq` reports it as an
+//! I/O error that would otherwise pass for "no answer".
+//!
+//! Pacing. One token bucket shared by every thread of an [`ApiClient`] is applied to each
+//! attempt, retries and refresh included.
+//!
+//! Routes. Query parameters are typed and allowed route by route, each with its own value rule.
+//! The request to a block's storage URL carries the storage token and the session headers, like
+//! the clients that work against the real storage, and its body is read into a buffer bounded by
+//! [`MAX_BLOCK_BYTES`].
 
 use std::borrow::Cow;
 use std::fmt;
@@ -180,7 +197,7 @@ impl fmt::Debug for BlockUrl {
 }
 
 /// The `Token` that comes with a block URL (`pm-storage-token`): it grants access to that block
-/// for 30 minutes (note 03 § 13), so it is a credential.
+/// for 30 minutes (docs/protocol/06-upload-download.md § Constants), so it is a credential.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StorageToken(zeroize::Zeroizing<String>);
 
@@ -204,10 +221,10 @@ impl fmt::Debug for StorageToken {
     }
 }
 
-/// The body of a block upload to the storage: `multipart/form-data` with one part, `Block`,
-/// file name `blob`, as the three official implementations send it (note 03 § 4.6). The block
-/// is written straight into the body, between its framing, so that a 4 MiB block is never
-/// copied to be sent.
+/// The body of a block upload to the storage: `multipart/form-data` with one part, `Block`, file
+/// name `blob`, as the three official implementations send it (docs/protocol/06-upload-download.md
+/// § Upload to storage (E6)). The block is written straight into the body, between its framing, so
+/// that a 4 MiB block is never copied to be sent.
 pub(crate) struct MultipartBlock {
     boundary: String,
     body: Vec<u8>,
@@ -278,8 +295,9 @@ pub(crate) struct FramedBlock {
 }
 
 /// Largest block body accepted from the storage. The API declares 5 300 000 bytes as the largest
-/// encrypted block (`BlockMaxSizeInBytes`, note 03 § 13); the margin keeps a slightly larger
-/// block of an old client readable, while a broken server still cannot exhaust memory.
+/// encrypted block (`BlockMaxSizeInBytes`, docs/protocol/06-upload-download.md § Constants); the
+/// margin keeps a slightly larger block of an old client readable, while a broken server still
+/// cannot exhaust memory.
 pub const MAX_BLOCK_BYTES: u64 = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +336,8 @@ pub enum Effect {
 pub enum QueryName {
     /// Pagination of `folders/{id}/children`: the last `LinkID` of the previous page.
     AnchorId,
-    /// Pagination of a revision's blocks: how many per page (note 03 § 10.1).
+    /// Pagination of a revision's blocks: how many per page (docs/protocol/06-upload-download.md §
+    /// Revision and blocks (E13)).
     PageSize,
     /// Pagination of a revision's blocks: index of the first block of the page, from 1.
     FromBlockIndex,
@@ -410,7 +429,7 @@ const fn allowed(
 /// Every request pdrive may send. Matching is exact: no prefix, no free query string, no `..`.
 ///
 /// The token gives access to the whole Proton account, so this list is the line that keeps
-/// pdrive inside Drive. Drive routes are added here by the ticket that needs them, one by one,
+/// pdrive inside Drive. Drive routes are added here one by one when a feature needs them,
 /// never by family; photos, devices, sharing, public links and "empty trash" never are.
 const ALLOWED_ROUTES: &[AllowedRoute] = &[
     allowed(Method::Post, "auth/v4/info", Effect::Writes, &[]),
@@ -429,14 +448,16 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::ReadOnly,
         &[QueryName::Email, QueryName::InternalOnly],
     ),
-    // Bootstrap: volume, root share and root folder of "My files" (note 02 § 5.1).
+    // Bootstrap: volume, root share and root folder of "My files"
+    // (docs/protocol/04-nodes-and-keys.md § S-BOOT: "My files").
     allowed(
         Method::Get,
         "drive/v2/shares/my-files",
         Effect::ReadOnly,
         &[],
     ),
-    // Child IDs of a folder, paginated by `AnchorID` (note 02 § 6.1).
+    // Child IDs of a folder, paginated by `AnchorID` (docs/protocol/04-nodes-and-keys.md § Listing
+    // a folder).
     allowed(
         Method::Get,
         "drive/v2/volumes/{id}/folders/{id}/children",
@@ -444,30 +465,34 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         &[QueryName::AnchorId],
     ),
     // A POST only because the batch of IDs is a body: it reads metadata and changes nothing
-    // (note 02 § 6.2), so replaying it after a lost response is harmless.
+    // (docs/protocol/04-nodes-and-keys.md § Loading nodes in batches), so replaying it after a lost
+    // response is harmless.
     allowed(
         Method::Post,
         "drive/v2/volumes/{id}/links",
         Effect::ReadOnly,
         &[],
     ),
-    // A revision and a page of its blocks, with their storage URLs (note 03 § 10.1).
+    // A revision and a page of its blocks, with their storage URLs
+    // (docs/protocol/06-upload-download.md § Revision and blocks (E13)).
     allowed(
         Method::Get,
         "drive/v2/volumes/{id}/files/{id}/revisions/{id}",
         Effect::ReadOnly,
         &[QueryName::PageSize, QueryName::FromBlockIndex],
     ),
-    // The version history of a file: its revisions' metadata, no content (note 03 E15), to see
-    // that a refused upload created nothing and what an interrupted one left behind.
+    // The version history of a file: its revisions' metadata, no content
+    // (docs/protocol/06-upload-download.md § Endpoints, E15), to see that a refused upload created
+    // nothing and what an interrupted one left behind.
     allowed(
         Method::Get,
         "drive/v2/volumes/{id}/files/{id}/revisions",
         Effect::ReadOnly,
         &[],
     ),
-    // The event stream of a volume (note 10 § 1.1): its latest event, and the light (v2) events
-    // after a given one. Reads only: the cursor is the client's, nothing changes on the server.
+    // The event stream of a volume (docs/protocol/07-events.md § Endpoints): its latest event, and
+    // the light (v2) events after a given one. Reads only: the cursor is the client's, nothing
+    // changes on the server.
     allowed(
         Method::Get,
         "drive/volumes/{id}/events/latest",
@@ -480,9 +505,10 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::ReadOnly,
         &[],
     ),
-    // Metadata writes (note 02 § 9), each sent once and never replayed. There is deliberately no
-    // route for permanent deletion (`trash/delete_multiple`, `delete_multiple`, `remove-mine`)
-    // nor for emptying the trash: pdrive only ever moves things to the trash.
+    // Metadata writes (docs/protocol/05-metadata-writes.md), each sent once and never replayed.
+    // There is deliberately no route for permanent deletion (`trash/delete_multiple`,
+    // `delete_multiple`, `remove-mine`) nor for emptying the trash: pdrive only ever moves things
+    // to the trash.
     allowed(
         Method::Post,
         "drive/v2/volumes/{id}/folders",
@@ -513,10 +539,11 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::Writes,
         &[],
     ),
-    // Upload of a new file (note 03 § 3), each write sent once: the draft (link and first
-    // revision), the verification data of the draft revision, the storage URLs of its blocks,
-    // and its commit. Deleting our own failed draft is not on this list: `delete_multiple`
-    // deletes for good, so only `Route::delete_own_drafts` builds it, for the upload alone.
+    // Upload of a new file (docs/protocol/06-upload-download.md § Upload of a new file), each write
+    // sent once: the draft (link and first revision), the verification data of the draft revision,
+    // the storage URLs of its blocks, and its commit. Deleting our own failed draft is not on this
+    // list: `delete_multiple` deletes for good, so only `Route::delete_own_drafts` builds it, for
+    // the upload alone.
     allowed(
         Method::Post,
         "drive/v2/volumes/{id}/files",
@@ -536,11 +563,12 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
         Effect::Writes,
         &[],
     ),
-    // A new revision of an existing file (note 03 § 7): the draft revision, created only if the
-    // file's active revision is still the one named in `CurrentRevisionID`; then the same
-    // verification data, blocks and commit as above. Deleting a draft revision is not on this
-    // list either: the same `DELETE` deletes an obsolete revision (the file's history) for good,
-    // so only `Route::delete_own_revision_draft` builds it.
+    // A new revision of an existing file (docs/protocol/06-upload-download.md § New revision of an
+    // existing file): the draft revision, created only if the file's active revision is still the
+    // one named in `CurrentRevisionID`; then the same verification data, blocks and commit as
+    // above. Deleting a draft revision is not on this list either: the same `DELETE` deletes an
+    // obsolete revision (the file's history) for good, so only `Route::delete_own_revision_draft`
+    // builds it.
     allowed(
         Method::Post,
         "drive/v2/volumes/{id}/files/{id}/revisions",
@@ -654,10 +682,10 @@ impl Route {
         }
     }
 
-    /// `DELETE drive/v2/volumes/{v}/files/{l}/revisions/{r}` (note 03 E9), which [`Route::new`]
-    /// refuses: it deletes a draft revision, but also an obsolete one (the file's history), for
-    /// good. Only the upload builds it, to delete a draft revision of its own, after reading it
-    /// back as a draft (`drive/upload.rs`).
+    /// `DELETE drive/v2/volumes/{v}/files/{l}/revisions/{r}` (docs/protocol/06-upload-download.md §
+    /// Endpoints, E9), which [`Route::new`] refuses: it deletes a draft revision, but also an
+    /// obsolete one (the file's history), for good. Only the upload builds it, to delete a draft
+    /// revision of its own, after reading it back as a draft (`drive/upload.rs`).
     pub(crate) fn delete_own_revision_draft(
         volume: &crate::ids::VolumeId,
         link: &crate::ids::LinkId,
@@ -709,7 +737,7 @@ impl Route {
             target.push_str(name.as_str());
             target.push('=');
             // In an opaque identifier, only `=` (base64 padding) gets encoded, as `%3D`, the
-            // form the real server was seen to accept (ticket 004).
+            // form the real server accepts.
             target.push_str(&percent_encode(value));
         }
         target
@@ -818,7 +846,7 @@ pub enum ApiCode {
     Blocked,
     TemporarilyDisabled,
     /// 2061: an identifier the server cannot read (an event cursor it does not know the shape
-    /// of, note 10 § 1.4).
+    /// of, docs/protocol/07-events.md § Errors).
     InvalidId,
     AppVersionNameInvalid,
     AlreadyExists,
@@ -931,9 +959,10 @@ pub struct ApiFailure {
     pub human_verification: Option<Box<HumanVerificationChallenge>>,
 }
 
-/// What a 9001 asks (note 04 § 10.1): the challenge token, the methods the user may use, and the
-/// page where to solve it. Each value is kept only if it is well formed and printable: they are
-/// shown in a terminal, and a crafted one must not be able to send escape sequences to it.
+/// What a 9001 asks (docs/protocol/02-authentication.md § Human verification (9001)): the challenge
+/// token, the methods the user may use, and the page where to solve it. Each value is kept only if
+/// it is well formed and printable: they are shown in a terminal, and a crafted one must not be
+/// able to send escape sequences to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HumanVerificationChallenge {
     pub token: HumanVerificationToken,
@@ -967,9 +996,10 @@ impl VerificationMethod {
 }
 
 impl HumanVerificationChallenge {
-    /// The page where the user solves the challenge: `Details.WebUrl` when the server gave a
-    /// usable one (the field the official Rust mail client reads), otherwise the verification
-    /// page built from the token and methods, as go-proton-api's users do (note 04 § 10.2).
+    /// The page where the user solves the challenge: `Details.WebUrl` when the server gave a usable
+    /// one (the field the official Rust mail client reads), otherwise the verification page built
+    /// from the token and methods, as go-proton-api's users do (docs/protocol/02-authentication.md
+    /// § Human verification (9001)).
     #[must_use]
     pub fn page(&self) -> String {
         if let Some(url) = &self.web_url {
@@ -1299,8 +1329,8 @@ impl ApiClient {
     }
 
     /// Downloads one encrypted block from the storage (`GET {BareURL}` with `pm-storage-token`,
-    /// note 03 § 10.2) and returns its raw bytes. Retried like a read; an expired token is a
-    /// 404, which is not retried: the caller asks for a new URL.
+    /// docs/protocol/06-upload-download.md § Block (E14)) and returns its raw bytes. Retried like a
+    /// read; an expired token is a 404, which is not retried: the caller asks for a new URL.
     pub(crate) fn fetch_block(
         &self,
         url: &BlockUrl,
@@ -1311,10 +1341,11 @@ impl ApiClient {
     }
 
     /// Uploads one encrypted block to the storage (`POST {BareURL}`, `multipart/form-data`,
-    /// `pm-storage-token`, note 03 § 4.6). Retried like a read, as both SDKs do (note 03 § 4.7):
-    /// a try sends the same bytes for the same slot of the same draft, which the token alone
-    /// designates, so a repeat can only store the same block again. An expired token is a 404,
-    /// not retried: the caller asks for a new URL.
+    /// `pm-storage-token`, docs/protocol/06-upload-download.md § Upload to storage (E6)). Retried
+    /// like a read, as both SDKs do (docs/protocol/06-upload-download.md § Expiry and retries): a
+    /// try sends the same bytes for the same slot of the same draft, which the token alone
+    /// designates, so a repeat can only store the same block again. An expired token is a 404, not
+    /// retried: the caller asks for a new URL.
     pub(crate) fn upload_block(
         &self,
         url: &BlockUrl,
@@ -1583,9 +1614,9 @@ fn conflict_details(details: &serde_json::Value) -> ConflictDetails {
     }
 }
 
-/// Decodes one entry of a batch answer (`Responses[].Response`, note 02 § 1.3): a success only
-/// with a success `Code` and no `Error` (`nodes/apiService.ts:716-738`). `status` is the HTTP
-/// status of the whole batch.
+/// Decodes one entry of a batch answer (`Responses[].Response`, docs/protocol/01-api.md §
+/// Multi-status responses): a success only with a success `Code` and no `Error`
+/// (`nodes/apiService.ts:716-738`). `status` is the HTTP status of the whole batch.
 pub(crate) fn decode_batch_item(status: u16, value: &serde_json::Value) -> Result<(), ApiFailure> {
     let raw = serde_json::from_value::<RawEnvelope>(value.clone()).ok();
     let code = raw.as_ref().and_then(|raw| raw.code);
@@ -2223,7 +2254,8 @@ mod tests {
         }
     }
 
-    /// A draft open on a file (note 03 § 7.3): the details say whose it is.
+    /// A draft open on a file (docs/protocol/06-upload-download.md § Draft conflicts): the details
+    /// say whose it is.
     #[test]
     fn a_draft_conflict_names_the_draft_and_its_client() {
         let Envelope::Failure(failure) = decode_envelope(

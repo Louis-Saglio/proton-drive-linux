@@ -1,25 +1,164 @@
-//! The remote mirror, kept up to date by the volume's event stream (ticket 015, note 10 § 10,
-//! ARCHITECTURE § 7.2). The decisions are the engine's ([`pdrive_engine::remote_decision`]);
-//! this module does the reading and the writing, in this order:
+//! The remote mirror: what pdrive knows of the synced remote folder, kept up to date by the
+//! volume's event stream and by reads by ID. The decisions are the engine's, pure
+//! ([`pdrive_engine::remote_decision`]); this module reads, writes, and holds the design as a
+//! whole, with its safety invariants S1–S15 below. The routes, the event types and the service's
+//! pitfalls (I1–I12) it rests on are in `docs/protocol/07-events.md`.
+//!
+//! # Principles
+//!
+//! - **An event is a hint**: "read this link again". What it becomes is decided on the node read
+//!   by ID, never on the event: order, duplicates, grouping and the echo of pdrive's own writes
+//!   then do not matter, and the state read is "now" where the event was "before".
+//! - **Marks and cursor in one transaction**: a change is always somewhere — in the mirror,
+//!   marked to be read, or after the cursor.
+//! - **No deletion by deduction**: an absence from a folder's listing only asks for a read by ID.
+//! - **A failure waits**: an error, an outage or a doubt writes nothing and decides nothing.
+//!
+//! # What is kept
+//!
+//! In the state database ([`crate::state`]), written by this module and, for the results of
+//! pdrive's own writes, by the orchestrator (`sync/mod.rs`):
+//!
+//! - `volume_state`: the cursor; the mode (`Bootstrap`, `Resync`, `Steady`: only `Steady` trusts
+//!   the mirror with local deletions); the generation, which each renewal increments; and
+//!   `renewed_at`, when the last bootstrap or renewal put the cursor in place.
+//! - `remote_node`, the mirror: per link, its parent link, its name (or the fact that it does not
+//!   decrypt), its kind, its revision and the one before, its presence, the generation it was last
+//!   seen in. No path: a renamed folder leaves no stale path below it. A node with a verdict
+//!   (`Gone`) stays while a `synced` row names it, as the engine's proof of a remote deletion;
+//!   the end of each refresh prunes the others.
+//! - `remote_dirty`: the links to read again ([`DirtyLine`]: why, since when, when next, never
+//!   before when, attempts, first absence). Two marks of one link merge (see [`mark`]).
+//! - `folder_scan`: the folders whose children are to be listed, `Shallow` or `Deep`.
+//!
+//! # A refresh, step by step
+//!
+//! `refresh` runs at the start of every cycle of a sync run, after the root guard and before
+//! anything is planned. The synced folder itself is not in the mirror (its marks are dropped):
+//! the root guard reads it by ID at every cycle.
 //!
 //! 1. **Bootstrap**: without a cursor, the latest event is read and stored, with a deep
-//!    examination of the synced root, **before** anything is listed (S2): a change during the
+//!    examination of the synced root, **before** anything is listed: a change during the
 //!    examination is either seen by it or given again by the stream.
-//! 2. **Ingestion**: each page of events becomes "to read" marks, **in the same transaction** as
-//!    the cursor that follows it (S1); a `Refresh` (or a cursor refused with 2061) moves the cursor
-//!    to the latest event, starts a new generation and examines the whole tree again — the
-//!    mirror is never emptied (S13).
-//! 3. **Work**: folders to examine (their children listed: what is new is read, what is missing
-//!    is verified by ID, never removed, S3) and marked nodes due now, read by ID by batches; the
-//!    engine decides for each; the results are written in one transaction per batch.
-//! 4. **Rest**: once nothing is left to examine nor to read about the nodes it tracks, a mirror
-//!    not yet trusted (`Bootstrap`, `Resync`) verifies by ID every node not seen in this
-//!    generation, then becomes `Steady`. Until then no local deletion is carried out (the
-//!    engine's guard). Marks of links it does not track (a creation announced but not readable
-//!    yet, an event elsewhere on the volume) are read again for a while, and hold nothing.
+//! 2. **Ingestion**: each page of events becomes marks ([`ingest`]), written **in the same
+//!    transaction** as the cursor that follows it. Every link an event names is marked, whatever
+//!    its type (reading is always safe); an event of a known type without a link is a change that
+//!    cannot be attributed and renews the mirror (as a `Refresh` does); an unknown type without a
+//!    link is ignored. A `Refresh`, or a cursor refused with 2061, moves the cursor to the latest
+//!    event, starts a new generation and examines the whole tree again; the mirror is never
+//!    emptied, since an empty mirror would make every remote node read as new or as deleted. A
+//!    page with `More` but the same cursor ends the reading (asking again would loop).
+//! 3. **Folders to examine**: a folder's children are listed ([`examine`]). A child the mirror
+//!    does not know there is marked to be read (and inserted by its read); a known child that is
+//!    missing is marked to be verified by ID, never removed; the listed ones are seen in this
+//!    generation. A deep examination schedules each known subfolder in turn. While the mirror is
+//!    renewed, the seen children are read again too: the events that would have told their
+//!    renames and revisions are lost.
+//! 4. **Marked nodes due now** are read by ID by batches of [`READ_BATCH`], with the
+//!    placements of the ancestors the mirror does not settle; [`decide`] rules on each against
+//!    the mirror as the earlier decisions of the batch left it, and the batch is written in one
+//!    transaction. Steps 3 and 4 alternate until nothing is due.
+//! 5. **Rest**: a mirror not yet trusted (`Bootstrap`, `Resync`) marks every active node not
+//!    seen in this generation for a verification by ID, and becomes `Steady` once none is left.
+//!    Marks of links the mirror does not track (a creation not readable yet, an event elsewhere on
+//!    the volume) hold nothing.
 //!
-//! Any error (network, refusal, 2501) stops the run with nothing more written: no cursor moved
-//! past what was not recorded, no verdict drawn from a failure (S5).
+//! # Reading a marked node
+//!
+//! [`decide`] holds the table. In short: a trash, an exit from the synced folder, or an absence
+//! confirmed by two reads at least [`ABSENCE_INTERVAL_SECONDS`] apart is a verdict (`Gone`); a
+//! verdict on a folder marks each descendant `Pending` (frozen by the engine) until its own read
+//! says, since a node moved out before the trash did not go with it. A node new or back inside is
+//! inserted, a folder with a deep examination (no event describes its subtree). An update of a
+//! known folder unchanged by its read gets a shallow examination (its children may have changed
+//! without events of their own). A read that contradicts its mark (announced but absent, a draft,
+//! the revision before the current one) is a read that lags (I6): read again with a backoff for
+//! [`PATIENCE_SECONDS`], then the mark is given up and the mirror left as it was.
+//!
+//! Placing a node walks its parents up to the synced root (at most [`MAX_DEPTH`]): the fresh
+//! placements first, then the mirror's active folders. A node is not decided while one of its
+//! ancestors has a mark not due yet: what the reads say of the chain may lag behind that
+//! ancestor's change. A node whose name does not decrypt is placed from fresh reads only, never
+//! from the mirror: it may mean that an ancestor the mirror still has inside has left the synced
+//! folder. Outside the synced folder only placement and state are read, in clear
+//! ([`crate::remote`]).
+//!
+//! # Read delay and renewal
+//!
+//! A read by ID may lag behind the write an event describes (I6), and a stale read identical to
+//! the mirror would hide the change for good: a node an event marks is not read before the port's
+//! [`RemoteDrive::read_delay`]. During a renewal nothing is read before that delay counted from
+//! `renewed_at`, since no event will correct a read that lagged behind a change made before the
+//! cursor moved. The floor is anchored there rather than at each run because the daemon, which
+//! never waits, would otherwise see it recede at every run and never finish a renewal. When the
+//! soonest mark is due within the delay, the refresh waits for it through the run's [`Clock`]:
+//! `sync --once` sleeps these few seconds; the daemon's clock does not, and the daemon schedules
+//! a run at that moment instead.
+//!
+//! # Cadence
+//!
+//! A refresh reads the stream once per cycle. Between runs the daemon polls one page of events,
+//! writing nothing, to learn whether a run is worth it; its interval, jitter and backoff are in
+//! `daemon/schedule.rs`. A silent stream is asked again, never answered by a full enumeration.
+//!
+//! # Guards before a local deletion
+//!
+//! A remote deletion reaches the disk only through the engine and its guards
+//! (`docs/DEVELOPER_GUIDE.md § Guards`): it needs a verdict read by ID and goes to the XDG trash,
+//! never `unlink`; a local edit since the last sync wins over it; a wave of deletions is held for
+//! confirmation; nothing is deleted locally while the mode is not `Steady`; a synced folder
+//! trashed, gone or replaced stops everything.
+//!
+//! # Echo of pdrive's own writes
+//!
+//! The orchestrator records each remote write's result in the mirror (revision, the old one kept as
+//! the previous one, parent, name) in the transaction that closes its intent; the links pdrive
+//! trashed leave the mirror then. Their events, read later, find the mirror already as the
+//! server is: "seen", nothing to do. The refresh runs between actions, never during one, so a
+//! single writer needs no table of operations in progress. A write the server refuses
+//! (`OriginalHash`, `CurrentRevisionID`), or whose answer was lost, marks its links to be read
+//! again; nothing is forced. A remote folder created by pdrive that the mirror learns of before
+//! the result is recorded (an answer lost, a crash) merges with the local folder of the same
+//! name.
+//!
+//! # Safety invariants
+//!
+//! Numbered so that comments and tests can cite them ("invariant S6"). The model test
+//! `tests/remote_events_model.rs` checks S3–S7 and S12–S14 on random histories.
+//!
+//! - **S1** The cursor is written only in a transaction that also holds the marks of every event
+//!   of its page, or the renewal of the mirror.
+//! - **S2** At bootstrap and on a `Refresh`, the cursor is read and stored before the first
+//!   listing.
+//! - **S3** No local deletion is ever born from an absence in a children listing.
+//! - **S4** A local deletion requires a verdict by ID (trash, exit from the synced folder, or
+//!   absence confirmed twice) and goes to the XDG trash.
+//! - **S5** No error (network, refusal, unreadable answer, 2501) produces a local deletion or moves
+//!   the cursor.
+//! - **S6** Idempotence: replaying events already ingested, duplicated or reordered, changes
+//!   neither the mirror nor the plan.
+//! - **S7** Convergence: at rest, the mirror is the server's tree restricted to the synced folder.
+//! - **S8** Echo: a write of pdrive whose result is recorded produces no action when its event
+//!   arrives.
+//! - **S9** Stale read: a read that gives back the revision the mirror had before the current one
+//!   triggers no action.
+//! - **S10** The mass-deletion guard holds.
+//! - **S11** A volume or a synced folder other than the recorded ones stops the run, with no
+//!   action.
+//! - **S12** A node present but unreadable (its name does not decrypt) is never treated as absent.
+//! - **S13** A `Refresh` never empties the mirror and produces no local deletion before the mirror
+//!   is `Steady` again.
+//! - **S14** An event outside the synced folder changes neither the mirror nor the disk.
+//! - **S15** An event on the synced folder itself never propagates: the folder is not in the
+//!   mirror, and the root guard stops the sync when it is trashed or gone.
+//!
+//! Known limits: no periodic full verification of the mirror; a page that does not advance
+//! (`More` with the same cursor) defers the rest of the stream to the next run, whose leftover
+//! marks are then read without waiting for the delay (a stale read is corrected by those events at
+//! the run after).
+//!
+//! [`ABSENCE_INTERVAL_SECONDS`]: pdrive_engine::remote_decision::ABSENCE_INTERVAL_SECONDS
+//! [`PATIENCE_SECONDS`]: pdrive_engine::remote_decision::PATIENCE_SECONDS
 
 use std::collections::HashMap;
 
@@ -217,11 +356,9 @@ pub(super) fn refresh<R: RemoteDrive>(
 
     // 3. Work, then 4. rest.
     let generation = volume.generation;
-    // While the mirror is renewed, no event will ever correct a read that lagged behind a
-    // change made before the cursor moved: nothing is read until the read delay, counted from
-    // when the cursor was put in place, is over — what the examinations mark, and what an
-    // earlier run left marked alike. Anchored there, not at this run: the daemon, which does
-    // not wait, runs again later and must find the floor behind it (ticket 017).
+    // While the mirror is renewed, nothing is read before the read delay counted from when the
+    // cursor was put in place (module doc, "Read delay and renewal"): what the examinations
+    // mark, and what an earlier run left marked alike.
     let renewal_floor = volume.renewed_at.plus(delay);
     let read_after = |now: UnixSeconds, mode: RemoteMode| match mode {
         RemoteMode::Steady => now,
@@ -399,7 +536,7 @@ fn tracked_marks(
         .count()
 }
 
-/// Lists the children of `folder` (note 10 § 10.5): the new ones are read, the missing ones
+/// Lists the children of `folder`: the new ones are read, the missing ones
 /// verified by ID, the seen ones marked seen — and read again too while the mirror is renewed
 /// (`Bootstrap`, `Resync`): the events that would have told their renames and revisions are
 /// lost. For a deep examination, the known subfolders are examined in turn. A folder whose

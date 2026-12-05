@@ -4,7 +4,7 @@
 //! everything protocol-specific (sign-in, session, keys, nodes, transfers, events), so a
 //! change in Proton's API or cryptographic model stays confined here.
 //!
-//! See `ARCHITECTURE.md` at the repository root.
+//! See `docs/DEVELOPER_GUIDE.md` § Talking to Proton.
 
 pub mod account;
 pub mod api;

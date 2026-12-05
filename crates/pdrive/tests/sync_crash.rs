@@ -1,11 +1,11 @@
-//! The orchestrator interrupted at every boundary of every action (ticket 014, ARCHITECTURE
-//! § 9, § 15.3): before the intent, before the effect, after the effect, after the transaction.
-//! The ports are in memory (`MemoryFs`, `MemoryDrive`: they are "the world" and survive the
-//! crash), the state database is the real one, in a temporary folder, closed at the crash and
-//! opened again — then the startup recovery and a normal run. After it, the invariants of ticket
-//! 011: both sides equal, nothing lost (every version the "user" wrote is somewhere: in a tree,
-//! a trash, a revision history), no duplicate (no content twice in the tree), and one more run
-//! does nothing.
+//! The orchestrator interrupted at every boundary of every action (`DEVELOPER_GUIDE` § Crash
+//! recovery, § Building and testing): before the intent, before the effect, after the effect,
+//! after the transaction. The ports are in memory (`MemoryFs`, `MemoryDrive`: they are "the
+//! world" and survive the crash), the state database is the real one, in a temporary folder,
+//! closed at the crash and opened again — then the startup recovery and a normal run. After it,
+//! the engine's invariants: both sides equal, nothing lost (every version the "user" wrote is
+//! somewhere: in a tree, a trash, a revision history), no duplicate (no content twice in the
+//! tree), and one more run does nothing.
 //!
 //! Scenarios: the engine's interruption scenarios (`crates/engine/tests/interruptions.rs`),
 //! then seeded random perturbations of both sides. Writes that fail or lose their answer are
@@ -397,10 +397,9 @@ fn trial_world(name: &str, perturb: Perturbation, mishap: Mishap) -> (bool, Worl
     (happened, world)
 }
 
-/// Ticket 027: a folder moved on one side and deleted on the other comes back with everything it
+/// A folder moved on one side and deleted on the other comes back with everything it
 /// held, whatever stops the run that puts it back (a crash at any boundary, a write refused or
-/// whose answer is lost): nothing it held passes through either trash. Before, a run stopped
-/// once the folder itself was recreated trashed what it held on the other side.
+/// whose answer is lost): nothing it held passes through either trash.
 #[test]
 fn a_folder_put_back_never_sends_what_it_held_to_a_trash() {
     let scenarios: [(&str, Perturbation); 2] = [
@@ -472,8 +471,8 @@ fn each_scenario_converges_when_a_remote_write_fails_or_loses_its_answer() {
 #[test]
 fn a_crash_between_a_conflict_copy_and_its_record_does_not_copy_the_copy() {
     // The rename to a conflict copy done, its set-aside row not recorded: the startup records
-    // it from the intent (ARCHITECTURE § 9), or the engine would take the copy for the synced
-    // file moved and edited, and copy it again.
+    // it from the intent (`DEVELOPER_GUIDE` § Crash recovery), or the engine would take the copy
+    // for the synced file moved and edited, and copy it again.
     for at in 1..200 {
         let mut world = base();
         world.local_write("b.txt", "mine");
@@ -664,7 +663,7 @@ fn random_perturbations_converge_from_a_crash_at_every_boundary() {
 }
 
 /// A download in place whose `fsync` failed afterwards is done, not failed: recorded (the next
-/// run has nothing to do), and the doubt said (review 025, B2).
+/// run has nothing to do), and the doubt said.
 #[test]
 fn a_download_whose_flush_fails_after_its_rename_is_recorded_and_said() {
     let mut world = base();

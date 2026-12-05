@@ -4,7 +4,7 @@
 //! system keyring, IPC between the daemon and the CLI. The binary in `main.rs` stays a
 //! thin shell around [`run`] so that everything is reachable from tests.
 //!
-//! See `ARCHITECTURE.md` at the repository root.
+//! See `docs/DEVELOPER_GUIDE.md`.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -569,8 +569,8 @@ fn fail(stderr: &mut dyn Write, message: &str) -> Result<Exit, RunError> {
 /// Requests per second (and burst) against a server on the loopback: the tests' fake server.
 const LOOPBACK_PACE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(999);
 
-/// Where the session comes from, which decides where pdrive may write (ARCHITECTURE § 4.2,
-/// § 14).
+/// Where the session comes from, which decides where pdrive may write
+/// (`DEVELOPER_GUIDE` § Tests on a real account).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionSource {
     /// `--session-file` or `PDRIVE_SESSION_FILE`: the real-account tests' imported session.
@@ -1061,7 +1061,7 @@ fn find_test_folder(remote: &Remote<'_>) -> Result<Option<ListedNode>, FindTestF
     }
 }
 
-/// Where a command may write and download (ARCHITECTURE § 14).
+/// Where a command may write and download (`DEVELOPER_GUIDE` § Tests on a real account).
 enum Reach {
     /// The session of `pdrive login`: all of "My files".
     Everywhere,
@@ -1491,7 +1491,7 @@ const NO_TEST_FOLDER_TO_WRITE: &str = "/proton-drive-linux-tests does not exist.
                                        /proton-drive-linux-tests`.";
 
 /// What says that a local file changed: if any of it differs after an upload, what was read may
-/// mix two versions (ARCHITECTURE § 7.1).
+/// mix two versions (a torn read).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     size: u64,
@@ -1833,7 +1833,7 @@ fn rm(
 }
 
 // =============================================================================================
-// `pdrive init` and `pdrive sync --once` (ticket 014)
+// `pdrive init` and `pdrive sync --once`
 // =============================================================================================
 
 /// The machine's name in conflict copies: the host name, made fit for a file name.
@@ -1951,10 +1951,10 @@ enum ResetStateError {
     Commit(CommitError),
 }
 
-/// `pdrive reset` on an open database: the synced state forgotten (ARCHITECTURE § 11), and the
-/// folder found at the synced path recorded again as the synced folder (its identity, its marker,
-/// written if it has none), so that the root guards of a replaced folder are lifted too. Returns
-/// the new settings. The remote folder stays the one recorded: a remote root that changed is
+/// `pdrive reset` on an open database: the synced state forgotten (`DEVELOPER_GUIDE` § First sync
+/// and `reset`), and the folder found at the synced path recorded again as the synced folder
+/// (its identity, its marker, written if it has none), so that the root guards of a replaced
+/// folder are lifted too. Returns the new settings. The remote folder stays the one recorded: a remote root that changed is
 /// not reset's to resolve.
 fn reset_state(db: &mut StateDb, settings: &Settings) -> Result<Settings, ResetStateError> {
     let root = &settings.local_root;

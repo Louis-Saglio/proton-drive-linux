@@ -1,13 +1,14 @@
-//! `pdrive daemon` (ARCHITECTURE § 10, ticket 017): the sync, continuously, until `SIGTERM`.
+//! `pdrive daemon`: the sync, continuously, until `SIGTERM`.
 //!
 //! One **control** thread is the only one to write the state database and to use the ports: it
 //! waits for a message or for the next moment something is due ([`schedule`]), then runs the sync
 //! (`sync_once`: local scan, remote refresh, plan, actions) or polls the event stream. Two
 //! threads feed it through one `mpsc` channel: the **inotify** watcher (`local::watch`), which
 //! drains the kernel's queue even while a transfer runs, and the **signals** thread (`SIGTERM`,
-//! `SIGINT`). Transfers run in the control thread, one at a time (workers: ticket 022).
+//! `SIGINT`). Transfers run in the control thread, one at a time, by decision: no parallel
+//! transfers to Proton, so as not to load its servers.
 //!
-//! The **control socket** ([`serve`], ticket 018) has threads of its own: `pdrive status` and
+//! The **control socket** ([`serve`]) has threads of its own: `pdrive status` and
 //! `filestatus` are answered from the [`serve::Snapshot`] the control thread keeps up to date
 //! (and, for `filestatus`, a read-only look at the synced state); `pause`, `resume` and `reset`
 //! reach the control thread through the same channel, with a `hold` flag that stops the run in
@@ -16,6 +17,28 @@
 //! Nothing is ever concluded from a failure: Proton not answering is `Offline`, polled with a
 //! backoff, and the next run starts from what the database recorded. A stop leaves the intent of
 //! the action in progress journaled; the next start resumes from it (`sync::recover`).
+//!
+//! How a connection ends decides the status and the wait before the next one:
+//!
+//! - signed out (session expired, revoked, missing, key passphrase refused): `Needs attention`,
+//!   and the session store is read again every minute, with the session lock released meanwhile
+//!   so that `pdrive login` can write (it waits up to `LOGIN_LOCK_PATIENCE` for the lock, which
+//!   the daemon holds while it reads the keyring);
+//! - keyring locked or unreachable, or session held by another process: `Needs attention`, a new
+//!   attempt a minute later;
+//! - network: `Offline`; refusal: `Error`; both with the offline backoff;
+//! - local folder missing, root changed or root guard: `Needs attention`, everything reopened a
+//!   minute later (a disk remounted, a folder restored);
+//! - database or local error: `Error`, a minute later.
+//!
+//! The stop flag is raised before the `Stop` message is sent, and every wait of the control thread
+//! looks at it first: a `Stop` already consumed by an earlier wait is never lost, which would
+//! leave the daemon asleep until the grace period ran out, without removing its socket or saying
+//! `Stopped`.
+//!
+//! Exit codes: 0 stopped, 1 startup failure (database locked…), 2 not configured, no session, or
+//! test delays outside tests (the unit's `RestartPreventExitStatus=2` keeps systemd from
+//! restarting a daemon that cannot work without the user).
 //!
 //! The daemon writes its log on stderr, one line per event, prefixed with the `sd-daemon` level
 //! (`<3>` error, `<4>` warning, `<6>` information, `<7>` debug) that journald reads. Never a
@@ -524,7 +547,7 @@ impl Control {
     }
 
     /// `--stats`: the cost so far, the connection in progress included, after each poll and
-    /// run (what the real-account trials count, ticket 023).
+    /// run (what the real-account tests count).
     fn log_stats(
         &self,
         step: Step,
@@ -747,7 +770,7 @@ impl Control {
                 self.wake = true;
             }
             Message::Watch(WatchSignal::Changed(paths)) => {
-                // pdrive's own writes come back as events (ticket 026): only a path where the
+                // pdrive's own writes come back as events: only a path where the
                 // disk differs from the synced state is a change.
                 let (paths, own): (Vec<PathBuf>, Vec<PathBuf>) = paths
                     .into_iter()
@@ -916,7 +939,7 @@ impl Control {
         }))
     }
 
-    /// The startup's recovery (ARCHITECTURE § 9), once per process, before any run.
+    /// The startup's recovery (`sync::recover`), once per process, before any run.
     fn recover_once(&mut self, local: &mut DiskFs) -> Result<(), RecoverOnceError> {
         if self.recovery.is_some() {
             return Ok(());
@@ -1272,7 +1295,7 @@ fn timings(environment: &Environment) -> Result<Timings, TimingsError> {
 
 /// `SIGTERM` or `SIGINT`: the control thread stops at its next boundary; after `grace`, or at a
 /// second signal, the process ends wherever it is — as a crash would, which every step of the
-/// sync is made to survive (ARCHITECTURE § 9).
+/// sync is made to survive (`DEVELOPER_GUIDE` § Crash recovery).
 fn spawn_signals(
     stop: Arc<AtomicBool>,
     sender: Sender<Message>,

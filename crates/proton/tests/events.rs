@@ -1,5 +1,5 @@
 //! The event stream of the volume, the children IDs of a folder and the reads by ID, against the
-//! fake server (ticket 015, note 10).
+//! fake server.
 
 #![cfg(test)]
 
@@ -139,9 +139,9 @@ fn each_change_comes_as_one_light_event_naming_its_link_and_nothing_more() {
     let (events, last, _) = opened.drain(&start);
 
     let docs = &folder.node().link_id;
-    // One event per change of the folder's own link; the folder inside it gets one for its
-    // creation only, never for what happens to its parent (note 10 § 3.3). Rename, trash and
-    // restore are all `UpdateMetadata`, as the real server sent them (ticket 016).
+    // One event per change of the folder's own link; the folder inside it gets one for its creation
+    // only, never for what happens to its parent (docs/protocol/07-events.md § Subtrees). Rename,
+    // trash and restore are all `UpdateMetadata`, as the real server sends them.
     assert_eq!(
         events,
         vec![

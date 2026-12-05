@@ -327,7 +327,7 @@ fn a_human_verification_shows_its_page_waits_for_enter_and_replays_once() {
 
 /// A signed-out daemon takes the session's lock for a moment every minute, to look in the
 /// keyring for the session this very login stores: the login waits for it instead of telling
-/// the user to stop the daemon (review 025, A6).
+/// the user to stop the daemon.
 #[test]
 fn login_waits_for_a_lock_held_a_moment() {
     use std::os::unix::fs::DirBuilderExt;

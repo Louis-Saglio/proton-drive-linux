@@ -1,5 +1,6 @@
-//! Selective sync (ARCHITECTURE § 6.5): what may be excluded, and what the engine does with an
-//! excluded folder — nothing, on either side, ever, except keeping the local side out of it.
+//! Selective sync (`DEVELOPER_GUIDE` § Selective sync): what may be excluded, and what the engine
+//! does with an excluded folder — nothing, on either side, ever, except keeping the local side out
+//! of it.
 
 #![cfg(test)]
 

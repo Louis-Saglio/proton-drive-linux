@@ -1,7 +1,8 @@
-//! Signing in with a password (note 04 § 3–5): `auth/v4/info`, `auth/v4`, `auth/v4/2fa`,
-//! `core/v4/keys/salts`, `DELETE auth/v4`, with Proton's own server side of SRP
-//! (`proton_srp::ServerInteraction`) and a modulus really signed by Proton's modulus key, so that
-//! the client's signature check stays on in the tests (note 04 § 12.4).
+//! Signing in with a password (docs/protocol/02-authentication.md § Password sign-in to § Key
+//! passphrase): `auth/v4/info`, `auth/v4`, `auth/v4/2fa`, `core/v4/keys/salts`, `DELETE auth/v4`,
+//! with Proton's own server side of SRP (`proton_srp::ServerInteraction`) and a modulus really
+//! signed by Proton's modulus key, so that the client's signature check stays on in the tests
+//! (docs/protocol/02-authentication.md § Test vectors).
 
 use std::collections::HashMap;
 
@@ -11,8 +12,9 @@ use serde_json::{Value, json};
 
 use crate::{FakeSession, RecordedRequest, Reply, State};
 
-/// The modulus of go-srp's and proton-srp's tests (`srp_round_trip.rs`), signed by Proton's
-/// modulus key ([V] `refs/go-srp/srp_test.go:40-52`).
+/// The modulus of go-srp's and proton-srp's tests (`srp_round_trip.rs`), signed by Proton's modulus
+/// key ([V]
+/// <https://github.com/ProtonMail/go-srp/blob/d323688777afbb6265d8bc4a51419991a24630ca/srp_test.go#L40-L52>).
 pub const SIGNED_MODULUS: &str = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\nComment: https://protonmail.com\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\nGO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N\nkvNM7qIK\n=q6vu\n-----END PGP SIGNATURE-----";
 
 /// The account's second factor.
@@ -59,8 +61,9 @@ impl FakeLogin {
 pub struct KeyPassphraseError(#[from] proton_srp::MailboxHashError);
 
 impl FakeLogin {
-    /// The key passphrase this login derives, which must lock the account's user keys: the last
-    /// 31 characters of bcrypt of the key password ([V] note 04 § 5.3).
+    /// The key passphrase this login derives, which must lock the account's user keys: the last 31
+    /// characters of bcrypt of the key password ([V] docs/protocol/02-authentication.md § Key
+    /// passphrase).
     pub fn key_passphrase(&self) -> Result<Vec<u8>, KeyPassphraseError> {
         let password = self.second_password.as_ref().unwrap_or(&self.password);
         let hash = proton_srp::mailbox_password_hash(password, &self.key_salt)?;
@@ -161,9 +164,9 @@ pub(crate) enum Scope {
     SecondFactorPending,
 }
 
-/// [V] 9001 is a 422 with the challenge in `Details` (note 04 § 10.1). With the right token
-/// in `x-pm-human-verification-token` and its type in `-type`, a solved challenge lets the
-/// request through and is gone.
+/// [V] 9001 is a 422 with the challenge in `Details` (docs/protocol/02-authentication.md § Human
+/// verification (9001)). With the right token in `x-pm-human-verification-token` and its type in
+/// `-type`, a solved challenge lets the request through and is gone.
 fn human_verification(
     state: &mut LoginState,
     step: VerificationStep,
@@ -338,8 +341,8 @@ pub(crate) fn auth(state: &mut State, request: &RecordedRequest) -> Reply {
     reply
 }
 
-/// [S] the scope names of a session waiting for its second factor are not in `refs/`: anything
-/// without `full`.
+/// [S] the scope names of a session waiting for its second factor are not in the sources read:
+/// anything without `full`.
 pub(crate) fn scopes(scope: Scope) -> Value {
     match scope {
         Scope::Full => json!(["full", "self", "drive"]),

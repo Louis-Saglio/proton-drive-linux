@@ -1,25 +1,37 @@
-//! The orchestrator of a sync run (ARCHITECTURE § 6–9, ticket 014): observe both sides,
-//! reconcile, run the plan action by action, until a cycle has nothing left to do.
+//! The orchestrator of a sync run: observe both sides, reconcile, run the plan action by action,
+//! until a cycle has nothing left to do.
 //!
-//! Every action follows the order of ARCHITECTURE § 9: **(1)** its intent is journaled (a
-//! transaction of its own), **(2)** its effect is attempted, its preconditions checked by the
-//! ports just before, **(3)** one transaction records the result in `synced`, the mirror and the
-//! audit, and closes the intent. A crash anywhere leaves a state the next run converges from:
-//! the startup ([`recover`]) empties `.pdrive/tmp/` and settles the journal, and the next cycle
-//! re-observes both sides entirely; the engine absorbs an effect done but not recorded
-//! (same content on both sides, same place: adopted).
+//! A run is at most [`MAX_CYCLES`] cycles of: local scan → root guards → remote refresh →
+//! reconcile (hash what the plan asks, then reconcile again before acting) → hold deletions →
+//! execute. A subject replanned `MAX_REPLANS` times in one run (it keeps changing) is reported
+//! and left for the next run.
+//!
+//! Every action follows the durability order intent → effect → transaction
+//! (`docs/DEVELOPER_GUIDE.md § Crash recovery`): **(1)** its intent is journaled (a transaction of
+//! its own), **(2)** its effect is attempted, its preconditions checked by the ports just before,
+//! **(3)** one transaction records the result in `synced`, the mirror and the audit, and closes
+//! the intent. A crash anywhere leaves a state the next run converges from: the startup
+//! ([`recover`]) empties `.pdrive/tmp/` and settles the journal, and the next cycle re-observes
+//! both sides entirely; the engine absorbs an effect done but not recorded (same content on both
+//! sides, same place: adopted).
 //!
 //! The plan is disposable: a failed precondition (`Changed`, `Taken`…) is not an error but
 //! "replan from a new observation"; the next cycle does. What fails for another reason is
 //! recorded in `retry` and not tried again in the same run; its dependents are skipped, the rest
-//! goes on.
+//! goes on. The `retry` failures of a vanished subject are removed: a forgotten row's in the
+//! transaction that forgets it, the others at the first cycle of each run.
 //!
-//! The remote side is the mirror kept by the volume's event stream ([`remote_mirror`], ticket
-//! 015): refreshed at the start of every cycle (events ingested, marked nodes read by ID), it is
-//! the engine's remote observation; a remote deletion is proven only by a verdict read by ID, and
-//! no local deletion is carried out until the mirror is `Steady` (bootstrap and `Refresh` hold
-//! them).
-
+//! Proton not answering a write (`Unreachable`) stops the run like an unanswered read (offline,
+//! not an error): the intent is closed and its links marked to be read again, with no failure
+//! counted, since the write may have taken place (the re-read or the events say so; a folder
+//! created twice merges). An upload is `Unreachable` only before its commit; a commit with no
+//! answer is `Unconfirmed`.
+//!
+//! The remote side is the mirror kept by the volume's event stream ([`remote_mirror`], whose
+//! module doc holds the design and the safety invariants S1–S15): refreshed at the start of every
+//! cycle, it is the engine's remote observation; a remote deletion is proven only by a verdict
+//! read by ID, and no local deletion is carried out until the mirror is `Steady` (bootstrap and
+//! `Refresh` hold them).
 pub mod exclusion;
 pub mod remote_mirror;
 
@@ -75,7 +87,8 @@ pub trait Clock {
     fn wait_until(&mut self, at: UnixSeconds);
 }
 
-/// The points of an action where a crash leaves a distinct state (ARCHITECTURE § 9, § 15.3).
+/// The points of an action where a crash leaves a distinct state (`docs/DEVELOPER_GUIDE.md §
+/// Crash recovery`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     BeforeIntent,
@@ -122,7 +135,7 @@ pub struct SyncOptions {
     /// `--allow-deletions`: the user confirmed a mass deletion.
     pub deletions: DeletionAllowance,
     pub retries: Retries,
-    /// Files written to a moment ago (inotify, ARCHITECTURE § 7.1): not uploaded in this run,
+    /// Files written to a moment ago (inotify): not uploaded in this run,
     /// they may still be being written. Empty for `sync --once`.
     pub settling: HashSet<LocalPath>,
 }
@@ -815,10 +828,11 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }))
     }
 
-    /// Step 1 of § 9, then the effect: the intent is journaled (a transaction of its own),
-    /// `effect` runs; if it did not happen, the intent is closed and a failure counted, and the
-    /// result is what became of the action. Proton not answering stops the run the same way,
-    /// without a failure counted: the action is tried again as soon as Proton answers.
+    /// Step 1 of the durability order (module doc), then the effect: the intent is journaled (a
+    /// transaction of its own), `effect` runs; if it did not happen, the intent is closed and a
+    /// failure counted, and the result is what became of the action. Proton not answering stops the
+    /// run the same way, without a failure counted: the action is tried again as soon as Proton
+    /// answers.
     fn attempt<T>(
         &mut self,
         intent: &Intent,
@@ -831,7 +845,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
     }
 
     /// [`Self::attempt`] for a folder put back where it was deleted: the rows it `vacates` are
-    /// marked so in the intent's transaction, before the effect (ticket 027). Whatever stops
+    /// marked so in the intent's transaction, before the effect. Whatever stops
     /// the run after the folder's own row is rewritten, what it held stays a place pdrive must
     /// fill, never a deletion; and a folder found at the place of a row so marked is the one
     /// pdrive was creating.
@@ -908,9 +922,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         }
     }
 
-    /// Step 3 of § 9 after an effect that happened (or none, for an adoption): one transaction
-    /// writes the result, closes the intent and forgets the failures of `subject`; then the
-    /// in-memory copies follow. Returns the row written, if any.
+    /// Step 3 of the durability order after an effect that happened (or none, for an adoption): one
+    /// transaction writes the result, closes the intent and forgets the failures of `subject`; then
+    /// the in-memory copies follow. Returns the row written, if any.
     fn commit_result(
         &mut self,
         intent: Option<IntentId>,
@@ -920,7 +934,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         self.boundary(Boundary::AfterEffect)?;
         // A forgotten row's verdict goes with it; a node still active in Proton Drive stays in
         // the mirror (moved into an excluded folder: it is synced again if the folder is
-        // included again, ticket 019). What pdrive itself trashed leaves it (`unmirrors`).
+        // included again). What pdrive itself trashed leaves it (`unmirrors`).
         let mut forgotten_links: Vec<LinkId> = writes
             .forgets
             .iter()
@@ -1065,7 +1079,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one arm per action of the plan, each the whole of § 9 for that action"
+        reason = "one arm per action of the plan, each the whole durability order for that action"
     )]
     fn run_action(
         &mut self,
@@ -1767,7 +1781,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 if !forgets.contains(node) {
                     forgets.push(*node);
                 }
-                // Not deleted: moved elsewhere into an excluded folder (ARCHITECTURE § 6.5).
+                // Not deleted: moved elsewhere into an excluded folder.
                 let excluded = self
                     .rows
                     .get(node)
@@ -1959,9 +1973,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         })))
     }
 
-    /// Opens a local file as expected and sends it with `send`. The row records the file as it
-    /// was opened: had it changed while read (ARCHITECTURE § 7.1, B40), the next scan sees it
-    /// differ from the row, and the next cycle sends the new content.
+    /// Opens a local file as expected and sends it with `send`. The row records the file as it was
+    /// opened: had it changed while read (a torn read, the community client's bug B40), the next
+    /// scan sees it differ from the row, and the next cycle sends the new content.
     fn upload<T>(
         &mut self,
         source: &LocalPath,
@@ -1982,7 +1996,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
     }
 
     /// The folder the mirror has `link` in: where a download or a new revision expects it, so
-    /// that the remote side needs no node of its own to name it (ticket 022).
+    /// that the remote side needs no node of its own to name it.
     fn mirror_parent(&self, link: &LinkId) -> Result<LinkId, Effecting> {
         self.mirror
             .get(link)
@@ -2244,7 +2258,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         for cycle in 0..MAX_CYCLES {
             let verify: &[LocalPath] = if cycle == 0 { &recovery.verify } else { &[] };
             // The previous cycle's copies go before this one loads its own: a tree of 100 000
-            // nodes must not be held twice (ticket 022).
+            // nodes must not be held twice.
             self.rows = HashMap::new();
             self.mirror = HashMap::new();
             let mut shared = SharedIds::default();
@@ -2263,7 +2277,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     &synced,
                 )
             };
-            // Before the mirror is touched: a root that changed stops everything (S11, S15).
+            // Before the mirror is touched: a root that changed stops everything (invariants S11
+            // and S15, `remote_mirror`).
             if let Err(problem) = check(&observed) {
                 return Ok(Outcome::Stopped(problem));
             }
@@ -2387,10 +2402,8 @@ pub fn sync_once<L: LocalFs, R: RemoteDrive>(
         retries,
         settling,
     } = options;
-    // An exclusion left between its two steps (`pdrive exclude add` whose trash failed and whose
-    // folder could not be looked at again) is settled before anything is planned: its rows are
-    // still there, its local copy may not be, and a plan would read that as a local deletion and
-    // trash in Proton Drive the folder the user wanted kept there. Nothing to do, one query.
+    // An exclusion left between its two steps is settled before anything is planned (why: the
+    // module doc of `exclusion`).
     exclusion::resume(db, local, clock.now(), report).map_err(|error| match RecoverError::from(
         error,
     ) {
@@ -2441,7 +2454,7 @@ enum RowWrite {
     Replace(SyncedNode),
 }
 
-/// What step 3 of § 9 writes for one action, in one transaction.
+/// What step 3 of the durability order writes for one action, in one transaction.
 #[derive(Default)]
 struct Writes {
     row: Option<RowWrite>,
@@ -2479,7 +2492,7 @@ fn set_aside_row(row: SyncedNode) -> SyncedNode {
 }
 
 // =============================================================================================
-// Startup (ARCHITECTURE § 9)
+// Startup
 // =============================================================================================
 
 /// What the startup leaves to the first cycle.
@@ -2487,7 +2500,9 @@ fn set_aside_row(row: SyncedNode) -> SyncedNode {
 pub struct Recovery {
     /// The local places the intents of an interrupted run touched: hashed by the first scan,
     /// so that an effect done but not recorded is recognized (a download published, a file
-    /// renamed) instead of being taken for a new file (ARCHITECTURE § 9).
+    /// renamed) instead of being taken for a new file. Without its SHA-1, a download published
+    /// but not recorded cannot be recognized as the remote content: it would become a conflicted
+    /// copy and the remote version would end up twice.
     pub verify: Vec<LocalPath>,
 }
 
@@ -2714,7 +2729,7 @@ mod tests {
         (outcome, effects, problems)
     }
 
-    /// Ticket 028: a reboot can give the root's file system another device number (a btrfs
+    /// A reboot can give the root's file system another device number (a btrfs
     /// subvolume does). Nothing recorded holds it: after the reboot the root passes its guard,
     /// every node pairs with its row by inode, and a rename is one remote move (no upload, no
     /// deletion).

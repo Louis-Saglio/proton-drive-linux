@@ -642,7 +642,7 @@ impl World {
         self.gone.insert(link, RemoteGone::Trashed);
     }
 
-    /// Trashed, as the real mirror learns it (note 10, a single event per subtree): it cascades
+    /// Trashed, as the real mirror learns it (Proton sends a single event per subtree): it cascades
     /// the verdict onto every descendant it knew (each synced node), not onto what it never saw.
     pub fn remote_trash_known(&mut self, path: &str) {
         self.trace.push(format!("remote_trash_known({path:?})"));
@@ -1115,7 +1115,7 @@ impl World {
     }
 
     /// Applies the actions up to `crash`, whose side effect happens but whose `synced` write is
-    /// lost (the process dies in between, ARCHITECTURE § 9); the rest never runs.
+    /// lost (the process dies in between, `DEVELOPER_GUIDE` § Crash recovery); the rest never runs.
     pub fn apply_crashing(&mut self, plan: &Plan, crash: ActionId) {
         self.apply_with(plan, &HashMap::from([(crash, Mishap::Crashes)]));
     }
@@ -1177,8 +1177,8 @@ impl World {
         done
     }
 
-    /// What the executor writes with the intent of a folder creation (ARCHITECTURE § 9): the
-    /// rows it puts back, marked vacant on that side.
+    /// What the executor writes with the intent of a folder creation (`DEVELOPER_GUIDE` § Crash
+    /// recovery): the rows it puts back, marked vacant on that side.
     fn mark_vacant(&mut self, action: &Action) {
         let (vacates, local) = match action {
             Action::CreateLocalFolder { vacates, .. } => (vacates, true),
@@ -1809,7 +1809,8 @@ enum Effect {
     Refused,
 }
 
-/// How one action of a plan goes wrong (ARCHITECTURE § 8, § 9).
+/// How one action of a plan goes wrong (`DEVELOPER_GUIDE` § Executing an action safely, § Crash
+/// recovery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mishap {
     /// No effect (refused, network down): its dependents are skipped, the rest goes on.

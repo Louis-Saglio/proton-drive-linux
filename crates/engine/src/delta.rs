@@ -1,10 +1,21 @@
-//! Pairing and deltas (ARCHITECTURE § 6.2): which observed local entry and which remote node are
-//! each synced node now, and what changed on each side since the last sync.
+//! Pairing and deltas (`DEVELOPER_GUIDE` § Pairing and identity): which observed local entry and
+//! which remote node are each synced node now, and what changed on each side since the last sync.
 //!
 //! Locally, a node is found again by its inode (renames and moves keep it). Two fallbacks go by
 //! path: a file whose inode vanished while a new inode took its place is the same file edited
 //! (an editor saving through a temporary file and `rename`), and a hard-linked file (`nlink > 1`)
 //! is identified by its path only. Remotely, a node is its link.
+//!
+//! The pairing order is: remote nodes by link; local entries by inode; then local entries by
+//! place, parents first — under the synced name (an editor's save, hard links) and under the
+//! remote name with the remote content (a node pdrive was restoring locally when it stopped
+//! before recording it); then remote nodes by place, under the local name with the local content
+//! (a node pdrive was restoring remotely). "Same content" is two known and equal SHA-1. A
+//! folder is recognized by its place only if its row is marked vacant on that side: being two
+//! folders proves nothing, the user may have created one there.
+//!
+//! A different local signature with an unknown SHA-1 is [`UnknownCause::NeedsHash`]: the plan
+//! carries a hash request that the observer satisfies before the next reconciliation.
 
 use std::collections::HashMap;
 
@@ -29,7 +40,7 @@ pub enum DeletionProof {
     AncestorDeleted,
     /// Remote side only: the node is in a folder the user excluded from the sync (moved into it
     /// by another client). It left the sync as a node moved out of the synced folder does: still
-    /// in Proton Drive, it leaves the disk (ARCHITECTURE § 6.5).
+    /// in Proton Drive, it leaves the disk (`DEVELOPER_GUIDE` § Selective sync).
     Excluded,
 }
 
@@ -54,8 +65,8 @@ pub enum UnknownCause {
     /// The node on this side is not of the synced kind (a reused inode).
     KindChanged,
     /// Local side only: absent from where it was, while a local folder cannot be read. Moved
-    /// there, it would be taken for deleted (ticket 027): no local absence proves a deletion
-    /// until every folder can be read again.
+    /// there, it would be taken for deleted: no local absence proves a deletion until every
+    /// folder can be read again.
     AbsentWhileAFolderIsUnreadable,
 }
 
@@ -144,7 +155,7 @@ impl Pairing {
     }
 
     /// Whether a synced node's remote version was found again, and which (by link, or the node
-    /// pdrive was restoring, § 9).
+    /// pdrive was restoring; `DEVELOPER_GUIDE` § Crash recovery).
     #[must_use]
     pub fn remote_index(&self, id: SyncedId) -> Option<RemoteIndex> {
         let position = *self.positions.get(&id)?;
@@ -187,7 +198,7 @@ enum Restoring {
 /// Whether a local entry and a remote node hold the same thing for a synced node that pdrive
 /// was restoring on one side: two files whose SHA-1 are known and equal, or two folders where
 /// the row says pdrive was putting the folder back on that side — being two folders proves
-/// nothing, the user may have made one there (ticket 027).
+/// nothing, the user may have made one there.
 fn same_node(
     synced: Option<&SyncedNode>,
     local: Option<&LocalEntryKind>,
@@ -262,8 +273,8 @@ pub fn pair(
     }
     // Remotely gone for sure: absent and proven so by the mirror, node by node. Never deduced
     // from a gone ancestor: what left the folder before it was trashed, and is missing from the
-    // mirror since, would be taken for gone (ticket 011). The mirror cascades the verdict of a
-    // folder onto every descendant it knows (ARCHITECTURE § 6.2).
+    // mirror since, would be taken for gone. The mirror cascades the verdict of a folder onto
+    // every descendant it knows.
     let remote_gone: Vec<Gone> = nodes
         .iter()
         .enumerate()
@@ -313,7 +324,7 @@ pub fn pair(
     //       place is vacant by pdrive's doing.
     //    b. Under the remote name, with the remote content (same SHA-1; for folders, a row
     //       pdrive marked vacant locally): the node pdrive was restoring locally when it
-    //       stopped before recording it (§ 9).
+    //       stopped before recording it (DEVELOPER_GUIDE § Crash recovery).
     let mut synced_children: HashMap<(SyncedParent, &str), usize> = HashMap::new();
     for (position, node) in nodes.iter().enumerate() {
         synced_children.insert((node.parent, node.name.as_str()), position);
@@ -383,7 +394,7 @@ pub fn pair(
     // 4. Remote, by place, parents first: under the local name, with the local content (for
     //    folders, a row pdrive marked vacant remotely), a new node where the synced one is gone
     //    for sure is the node pdrive was restoring remotely when it stopped before recording it
-    //    (§ 9).
+    //    (DEVELOPER_GUIDE § Crash recovery).
     let mut entries_by_place: HashMap<(Option<usize>, &str), usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if let LocalName::Valid(name) = &entry.name {
@@ -501,7 +512,7 @@ pub fn pair(
                 }
             );
             // Absent from a complete folder, the node may still be in a folder that cannot be
-            // read, moved there: no proof while one cannot (ticket 027).
+            // read, moved there: no proof while one cannot.
             let absent = if unreadable_somewhere {
                 Delta::Unknown(UnknownCause::AbsentWhileAFolderIsUnreadable)
             } else {
@@ -596,7 +607,7 @@ pub fn pair(
                 {
                     // Moved into an excluded folder: out of the sync, unless what it is now
                     // cannot be known — then it stays frozen, its local copy kept (it may be
-                    // the only one that can be read, note 12 B212).
+                    // the only one that can be read, the community client's bug B212).
                     Some(index) => match remote_nodes
                         .get(index)
                         .map(|found| (&found.name, &found.kind))

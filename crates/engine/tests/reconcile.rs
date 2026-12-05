@@ -1,5 +1,6 @@
-//! The table of named scenarios of ARCHITECTURE § 6.3–6.4: every cell of the matrix, every
-//! general rule, the first-sync merge, and the real bugs of note 12 that must not come back.
+//! The table of named scenarios of `DEVELOPER_GUIDE` § Reconciliation and § First sync and `reset`:
+//! every cell of the matrix, every general rule, the first-sync merge, and the real bugs of the
+//! community client's registry (`DEVELOPER_GUIDE` § Design sources) that must not come back.
 //! Each scenario checks the plan, then runs it in the in-memory world until nothing is left to
 //! do, and checks that both sides are equal, that nothing written was lost, and that one more
 //! cycle does nothing.
@@ -380,7 +381,7 @@ fn folder_deleted_locally_and_unchanged_remotely_trashes_only_the_folder() {
     settle(&mut world);
 }
 
-/// Note 12 B214: a folder deleted here while a file is added to it there.
+/// The community client's bug B214: a folder deleted here while a file is added to it there.
 #[test]
 fn folder_deleted_locally_while_a_file_is_added_remotely_is_salvaged() {
     let mut world = base();
@@ -405,7 +406,7 @@ fn folder_deleted_locally_while_a_file_is_added_remotely_is_salvaged() {
     );
 }
 
-/// Note 12 B211: a folder deleted there holding a local edit.
+/// The community client's bug B211: a folder deleted there holding a local edit.
 #[test]
 fn folder_deleted_remotely_holding_a_local_edit_is_salvaged() {
     let mut world = base();
@@ -471,7 +472,7 @@ fn folder_moved_locally_and_deleted_remotely_comes_back_whole() {
     settle(&mut world);
 }
 
-/// Ticket 027: the creation of a folder put back marks, with its intent, its own row and the
+/// The creation of a folder put back marks, with its intent, its own row and the
 /// rows of what comes back with it, on the side where they were deleted; nothing else.
 #[test]
 fn a_folder_put_back_marks_what_comes_back_with_it_as_vacant() {
@@ -521,7 +522,7 @@ fn a_folder_put_back_marks_what_comes_back_with_it_as_vacant() {
     assert_eq!(vacates, [vec![world.synced_id("docs")]]);
 }
 
-/// What was in the folder may have left it before the trash (ticket 011): until the mirror
+/// What was in the folder may have left it before the trash: until the mirror
 /// proves each child gone too, the local folder stays.
 #[test]
 fn folder_trashed_remotely_known_only_at_its_top_waits_for_its_children_s_verdicts() {
@@ -604,7 +605,7 @@ fn unknown_local_listing_blocks_the_trash_of_the_folder() {
     );
 }
 
-/// Ticket 027 (review E2): a file moved into a folder pdrive cannot read is no longer where it
+/// A file moved into a folder pdrive cannot read is no longer where it
 /// was, and nowhere pdrive can see: its absence proves nothing while a folder is unreadable.
 #[test]
 fn a_file_moved_into_an_unreadable_folder_is_never_trashed_remotely() {
@@ -634,7 +635,7 @@ fn a_file_moved_into_an_unreadable_folder_is_never_trashed_remotely() {
     );
 }
 
-/// Ticket 027 (review E5): a folder at the place where the remote side moved a folder deleted
+/// A folder at the place where the remote side moved a folder deleted
 /// locally is not that folder because both are folders: the user made it. The move wins over
 /// the deletion, so everything the remote folder held comes back.
 #[test]
@@ -937,7 +938,7 @@ fn names_differing_only_by_case_or_normalization_are_two_names() {
     settle(&mut world);
 }
 
-// --- first sync merge (§ 6.4) ---------------------------------------------------------------------
+// --- first sync merge -----------------------------------------------------------------------
 
 #[test]
 fn first_sync_merges_two_trees_and_deletes_nothing() {

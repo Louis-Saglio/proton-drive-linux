@@ -1,4 +1,5 @@
-//! The remote side of the sync (ARCHITECTURE § 3): the [`RemoteDrive`] port the orchestrator
+//! The remote side of the sync (`docs/DEVELOPER_GUIDE.md § Crates and repository map`): the
+//! [`RemoteDrive`] port the orchestrator
 //! acts on, [`proton::ProtonDrive`] on Proton Drive (through `pdrive-proton`), and
 //! [`memory::MemoryDrive`] for the orchestrator's tests.
 //!
@@ -12,9 +13,9 @@
 //!   stale, replan from a new observation", `Busy` and `Failed` "try again later", `SignedOut`
 //!   "stop everything", `Unreachable` "stop the run, offline".
 //!
-//! What the port reads (ticket 015): the remote side is observed through the volume's event
-//! stream and reads by ID (note 10 § 10), never through a listing whose gaps would read as
-//! deletions — a folder's children listing only says what to read again.
+//! What the port reads: the remote side is observed through the volume's event stream and reads
+//! by ID ([`crate::sync::remote_mirror`] holds the design), never through a listing whose gaps
+//! would read as deletions — a folder's children listing only says what to read again.
 
 pub mod memory;
 pub mod proton;
@@ -49,7 +50,7 @@ pub struct UploadedRevision {
     pub sha1: Sha1Digest,
 }
 
-/// A verified download (ARCHITECTURE § 4.5: nothing is written that did not verify).
+/// A verified download: nothing is written that did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Downloaded {
     /// Of what was written.

@@ -87,8 +87,8 @@ opaque_id!(
     InvalidRevisionId
 );
 opaque_id!(
-    /// A position in a volume's event stream. Opaque and unordered (note 10 § 1.2): two event IDs
-    /// are never compared for anything but equality.
+    /// A position in a volume's event stream. Opaque and unordered (docs/protocol/07-events.md § v2
+    /// response): two event IDs are never compared for anything but equality.
     EventId,
     InvalidEventId
 );

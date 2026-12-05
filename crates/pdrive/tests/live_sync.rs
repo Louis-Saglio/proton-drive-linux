@@ -1,9 +1,9 @@
-//! Real-account trial of `pdrive sync --once` (ticket 016): the binary syncs a temporary local
+//! Real-account trial of `pdrive sync --once`: the binary syncs a temporary local
 //! folder with `/proton-drive-linux-tests/run-<UTC time>` through a scenario that exercises
 //! uploads, downloads, a conflict, renames, moves, both trashes, a restore and the event stream.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand, never at the same time as another real test:
+//! Ignored by default, never run by `gate.sh`. Rules: `DEVELOPER_GUIDE` § Tests on a real account.
+//! Run by hand, once, never at the same time as another real test:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -11,15 +11,15 @@
 //! ```
 //!
 //! The binary runs with the imported session and a temporary `HOME`, `XDG_STATE_HOME` and
-//! `XDG_DATA_HOME`: Louis's own state database and trash are never touched. Every output is
+//! `XDG_DATA_HOME`: the user's own state database and trash are never touched. Every output is
 //! checked to hold no token. Changes "made elsewhere" are made by the binary's diagnostic
 //! commands (`put`, `mv`, `rm`), each one process like another device, and the restore from
 //! Proton's trash by an in-process [`Probe`] — sandboxed to the test folder like the binary.
 //!
 //! The probe also measures what the binary cannot see: how long after a write its event is in the
-//! volume's stream, which event types the server gives for each kind of change (note 10,
-//! uncertainties 2 to 4), and whether a read by ID made as soon as the event is there is already
-//! fresh (the 3 s read delay of `remote/proton.rs` is an assumption of note 10). It is opened for
+//! volume's stream, which event types the server gives for each kind of change,
+//! and whether a read by ID made as soon as the event is there is already fresh (the 3 s read
+//! delay of `remote/proton.rs` is an assumption about Proton's replicas). It is opened for
 //! one step and dropped before the binary runs again: two live clients on one session file
 //! would each hold tokens that the other may rotate, and a lost refresh token loses the session.
 //! It decrypts nothing outside the run's folder (the root's names aside, which
@@ -427,7 +427,7 @@ impl Probe {
         node
     }
 
-    /// Restores `link` (`name`, below the run) from Proton's trash, as Louis would from the web
+    /// Restores `link` (`name`, below the run) from Proton's trash, as a user would from the web
     /// app.
     fn restore(&self, run: &str, link: &LinkId, name: &str) {
         let path = name;
@@ -1171,7 +1171,7 @@ fn scenario(target: &Target<'_>) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn sync_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

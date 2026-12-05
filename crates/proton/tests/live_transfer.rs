@@ -1,7 +1,7 @@
-//! Real-account test of content transfers, inside the sandbox (ticket 009).
+//! Real-account test of content transfers, inside the sandbox.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand:
+//! Ignored by default, never run by `gate.sh`. Rules: `docs/DEVELOPER_GUIDE.md` § Tests on a real
+//! account. Run once, by hand:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
@@ -17,7 +17,7 @@
 //! a draft revision left open (created on purpose, then cleared by the next upload); uploads
 //! whose source fails in their second block, whose drafts must be deleted; the version history
 //! checked after each step. Then `to-check-by-hand/<run>/` gets a short text (two versions),
-//! a PNG and a 10 MiB file with its SHA-256 next to it, for Louis to open in the web app, and
+//! a PNG and a 10 MiB file with its SHA-256 next to it, for a person to open in the web app, and
 //! `run-<UTC time>` goes to the trash.
 //!
 //! The report gives sizes, times, rates, counts and the shape of responses (field names and JSON
@@ -60,10 +60,10 @@ use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 use sha1::Digest as _;
 
-/// The folder kept for Louis, next to the runs, in the test folder.
-const FOR_LOUIS: &str = "to-check-by-hand";
+/// The folder kept for a manual check, next to the runs, in the test folder.
+const MANUAL_CHECK_FOLDER: &str = "to-check-by-hand";
 
-/// The sizes of the ticket: empty, one byte, exactly one block, one block and a byte, and about
+/// The sizes tested: empty, one byte, exactly one block, one block and a byte, and about
 /// 20 MiB (five full blocks and a partial sixth, enough to page through the block list).
 const SIZES: [usize; 5] = [
     0,
@@ -75,7 +75,8 @@ const SIZES: [usize; 5] = [
 
 const MIB: f64 = 1_048_576.0;
 
-/// Waits before listing again when a write is not visible yet (B118, note 12 § 4.3); counted.
+/// Waits before listing again when a write is not visible yet (the community client's bug B118);
+/// counted.
 const LISTING_RETRIES: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_secs(1),
@@ -1106,9 +1107,9 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         "the name freed by the deleted draft",
     );
 
-    // 7. For Louis, in the web app: a short text in two versions, a picture, 10 MiB and its
-    //    SHA-256.
-    let mut for_louis: Vec<ListedNode> = run
+    // 7. For the manual check, in the web app: a short text in two versions, a picture, 10 MiB
+    //    and its SHA-256.
+    let mut manual_folder: Vec<ListedNode> = run
         .list("the test folder", tests)
         .into_iter()
         .filter(|child| {
@@ -1117,38 +1118,44 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
                     .node()
                     .name
                     .as_ref()
-                    .is_ok_and(|name| name.as_str() == FOR_LOUIS)
+                    .is_ok_and(|name| name.as_str() == MANUAL_CHECK_FOLDER)
         })
         .collect();
-    let for_louis = match (for_louis.pop(), for_louis.len()) {
+    let manual_folder = match (manual_folder.pop(), manual_folder.len()) {
         (None, _) => {
             let created = run
                 .drive
-                .create_folder(tests, &new_name(FOR_LOUIS))
-                .unwrap_or_else(|error| panic!("STOP (create {FOR_LOUIS}): {error}"));
-            run.wait_listed(&mut notes, FOR_LOUIS, tests, &created.node().link_id, None)
+                .create_folder(tests, &new_name(MANUAL_CHECK_FOLDER))
+                .unwrap_or_else(|error| panic!("STOP (create {MANUAL_CHECK_FOLDER}): {error}"));
+            run.wait_listed(
+                &mut notes,
+                MANUAL_CHECK_FOLDER,
+                tests,
+                &created.node().link_id,
+                None,
+            )
         }
         (Some(found), 0) if found.folder().is_some() => found,
-        (Some(_), _) => panic!("STOP ({FOR_LOUIS}): not one folder"),
+        (Some(_), _) => panic!("STOP ({MANUAL_CHECK_FOLDER}): not one folder"),
     };
     let created = run
         .drive
-        .create_folder(for_louis.folder().unwrap(), &new_name(&run_name))
-        .unwrap_or_else(|error| panic!("STOP (create {FOR_LOUIS}/{run_name}): {error}"));
-    let louis_listed = run.wait_listed(
+        .create_folder(manual_folder.folder().unwrap(), &new_name(&run_name))
+        .unwrap_or_else(|error| panic!("STOP (create {MANUAL_CHECK_FOLDER}/{run_name}): {error}"));
+    let manual_listed = run.wait_listed(
         &mut notes,
-        "the folder for Louis",
-        for_louis.folder().unwrap(),
+        "the folder for the manual check",
+        manual_folder.folder().unwrap(),
         &created.node().link_id,
         None,
     );
-    let louis = louis_listed.folder().unwrap();
+    let manual = manual_listed.folder().unwrap();
     let text_v1 = format!(
         "Hello!\n\nThis file was uploaded by pdrive, the Proton Drive client for Linux, during the \
          run {run_name}.\nAccents: é è ê à ç ù œ — quotation marks « like these ».\n"
     )
     .into_bytes();
-    let text = run.upload(&mut notes, louis, "hello.txt", &text_v1);
+    let text = run.upload(&mut notes, manual, "hello.txt", &text_v1);
     let text_v2 = [
         text_v1.as_slice(),
         "\nVersion 2: this line was added by a new revision uploaded by pdrive; the version \
@@ -1160,7 +1167,7 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         .drive
         .upload_revision(
             &text,
-            louis,
+            manual,
             text.revision.as_ref().unwrap(),
             &mut &text_v2[..],
             ByteCount::new(text_v2.len() as u64),
@@ -1171,7 +1178,7 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         .wait_listed(
             &mut notes,
             "hello.txt version 2",
-            louis,
+            manual,
             &text.link_id,
             Some(&text_second.revision_id),
         )
@@ -1179,28 +1186,34 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
     run.download(
         &mut notes,
         &text_now,
-        louis,
+        manual,
         &text_v2,
         "hello.txt version 2",
     );
     let picture = png();
-    let picture_node = run.upload(&mut notes, louis, "image.png", &picture);
-    run.download(&mut notes, &picture_node, louis, &picture, "image.png");
+    let picture_node = run.upload(&mut notes, manual, "image.png", &picture);
+    run.download(&mut notes, &picture_node, manual, &picture, "image.png");
     let random = content(10 * 1_048_576, 800);
-    let random_node = run.upload(&mut notes, louis, "random-10MiB.bin", &random);
-    run.download(&mut notes, &random_node, louis, &random, "random-10MiB.bin");
+    let random_node = run.upload(&mut notes, manual, "random-10MiB.bin", &random);
+    run.download(
+        &mut notes,
+        &random_node,
+        manual,
+        &random,
+        "random-10MiB.bin",
+    );
     let digest = sha256_hex(&random);
     let checksum = format!("{digest}  random-10MiB.bin\n").into_bytes();
-    let checksum_node = run.upload(&mut notes, louis, "random-10MiB.bin.sha256", &checksum);
+    let checksum_node = run.upload(&mut notes, manual, "random-10MiB.bin.sha256", &checksum);
     run.download(
         &mut notes,
         &checksum_node,
-        louis,
+        manual,
         &checksum,
         "random-10MiB.bin.sha256",
     );
     notes.note(&format!(
-        "for Louis: {TEST_FOLDER_NAME}/{FOR_LOUIS}/{run_name}/: hello.txt ({} then {} bytes), \
+        "for the manual check: {TEST_FOLDER_NAME}/{MANUAL_CHECK_FOLDER}/{run_name}/: hello.txt ({} then {} bytes), \
          image.png ({} bytes, SHA-256 {}), random-10MiB.bin (SHA-256 {digest}), \
          random-10MiB.bin.sha256",
         text_v1.len(),
@@ -1209,7 +1222,7 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         sha256_hex(&picture),
     ));
 
-    // 8. The run goes to the trash; the folder for Louis stays.
+    // 8. The run goes to the trash; the folder for the manual check stays.
     let outcomes = run
         .drive
         .trash(&[run_listed.node()])
@@ -1228,7 +1241,7 @@ fn scenario(client: &AuthenticatedClient) -> Notes {
         notes.listing_retries += 1;
         std::thread::sleep(*wait);
     }
-    notes.note(&format!("trashed {run_name}; {FOR_LOUIS} stays"));
+    notes.note(&format!("trashed {run_name}; {MANUAL_CHECK_FOLDER} stays"));
     let waits = notes.listing_retries;
     notes.note(&format!(
         "listing retries (write not visible yet): {waits}; refreshes: {}; time: {:.1} s",
@@ -1284,7 +1297,7 @@ fn session_file_fields(path: &std::path::Path) -> (Vec<String>, u32) {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see docs/DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn transfers_on_the_real_account() {
     let Some(path) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");
@@ -1400,19 +1413,21 @@ fn rehearsal_against_the_fake_server() {
         "the run folder, and only it, is in the trash"
     );
     let name_of = |link_id: &str| inspect_node(&drive, &address_key, link_id).unwrap().name;
-    let louis = drive
+    let manual = drive
         .links
         .iter()
         .find(|link| {
-            link.folder.is_some() && link.state == 1 && name_of(&link.link_id) == FOR_LOUIS
+            link.folder.is_some()
+                && link.state == 1
+                && name_of(&link.link_id) == MANUAL_CHECK_FOLDER
         })
         .unwrap();
-    // What Louis will open, read by an independent implementation: names, media types the web
-    // app previews, and the content.
+    // What the manual check will open, read by an independent implementation: names, media types
+    // the web app previews, and the content.
     let run = drive
         .links
         .iter()
-        .find(|link| link.parent_link_id.as_deref() == Some(louis.link_id.as_str()))
+        .find(|link| link.parent_link_id.as_deref() == Some(manual.link_id.as_str()))
         .unwrap();
     let mut seen: Vec<(String, String, usize)> = drive
         .links

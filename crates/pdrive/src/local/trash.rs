@@ -1,5 +1,5 @@
 //! The XDG trash (freedesktop.org Trash specification 1.0), where pdrive sends what the remote
-//! side deleted (ARCHITECTURE § 8.3): restorable from Nautilus, never unlinked.
+//! side deleted: restorable from Nautilus, never unlinked.
 //!
 //! - **Which trash.** The home trash, `$XDG_DATA_HOME/Trash`, when it is on the file system of
 //!   the synced folder (a trash entry is a rename: it never crosses file systems, never copies);

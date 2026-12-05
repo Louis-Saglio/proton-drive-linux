@@ -3,6 +3,17 @@
 //! Proton rotates refresh tokens: each refresh consumes the current one. A new pair that is not
 //! persisted before it is used is a lost session, so the authenticated client saves every new
 //! pair before sending anything else, and refuses to send while a save is pending.
+//!
+//! Refresh. On a 401, a single refresh under the lock, sent with `x-pm-uid` alone (not the old
+//! `Authorization`), then a single replay. A refused refresh (400, 401, 422) or a 401 right after
+//! it is a dead session: no further request, and never an automatic sign-in (a client that piles
+//! up failures gets blocked). A 429, 5xx, network failure or 9001 on the refresh keeps the
+//! tokens: it is a temporary error. A 401 with 10002 or 10003 (account deleted or disabled) is not
+//! refreshed.
+//!
+//! The imported session file (real-account tests only) gets pdrive's own `pdrive_client_uid`,
+//! added by an atomic rewrite on the first opening when missing; a present but malformed field is
+//! refused, never replaced. Rewrites are mode 0600.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -125,12 +136,13 @@ impl fmt::Debug for KeyPassphrase {
     }
 }
 
-/// The identifier of this installation in the drafts it creates (`ClientUID`, note 03 § 7.3).
-/// A draft left by an interrupted upload names it; the next upload recognizes the draft as its
-/// own by it and deletes it, and leaves any other client's alone. It must therefore outlive the
-/// process (the community client's bug B287: a new identifier at each start, and every draft
-/// left behind blocked its name). It lives with the session, in the session's store, and is
-/// saved there before any draft carries it. Not a secret: it only tells drafts apart.
+/// The identifier of this installation in the drafts it creates (`ClientUID`,
+/// docs/protocol/06-upload-download.md § Draft conflicts). A draft left by an interrupted upload
+/// names it; the next upload recognizes the draft as its own by it and deletes it, and leaves any
+/// other client's alone. It must therefore outlive the process (the community client's bug B287: a
+/// new identifier at each start, and every draft left behind blocked its name). It lives with the
+/// session, in the session's store, and is saved there before any draft carries it. Not a secret:
+/// it only tells drafts apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientUid(String);
 
@@ -771,7 +783,7 @@ impl AuthenticatedClient {
 }
 
 /// The transport error of authenticated requests: shared by `request`, `fetch_block`,
-/// `upload_block` and the helpers they go through (ARCHITECTURE § 16).
+/// `upload_block` and the helpers they go through.
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
     #[error("the Proton session has expired or was revoked; sign in again")]

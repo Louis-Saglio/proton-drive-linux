@@ -1,5 +1,6 @@
-//! `pdrive exclude add|remove|list` (ARCHITECTURE § 6.5, ticket 019): a folder excluded from the
-//! sync stays in Proton Drive and leaves the disk; an exclusion never deletes anything remotely.
+//! `pdrive exclude add|remove|list` (`docs/DEVELOPER_GUIDE.md § Selective sync`): a folder excluded
+//! from the sync stays in Proton Drive and leaves the disk; an exclusion never deletes anything
+//! remotely.
 //!
 //! `add` is refused unless the folder's local subtree is entirely synced (the engine decides:
 //! [`pdrive_engine::exclusion::excludable`]); then it goes in two steps, each durable before the
@@ -16,6 +17,12 @@
 //! carries on as before, nothing was removed). A trash that fails is judged the same way, from a
 //! new scan: it may have moved the folder before failing (an `fsync` after the rename). The
 //! engine never sees an exclusion before it is `active`.
+//!
+//! [`resume`] runs at the end of [`super::recover`], before an `exclude add` without a daemon,
+//! and at the start of each [`super::sync_once`] (one query when nothing is half-done): an
+//! `exclude add` of the daemon whose trash failed without the folder being examined again would
+//! otherwise leave a `removing_local` exclusion, and a plan would read the missing local copy as
+//! a deletion to send to Proton.
 
 use std::fmt;
 use std::path::PathBuf;

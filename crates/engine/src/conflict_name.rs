@@ -1,5 +1,6 @@
-//! Names of conflict copies (ARCHITECTURE § 6.3), the Dropbox way, with the device to tell two
-//! machines apart (note 12 B251) and the time to tell two conflicts of the same day apart:
+//! Names of conflict copies (`DEVELOPER_GUIDE` § Conflicts and conflicted-copy names): pdrive's own
+//! format, with the device to tell two machines apart (the community client's bug B251) and the
+//! time to tell two conflicts of the same day apart:
 //! `rapport (conflicted copy laptop 2026-11-28 143005).pdf`.
 //!
 //! The extension of a file is kept (so the copy opens with the same application), the name is
@@ -255,8 +256,8 @@ fn swap_candidate(original: &NodeName, attempt: usize) -> String {
 /// Whether `name` has the marker [`conflict_copy_name`] puts in a conflict copy's name
 /// (` (conflicted copy <device> YYYY-MM-DD HHMMSS[ N])`), whatever the device: `pdrive
 /// filestatus` shows such a file as `conflict`, so that the user knows to look at it. Copies made
-/// by another device running pdrive count too; what Dropbox names `(… conflicted copy …)` does not
-/// have the time and is not taken for one.
+/// by another device running pdrive count too; a name with the same words but no time stamp is
+/// not taken for one.
 #[must_use]
 pub fn is_conflict_copy_name(name: &NodeName) -> bool {
     const MARKER: &str = " (conflicted copy ";

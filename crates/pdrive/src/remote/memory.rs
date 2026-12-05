@@ -1,17 +1,17 @@
-//! [`RemoteDrive`] in memory, for the orchestrator's tests (tickets 014, 015): a volume with a
+//! [`RemoteDrive`] in memory, for the orchestrator's tests: a volume with a
 //! "My files" root, the synced folder below it, and links elsewhere, with the rules of Proton
 //! that matter to the sync — names unique among the active children of a folder, a revision only
 //! on top of the active one, a trash that keeps what it receives (a trashed folder's children stay
 //! active below it), every revision kept — and the volume's **event stream** as Proton writes it
-//! (note 10): one light event per link that changed, none for its descendants, opaque unordered
-//! IDs, a cursor the client keeps.
+//! (`docs/protocol/07-events.md`): one light event per link that changed, none for its
+//! descendants, opaque unordered IDs, a cursor the client keeps.
 //!
 //! Hooks stand for what cannot be made to happen on demand: a write that fails
-//! ([`MemoryDrive::fail_next_write`]), whose answer is lost ([`MemoryDrive::lose_next_answer`]),
-//! or that Proton stops answering ([`MemoryDrive::cut_off_next_write`]); a stream that pages ([`MemoryDrive::set_page_size`]),
-//! forgets cursors (`Refresh`), refuses one (2061), is gone (2501), fails, repeats or reverses
-//! its events, moves on with no event; reads that fail or lag behind the writes; changes made
-//! without their events.
+//! ([`MemoryDrive::fail_next_write`]), whose answer is lost ([`MemoryDrive::lose_next_answer`]), or
+//! that Proton stops answering ([`MemoryDrive::cut_off_next_write`]); a stream that pages
+//! ([`MemoryDrive::set_page_size`]), forgets cursors (`Refresh`), refuses one (2061), is gone
+//! (2501), fails, repeats or reverses its events, moves on with no event; reads that fail or lag
+//! behind the writes; changes made without their events.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -476,7 +476,8 @@ impl MemoryDrive {
         if let Some(node) = self.nodes.get_mut(link) {
             node.trashed = false;
         }
-        // The real server's type for a restore (ticket 016).
+        // The real server's type for a restore (`docs/protocol/07-events.md § Pitfalls of the
+        // service`, I10).
         self.record(EventKind::UpdateMetadata, link);
         true
     }
@@ -620,7 +621,7 @@ impl MemoryDrive {
         self.mishap = Some(Mishap::LoseAnswer);
     }
 
-    /// Proton stops answering during the next write (or download): see [`Mishap::CutOff`].
+    /// Proton stops answering during the next write (or download): see `Mishap::CutOff`.
     pub fn cut_off_next_write(&mut self) {
         self.mishap = Some(Mishap::CutOff);
     }

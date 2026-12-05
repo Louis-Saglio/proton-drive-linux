@@ -1,4 +1,4 @@
-//! `pdrive login` and `pdrive logout` (ARCHITECTURE § 4.3): the password sign-in, its session
+//! `pdrive login` and `pdrive logout`: the password sign-in, its session
 //! stored in the Secret Service, and its revocation. The password, the second password and the
 //! codes are read from the terminal without echo where it makes sense, held only in wiped memory,
 //! and never written anywhere.
@@ -239,7 +239,8 @@ pub fn login(
     };
     let account = signed_in.account().clone();
     // The drafts of interrupted uploads name this installation's `ClientUID`: a new sign-in of
-    // the same account keeps it, or they would block their names (bug B287 of narrrl).
+    // the same account keeps it, or they would block their names (bug B287 of the community
+    // client).
     let (client_uid, replaced) = match previous {
         Some(previous) if previous.account == account => (
             previous.session.client_uid().clone(),

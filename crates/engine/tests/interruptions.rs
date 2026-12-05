@@ -214,9 +214,10 @@ fn a_plan_stopped_after_any_action_converges() {
     }
 }
 
-/// The durability order of § 9 — effect, then the transaction that records it — leaves a window
-/// where the effect is done and the row not written. Whatever the action, the next cycles
-/// recognize what was done (same content, same place) instead of duplicating or losing it.
+/// The durability order (`DEVELOPER_GUIDE` § Crash recovery) — effect, then the transaction that
+/// records it — leaves a window where the effect is done and the row not written. Whatever the
+/// action, the next cycles recognize what was done (same content, same place) instead of
+/// duplicating or losing it.
 #[test]
 fn a_crash_between_an_effect_and_its_record_converges() {
     for (name, perturb) in scenarios() {

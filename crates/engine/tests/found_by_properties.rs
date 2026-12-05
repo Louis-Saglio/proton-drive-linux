@@ -1,5 +1,5 @@
-//! What the seeded property tests (`tests/properties.rs`, ticket 011) found, each fixed in the
-//! engine and pinned here by its reduced case.
+//! Failures the seeded property tests (`tests/properties.rs`) found, each pinned here by its
+//! reduced case.
 
 #![cfg(test)]
 
@@ -323,7 +323,7 @@ fn a_node_that_left_a_folder_before_its_trash_is_not_taken_for_gone() {
 /// A folder trashed remotely is restored to keep a local addition, while the trash of its
 /// files waits for confirmation (mass deletion). The restore gives the folder's row a new link:
 /// the files stay proved gone only because the mirror proves each of them (it cascades a
-/// folder's verdict onto what it knew, ARCHITECTURE § 6.2); with the folder's verdict alone
+/// folder's verdict onto what it knew); with the folder's verdict alone
 /// they were frozen for good, silently.
 #[test]
 fn a_salvaged_folder_s_files_stay_proved_gone_while_their_deletion_waits() {

@@ -1,6 +1,7 @@
-//! The scan of the local folder (ARCHITECTURE § 6.1, § 7.1): a complete and honest observation,
-//! where every folder is either entirely listed or `Unknown` with its reason — never a partial
-//! listing that would read as deletions (note 12 B55, B196, B217, B221).
+//! The scan of the local folder, the local state of the three states (`docs/DEVELOPER_GUIDE.md §
+//! Three states`): a complete and honest observation, where every folder is either entirely listed
+//! or `Unknown` with its reason — never a partial listing that would read as deletions (the
+//! community client's bugs B55, B196, B217, B221).
 //!
 //! - Straight from the kernel through file descriptors: each folder is opened relative to its
 //!   parent with `O_NOFOLLOW`, each entry examined by `statx` without following links. A symbolic
@@ -81,7 +82,7 @@ pub(crate) enum Mount {
 }
 
 /// A device number (`st_dev`) as read during this run. Compared within the run only, to keep to
-/// the root's file system; never recorded: it is not stable across boots (ticket 028).
+/// the root's file system; never recorded: it is not stable across boots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeviceNumber(pub(crate) u64);
 
@@ -94,7 +95,7 @@ pub(crate) fn device_number(raw: u64) -> DeviceNumber {
 #[cfg(test)]
 thread_local! {
     /// Per test thread: added to every device number read, as a reboot can renumber a file
-    /// system (ticket 028).
+    /// system.
     static DEVICE_SHIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -311,7 +312,7 @@ pub(crate) fn list_folder(folder: &OwnedFd) -> Result<(Vec<Child>, Stamp), ListF
 // Hashing
 // =============================================================================================
 
-/// Which files to hash (ARCHITECTURE § 6.2, ticket 010): a file whose fast signature differs from
+/// Which files to hash: a file whose fast signature differs from
 /// the one synced for the same inode, or one the previous plan asked for. Hashing anything else
 /// would only cost: the engine asks for what it is missing.
 #[derive(Debug, Clone, Default)]
@@ -345,8 +346,8 @@ impl HashPolicy {
         }
     }
 
-    /// Also hashes the files at `paths`: what an interrupted run touched, to verify again
-    /// (ARCHITECTURE § 9) — a download published but not recorded is recognized by its content.
+    /// Also hashes the files at `paths`: what an interrupted run touched, to verify again — a
+    /// download published but not recorded is recognized by its content.
     #[must_use]
     pub fn and_paths(mut self, paths: &[LocalPath]) -> Self {
         self.requested.extend(paths.iter().cloned());
@@ -1172,7 +1173,7 @@ pub enum RootIdentityError {
 
 /// The inode of the folder `root` (followed if it is a link, as the scan does), as the scan
 /// reports it: what `pdrive init` records for the root guard (with the marker; its device is not
-/// recorded, being renumbered at will across boots, ticket 028).
+/// recorded, being renumbered at will across boots).
 pub fn root_identity(root: &Path) -> Result<LocalInode, RootIdentityError> {
     let descriptor = openat(
         CWD,

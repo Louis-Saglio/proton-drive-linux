@@ -1,12 +1,12 @@
-//! Large trees and large files (ticket 022): the real binary against the fake server, measured.
+//! Large trees and large files : the real binary against the fake server, measured.
 //! Slow, so ignored by the gate; run in release (the binary the user runs), a few minutes, and
-//! the numbers recorded in the ticket:
+//! the numbers printed:
 //!
 //! `cargo test --release -p pdrive --test scale -- --ignored --nocapture --test-threads=1`
 //!
 //! `PDRIVE_SCALE_TOP=<n>` changes the number of top folders of the tree (2 by default, 1 250
-//! files each), to see how a phase grows with the tree. Louis asked for no scaling target
-//! (01/12): the default stays small, and these runs never involve Proton.
+//! files each), to see how a step grows with the tree. There is no scaling target:
+//! the default stays small, and these runs never involve Proton.
 //!
 //! The peak memory of each run is the binary's own `VmHWM`, which `pdrive sync --once --stats`
 //! prints last; the fake server runs in this process and does not count.
@@ -62,9 +62,9 @@ impl Measured {
             .count()
     }
 
-    fn show(&self, phase: &str) {
+    fn show(&self, step: &str) {
         eprintln!(
-            "{phase}: {:.1} s ({:.1} s in the fake), peak {:.1} MiB, {} requests ({} listings of \
+            "{step}: {:.1} s ({:.1} s in the fake), peak {:.1} MiB, {} requests ({} listings of \
              children)\n    {}",
             self.elapsed.as_secs_f64(),
             self.fake_cpu.as_secs_f64(),
@@ -130,7 +130,7 @@ struct Device {
 
 impl Device {
     /// A device whose files live under `parent` (the repository's target folder for the large
-    /// files: `/tmp` is in memory on Louis's machine).
+    /// files: `/tmp` may be in memory).
     fn new(fake: &FakeProton, parent: &Path) -> Self {
         let tokens = fake.open_session();
         let home = tempfile::tempdir_in(parent).unwrap();
@@ -305,7 +305,7 @@ fn top_folders() -> usize {
 }
 
 /// `top` folders of 49 subfolders, 25 small files in each of them: 100 folders and 2 500 files
-/// with the default 2 (40 would give the 50 000 files in 2 000 folders of the ticket).
+/// with the default 2 (40 would give 50 000 files in 2 000 folders).
 fn write_tree(local: &Path, top: usize) -> usize {
     let mut files = 0;
     for top in 0..top {

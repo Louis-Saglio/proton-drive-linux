@@ -1,14 +1,14 @@
-//! Real-account test of the binary's transfer commands, inside the sandbox (ticket 009).
+//! Real-account test of the binary's transfer commands, inside the sandbox.
 //!
-//! Ignored by default, never run by `gate.sh`. Rules: `ARCHITECTURE.md` § 14.
-//! Run once per ticket, by hand, never at the same time as another real test:
+//! Ignored by default, never run by `gate.sh`. Rules: `DEVELOPER_GUIDE` § Tests on a real account.
+//! Run by hand, once, never at the same time as another real test:
 //!
 //! ```text
 //! cargo --config 'env.PDRIVE_LIVE_SESSION="/path/to/live-session.json"' \
 //!     test -p pdrive --test live_cli -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
-//! `pdrive` itself, as Louis would type it, with the imported session (rewritten in place by the
+//! `pdrive` itself, as a user would type it, with the imported session (rewritten in place by the
 //! binary when it refreshes): `mkdir /proton-drive-linux-tests/cli-<UTC time>`, `put` of a local
 //! file of 5 MiB + 3 B, `get` and compare, `put` again without `--replace` (refused), `put
 //! --replace` with other content, `get` and compare, `ls --long`, and `rm` of the folder (to the
@@ -281,7 +281,7 @@ fn rehearsal_session(fake: &FakeProton, directory: &Path) -> PathBuf {
 }
 
 #[test]
-#[ignore = "real Proton account: run by hand, once per ticket (see ARCHITECTURE.md § 14)"]
+#[ignore = "real Proton account: run by hand, once (see DEVELOPER_GUIDE.md § Tests on a real account)"]
 fn the_binary_on_the_real_account() {
     let Some(session) = std::env::var_os("PDRIVE_LIVE_SESSION") else {
         panic!("PDRIVE_LIVE_SESSION must name the imported session file");

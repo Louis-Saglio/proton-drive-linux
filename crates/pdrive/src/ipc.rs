@@ -1,4 +1,4 @@
-//! The control socket between the daemon and the command line (ARCHITECTURE § 11, ticket 018).
+//! The control socket between the daemon and the command line.
 //!
 //! `$XDG_RUNTIME_DIR/pdrive/control.sock`, in a folder of the user's only (0700), and every
 //! connection checked with `SO_PEERCRED`: only a process of the same user is answered. One JSON
@@ -8,7 +8,10 @@
 //!
 //! The daemon answers from the state its control thread publishes (`daemon::serve`): a request
 //! never waits for a run in progress; what asks for an action (pause, reset) is passed on to the
-//! control thread, which carries it out at its next boundary.
+//! control thread, which carries it out at its next boundary. An unreadable request gets an error
+//! reply and the connection stays usable. Without an absolute `XDG_RUNTIME_DIR` the daemon syncs
+//! without a socket and the command line says so; `reset` and `exclude` then work on the database
+//! directly, its lock telling whether a daemon runs.
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};

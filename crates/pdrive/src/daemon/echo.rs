@@ -1,4 +1,4 @@
-//! pdrive's own local writes, seen again by inotify (ticket 026). A download published, a folder
+//! pdrive's own local writes, seen again by inotify. A download published, a folder
 //! created, a local move, the XDG trash: inotify reports them like the user's changes. A run
 //! looking at them would find nothing to do, but would still cost Proton two requests and show
 //! `Syncing` meanwhile.
@@ -27,7 +27,7 @@ pub enum Seen {
 
 /// Pure: compares what the synced state records along a path with what the disk has along it.
 /// `root` is the inode recorded for the local folder (another folder at its path is a change,
-/// which the run's root guard handles). Inodes only, as recorded (ticket 028): `look_along`
+/// which the run's root guard handles). Inodes only, as recorded: `look_along`
 /// already reports what is on another file system as [`FoundLocal::Other`].
 #[must_use]
 pub fn seen(root: LocalInode, recorded: &[RecordedLocal], along: &FoundAlong) -> Seen {

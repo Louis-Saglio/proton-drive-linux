@@ -240,7 +240,7 @@ fn the_two_formats_are_distinct_packet_versions() {
 
 #[test]
 fn blocks_of_any_size_are_paged_ten_by_ten() {
-    // B85 (note 12 § 4.3): old clients did not always cut 4 MiB blocks.
+    // B85 (a bug of the community client): old clients did not always cut 4 MiB blocks.
     let cases = [(25, 3), (10, 2), (9, 1), (20, 3)];
     let mut ids = Vec::new();
     let opened = open(|builder| {
@@ -371,7 +371,7 @@ fn a_manifest_that_does_not_verify_stops_everything_before_any_block() {
         }
     });
     // The server swaps a block for another one of its own, with its hash: everything matches
-    // but the author's signature.
+    // but the uploader's signature.
     let swapped = ids[2].clone();
     opened
         .fake

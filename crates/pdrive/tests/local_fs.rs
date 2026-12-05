@@ -1,4 +1,4 @@
-//! The local executor (ticket 013): each scenario runs on the disk (`DiskFs`, a temporary folder
+//! The local executor: each scenario runs on the disk (`DiskFs`, a temporary folder
 //! with its XDG trash in a temporary `XDG_DATA_HOME`) and in memory (`MemoryFs`), which must
 //! behave the same. Nothing is ever replaced nor lost: a publication over a name that appeared
 //! is refused, a replacement keeps an edit made during the download as a conflict copy, the
@@ -554,7 +554,7 @@ fn an_atomic_save_during_the_download_is_kept_as_a_conflict_copy<W: World>(world
 }
 
 /// Same size, mtime put back (`cp -p`, `touch -r`): only the content tells the edit from the
-/// synced version, which alone may be removed (review 025, ARCHITECTURE § 8.2).
+/// synced version, which alone may be removed (`DEVELOPER_GUIDE` § Executing an action safely).
 fn an_edit_that_keeps_size_and_mtime_is_kept_as_a_conflict_copy<W: World>(world: &mut W) {
     world.write("a.txt", b"synced version");
     let expected = synced_version(world, "a.txt");

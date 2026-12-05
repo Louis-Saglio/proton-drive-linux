@@ -1,4 +1,4 @@
-//! The Omarchy bar's widget (`packaging/omarchy-plugin/`, ticket 023a): its manifest, its
+//! The Omarchy bar's widget (`packaging/omarchy-plugin/`): its manifest, its
 //! catalogues, its texts, and the widget itself, loaded off screen by Quickshell and driven
 //! through a fake pdrive.
 //!
@@ -583,7 +583,7 @@ fn the_widget_loads_off_screen_and_follows_pdrive() {
         "{shown}"
     );
     // Loaded without a QML error or warning (Quickshell logs them as WARN or ERROR), but the two
-    // this test causes: no Hyprland to talk to, and the missing pdrive of its first phase.
+    // this test causes: no Hyprland to talk to, and the missing pdrive it tries to run.
     let missing = format!(
         "Command: QList(\"{}\"",
         home.join("nowhere/pdrive").display()

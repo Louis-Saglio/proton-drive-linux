@@ -1,11 +1,18 @@
-//! The daemon's side of the control socket (ticket 018): what the control thread publishes, and
+//! The daemon's side of the control socket: what the control thread publishes, and
 //! the threads that answer from it.
 //!
 //! The control thread updates the [`Snapshot`] in place, under a mutex held for microseconds (a
 //! path added, a problem list replaced); each connection has its own thread, which locks it just
 //! long enough to read what it answers. Nothing here waits for a run: a request that asks for an
 //! action (pause, reset) raises the `hold` flag, which stops the run in progress at its next
-//! boundary, and passes the request to the control thread through its channel.
+//! boundary, and passes the request to the control thread through its channel. A connection has
+//! a read timeout of 60 s and a write timeout of 10 s, so that a client that stops talking does
+//! not hold its thread.
+//!
+//! `filestatus` reads the synced row through a read-only SQLite connection of its own: in WAL
+//! mode it sees the last committed transaction and neither blocks nor waits for the writer. An
+//! unreadable database answers `syncing`, and so does a path on disk that is not synced yet:
+//! never "up to date" by default.
 
 use std::collections::BTreeSet;
 use std::io::BufReader;

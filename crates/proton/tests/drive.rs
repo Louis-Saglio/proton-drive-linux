@@ -223,7 +223,7 @@ fn every_page_of_children_is_read() {
         .filter(|request| request.path.contains("/children"))
         .map(|request| request.path)
         .collect();
-    // The real server sets `AnchorID` on the last page too (ticket 004): `More` alone ends the
+    // The real server sets `AnchorID` on the last page too: `More` alone ends the
     // listing, so a sixth request would be a bug.
     assert_eq!(pages.len(), 5, "{pages:?}");
     assert!(!pages[0].contains("AnchorID"));

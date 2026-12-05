@@ -1,6 +1,7 @@
-//! Metadata writes of the fake server (note 02 § 9): create a folder, rename, move, trash,
-//! restore. Like the real server, the fake never decrypts anything: it checks the shape of what
-//! it receives and the rules it can check on hashes and IDs, and stores the armored values.
+//! Metadata writes of the fake server (docs/protocol/05-metadata-writes.md): create a folder,
+//! rename, move, trash, restore. Like the real server, the fake never decrypts anything: it checks
+//! the shape of what it receives and the rules it can check on hashes and IDs, and stores the
+//! armored values.
 //!
 //! Rule sources as in `lib.rs`: `[V]` official code, `[R]` reported, `[O]` observed by pdrive's
 //! real-account tests, `[S]` assumed, and then stricter than the real server is known to be.
@@ -27,7 +28,8 @@ fn already_exists(conflict: &str) -> Reply {
     }
 }
 
-/// [V] 2000: a requirement does not hold, e.g. a stale `OriginalHash` (note 02 § 9.2).
+/// [V] 2000: a requirement does not hold, e.g. a stale `OriginalHash`
+/// (docs/protocol/05-metadata-writes.md § Rename).
 fn out_of_sync(message: &str) -> Reply {
     Reply::error(422, 2000, message)
 }
@@ -45,7 +47,8 @@ pub(crate) fn now() -> i64 {
 }
 
 /// The body as a JSON object whose fields are all in `allowed`. [S] stricter: a field pdrive
-/// misnames (`SignatureAddress` for `SignatureEmail`, note 02 § 9.1) must not go unnoticed.
+/// misnames (`SignatureAddress` for `SignatureEmail`, docs/protocol/05-metadata-writes.md § Create
+/// a folder) must not go unnoticed.
 pub(crate) fn object<'a>(
     body: &'a Value,
     allowed: &[&str],
@@ -79,7 +82,8 @@ pub(crate) fn armored<'a>(
     }
 }
 
-/// [V] `Hash`: 64 lowercase hexadecimal characters (note 02 § 7.2).
+/// [V] `Hash`: 64 lowercase hexadecimal characters (docs/protocol/04-nodes-and-keys.md § Name
+/// hash).
 pub(crate) fn hash<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, Reply> {
     let text = fields
         .get(name)
@@ -97,7 +101,7 @@ pub(crate) fn hash<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a
 }
 
 /// [S] stricter: a signature e-mail must be one of the account's addresses (the real server
-/// answers 2001 for a wrong one, note 02 § 12).
+/// answers 2001 for a wrong one, docs/protocol/01-api.md § Error codes).
 pub(crate) fn email<'a>(
     fields: &'a Map<String, Value>,
     name: &str,
@@ -122,7 +126,8 @@ pub(crate) fn find_mut<'a>(drive: &'a mut FakeDrive, link_id: &str) -> Option<&'
     drive.links.iter_mut().find(|link| link.link_id == link_id)
 }
 
-/// [V] an active folder (note 02 § 9.1: 2501 "parent inactive").
+/// [V] an active folder (docs/protocol/05-metadata-writes.md § Create a folder: 2501 "parent
+/// inactive").
 pub(crate) fn is_active_folder(drive: &FakeDrive, link_id: &str) -> bool {
     find(drive, link_id).is_some_and(|link| link.folder.is_some() && link.state == 1)
 }
@@ -266,7 +271,7 @@ pub(crate) fn rename(
     if link.state != 1 {
         return not_exists();
     }
-    // [V] the root cannot be renamed this way: 2000 (note 02 § 12).
+    // [V] the root cannot be renamed this way: 2000 (docs/protocol/01-api.md § Error codes).
     let Some(parent) = link.parent_link_id.clone() else {
         return out_of_sync("The root cannot be renamed");
     };
@@ -465,7 +470,7 @@ pub(crate) fn trash(drive: &mut FakeDrive, body: &Value) -> Reply {
                 item(id, 2011, Some("Cannot trash the root"), None)
             }
             // [S] trashing what is not active: an error (the real behaviour is unknown,
-            // note 02 § 16.2).
+            // docs/protocol/05-metadata-writes.md § Trash, restore, delete).
             Some(link) if link.state != 1 => item(id, 2501, Some("The item is not active"), None),
             Some(link) => {
                 link.state = 2;

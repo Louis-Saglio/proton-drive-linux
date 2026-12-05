@@ -1,11 +1,12 @@
-//! The model test of the remote events (ticket 015, note 10 § 8.3 and § 10.10): random histories
-//! of remote operations — create, edit, rename, move inside, out of and into the synced folder,
-//! trash, restore, delete for good, changes the stream does not describe — under random faults —
-//! pages repeated, reversed, small, a stream that fails or refuses its cursor, forgotten cursors
-//! (`Refresh`), advances with no event, reads that fail or lag, crashes at the mirror's
-//! transactions — through `sync_once` on `MemoryDrive`, `MemoryFs` and the real database.
+//! The model test of the remote events: random histories of remote operations — create, edit,
+//! rename, move inside, out of and into the synced folder, trash, restore, delete for good,
+//! changes the stream does not describe — under random faults — pages repeated, reversed, small,
+//! a stream that fails or refuses its cursor, forgotten cursors (`Refresh`), advances with no
+//! event, reads that fail or lag, crashes at the mirror's transactions — through `sync_once` on
+//! `MemoryDrive`, `MemoryFs` and the real database.
 //!
-//! At rest (faults lifted, enough time for the absences to be confirmed), the invariants:
+//! At rest (faults lifted, enough time for the absences to be confirmed), these invariants of
+//! `crates/pdrive/src/sync/remote_mirror.rs` hold:
 //! - **S7** convergence: the mirror is the server's tree restricted to the synced folder, and
 //!   the local folder holds the same tree;
 //! - **S3, S4, S5, S12, S13, S14**: nothing went to the local trash that was not, at some point,
@@ -552,8 +553,8 @@ fn random_remote_histories_under_random_faults_converge_and_delete_only_what_was
         let context = format!("seed {seed}");
         let mut random = Random(seed);
         let mut world = World::new();
-        // Reads lag behind the writes by up to 3 s, as Proton's replicas may (note 10 § 8.2,
-        // I6): the client is told to wait that long before reading what an event marks.
+        // Reads lag behind the writes by up to 3 s, as Proton's replicas may (docs/protocol/07-events.md
+        // § Pitfalls of the service, I6): the client is told to wait that long before reading what an event marks.
         let lag = i64::try_from(random.below(4)).unwrap();
         world.remote.set_read_lag(lag, DelaySeconds(3));
         for index in 0..=random.below(4) {
@@ -629,7 +630,7 @@ fn random_remote_histories_under_random_faults_converge_and_delete_only_what_was
         world.settle(&context);
         check(&mut world, &context);
 
-        // S6: the stream replayed from an old cursor changes nothing.
+        // Invariant S6 (crates/pdrive/src/sync/remote_mirror.rs): the stream replayed from an old cursor changes nothing.
         let mirror = world.mirror_view();
         let tree = world.local_tree();
         {

@@ -1,6 +1,7 @@
-//! Drive trees for the fake server: a "My files" share and its nodes, encrypted and signed
-//! directly with `proton_rpgp` the way the official clients do it (note 02 §§ 4, 7, 8), never
-//! with pdrive's `crypto` module, so that each implementation checks the other.
+//! Drive trees for the fake server: a "My files" share and its nodes, encrypted and signed directly
+//! with `proton_rpgp` the way the official clients do it (docs/protocol/04-nodes-and-keys.md § Key
+//! hierarchy, § Names, § Extended attributes), never with pdrive's `crypto` module, so that each
+//! implementation checks the other.
 //!
 //! The data kept here is what the real server keeps: armored keys, messages and signatures,
 //! never a plaintext. The builder alone holds the unlocked keys, while it makes the tree.
@@ -62,8 +63,8 @@ pub struct FakeBlock {
     /// ([`crate::FakeProton::discard_uploaded_content`]): a revision's encrypted size is the sum
     /// of its blocks'.
     pub size: u64,
-    /// `EncSignature` as the uploader announced it (deprecated, note 03 § 4.3); `None` for the
-    /// files the builder makes.
+    /// `EncSignature` as the uploader announced it (deprecated, docs/protocol/06-upload-download.md
+    /// § `EncSignature`); `None` for the files the builder makes.
     pub enc_signature: Option<String>,
 }
 
@@ -76,7 +77,8 @@ pub struct RequestedBlock {
     pub enc_signature: String,
 }
 
-/// The draft revision of a file being uploaded (note 03 § 3).
+/// The draft revision of a file being uploaded (docs/protocol/06-upload-download.md § Upload of a
+/// new file).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeDraft {
     pub revision_id: String,
@@ -130,7 +132,8 @@ pub struct FakeRevision {
     pub revision_id: String,
     pub xattr: Option<String>,
     pub signature_email: Option<String>,
-    /// Armored detached signature of the manifest (note 03 § 6.1) by the revision's signer.
+    /// Armored detached signature of the manifest (docs/protocol/06-upload-download.md § Manifest)
+    /// by the revision's signer.
     pub manifest_signature: Option<String>,
     pub thumbnails: Vec<FakeThumbnail>,
     pub blocks: Vec<FakeBlock>,
@@ -147,8 +150,8 @@ pub struct FakeFile {
     pub content_key_packet: String,
     /// Armored detached signature of the raw session key by the file's key.
     pub content_key_packet_signature: String,
-    /// The revision being uploaded, until it is committed. [V] One at most per file (note 08
-    /// § 5.1 line 11).
+    /// The revision being uploaded, until it is committed. [V] One at most per file
+    /// (docs/protocol/08-server-behavior.md § Checks the real server makes, rule 11).
     pub draft: Option<FakeDraft>,
     /// Revisions a later commit superseded (state 2, "obsolete"), oldest first: the file's
     /// history, which a client must never delete by mistake.
@@ -164,12 +167,12 @@ pub enum ContentFormat {
     SeipdV2,
 }
 
-/// What the author declares in the extended attributes of a file with content.
+/// What the uploader declares in the extended attributes of a file with content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Declared {
     /// Size, block sizes and SHA-1 of the content, as an honest client writes them.
     Truthful,
-    /// No extended attributes at all ([O] one real file is like this, ticket 004).
+    /// No extended attributes at all ([O] one real file is like this).
     Nothing,
     /// One byte more than the content.
     WrongSize,
@@ -203,7 +206,7 @@ pub enum RevisionSigner {
 pub struct ContentOptions {
     pub format: ContentFormat,
     /// Plaintext bytes per block: 4 MiB for the official clients, [V] not always for old ones
-    /// (note 12 § 4.3, B85).
+    /// (bug B85 of the community client).
     pub block_size: usize,
     pub declared: Declared,
     pub signer: RevisionSigner,
@@ -296,7 +299,7 @@ pub struct FileSpec {
 }
 
 /// An identifier shaped like the real ones: 88 characters of URL-safe base64 ending in `==`
-/// ([O] the IDs of the real root listing, ticket 004), so that every test path and query goes
+/// ([O] the IDs of the real root listing), so that every test path and query goes
 /// through the `=` → `%3D` encoding. `label` (well under 86 characters) keeps it readable.
 #[must_use]
 pub fn realistic_id(label: &str) -> String {
@@ -359,7 +362,8 @@ pub enum EncryptWithDetachedSignatureError {
     NotUtf8(#[source] FromUtf8Error),
 }
 
-/// P5 of note 02: encrypted to `to`, with a detached signature by `signer` over the plaintext.
+/// P5 (docs/protocol/03-cryptography.md § Primitives): encrypted to `to`, with a detached signature
+/// by `signer` over the plaintext.
 fn encrypt_with_detached_signature(
     data: &[u8],
     to: &PrivateKey,
@@ -394,7 +398,8 @@ pub enum EncryptSignedError {
     NotUtf8(#[source] FromUtf8Error),
 }
 
-/// P4 of note 02: encrypted to `to`, signed inside by `signer`.
+/// P4 (docs/protocol/03-cryptography.md § Primitives): encrypted to `to`, signed inside by
+/// `signer`.
 fn encrypt_signed(
     data: &[u8],
     to: &PrivateKey,
@@ -419,7 +424,7 @@ fn encrypt_signed(
 pub struct NameHashError(hmac::digest::InvalidLength);
 
 /// `NameHash`: HMAC-SHA256 of the name under the parent's hash key, lowercase hexadecimal
-/// (note 02 § 7.2), computed here independently of pdrive.
+/// (docs/protocol/04-nodes-and-keys.md § Name hash), computed here independently of pdrive.
 fn name_hash(hash_key: &[u8], name: &str) -> Result<String, NameHashError> {
     let digest = hmac::Hmac::<sha2::Sha256>::new_from_slice(hash_key)
         .map_err(NameHashError)?
@@ -463,7 +468,7 @@ pub struct InspectedNode {
     /// `NameHash` equals the HMAC of the name under the parent's hash key.
     pub name_hash_matches: bool,
     /// The session keys of the name and of the passphrase: a rename or a move must keep them
-    /// (note 02 § 4.3).
+    /// (docs/protocol/04-nodes-and-keys.md § Session keys reused for life).
     pub name_session_key: Vec<u8>,
     pub passphrase_session_key: Vec<u8>,
 }
@@ -1108,7 +1113,7 @@ pub struct FileWithoutAttributesError(#[from] NodeError);
 
 impl DriveBuilder {
     /// A file whose revision has no extended attributes: size, SHA-1 and date unknown. [O] one
-    /// of the files at the root of the real account is like this (ticket 004; probably written
+    /// of the files at the root of the real account is like this (probably written
     /// by an old client).
     pub fn file_without_attributes(
         &mut self,
@@ -1160,7 +1165,8 @@ pub enum FileNodeError {
 
 impl DriveBuilder {
     /// A file: its key packets, its revision's blocks, manifest and attributes, the way the
-    /// official clients make them (note 03 §§ 2, 4, 6).
+    /// official clients make them (docs/protocol/06-upload-download.md § Who encrypts and signs
+    /// what to § Commit).
     fn file_node(
         &mut self,
         node_key: &PrivateKey,
@@ -1460,7 +1466,7 @@ impl DriveBuilder {
             None => {
                 // The JS SDK's format: 32 random bytes as base64; any opaque bytes do.
                 let hash_key = random_token().into_bytes();
-                // [O] the real root of "My files" has no extended attributes (ticket 004).
+                // [O] the real root of "My files" has no extended attributes.
                 let xattr = if parent.is_none() {
                     None
                 } else {

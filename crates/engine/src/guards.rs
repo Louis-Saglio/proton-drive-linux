@@ -1,7 +1,10 @@
-//! Safety guards (ARCHITECTURE § 6.7), pure and tested as such. They stop or hold what a plan
-//! would destroy when the inputs look like an accident rather than the user's intent: a root
+//! Safety guards (`DEVELOPER_GUIDE` § Guards), pure and tested as such. They stop or hold what a
+//! plan would destroy when the inputs look like an accident rather than the user's intent: a root
 //! that disappeared or was replaced (an unmounted disk, a recreated folder), a wave of
 //! deletions, a remote mirror that is not settled yet.
+//!
+//! The mass-deletion guard counts the rows a trash takes with it, not the actions: a folder of 60
+//! files counts as 61.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -72,7 +75,8 @@ pub enum RootProblem {
     LocalRootReplaced,
     LocalMarkerMissing,
     LocalMarkerDifferent,
-    /// Empty while nodes are synced: an unmounted disk looks exactly like this (note 12 B54).
+    /// Empty while nodes are synced: an unmounted disk looks exactly like this (the community
+    /// client's bug B54).
     LocalRootEmptied,
     RemoteRootChanged,
     RemoteVolumeChanged,
@@ -141,8 +145,8 @@ pub fn check_roots(
     }
 }
 
-/// The remote event consumer's mode (note 10): only `Steady` trusts the mirror enough to delete
-/// local files.
+/// The remote event consumer's mode (`crates/pdrive/src/sync/remote_mirror.rs`): only `Steady`
+/// trusts the mirror enough to delete local files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteMode {
     Bootstrap,
@@ -227,7 +231,7 @@ pub fn hold_deletions(
         }
     };
     // A node to trash that sits where another must go is first parked under a hidden name
-    // (ARCHITECTURE § 6.3, interblocages), on the side of its trash; the trash then depends on
+    // (DEVELOPER_GUIDE § Reconciliation), on the side of its trash; the trash then depends on
     // that move. Carried out while the trash waits, the parking would hide the user's file
     // under `.pdrive-swap-…` for as long as the deletion waits: it waits with it.
     let parkings: HashMap<ActionId, HoldCause> = plan

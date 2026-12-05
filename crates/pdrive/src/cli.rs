@@ -1,7 +1,5 @@
-//! The commands that talk to the daemon (ARCHITECTURE § 11, ticket 018): `status`, `filestatus`,
-//! `pause`, `resume`, `start`, `stop`, `reset`, `exclude` (ticket 019). Their output follows `dropbox`'s
-//! (`Up to date`, `Syncing 3 files`, `path: up to date`, `Starting pdrive...` / `Done!`); a daemon
-//! that does not run is `Not running`, exit code 3.
+//! The commands that talk to the daemon: `status`, `filestatus`, `pause`, `resume`, `start`,
+//! `stop`, `reset`, `exclude`. A daemon that does not run is `Not running`, exit code 3.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -148,8 +146,7 @@ pub fn status(
     Ok(exit)
 }
 
-/// `pdrive filestatus` lines, aligned as `dropbox filestatus` aligns them: the names and their
-/// colon padded to the longest.
+/// `pdrive filestatus` lines: the names and their colon padded to the longest.
 fn render_files(shown: &[(String, String)]) -> String {
     let width = shown
         .iter()
@@ -559,7 +556,7 @@ pub enum ExcludeCommand {
     Remove(Vec<PathBuf>),
 }
 
-/// `pdrive exclude` as `dropbox exclude` prints it: what is no longer excluded (`remove`), or the
+/// `pdrive exclude` output: what is no longer excluded (`remove`), or the
 /// excluded folders (`list`, `add`), relative to the synced folder.
 fn render_exclusions(command: &ExcludeCommand, view: &ExclusionsView) -> String {
     let block = |title: &str, paths: &[String]| {
@@ -794,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn file_states_are_aligned_like_dropbox_aligns_them() {
+    fn file_states_are_aligned_on_the_longest_path() {
         let shown = [
             ("a.txt".to_owned(), "up to date".to_owned()),
             ("docs/long-name.pdf".to_owned(), "syncing".to_owned()),
@@ -809,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_are_printed_like_dropbox_prints_them() {
+    fn exclusions_are_printed_as_titled_lists_of_relative_paths() {
         let view = |excluded: &[&str], removed: &[&str]| ExclusionsView {
             excluded: excluded.iter().map(|path| (*path).to_owned()).collect(),
             removed: removed.iter().map(|path| (*path).to_owned()).collect(),

@@ -1,12 +1,11 @@
 //! Bounded memory: a 64 MiB file downloads without ever holding more than a few blocks.
 //!
-//! Measured in bytes of heap, not in resident memory: a counting global allocator
-//! (`peak_alloc`) gives the live bytes and their peak, which is reset just before the download.
-//! The resident set measured before (ticket 006) also counted what the system allocator keeps for
-//! later and varied with the load of the machine (once 35 MiB for a 32 MiB bound); heap bytes do
-//! not depend on either. Alone in its test binary, so that no other test allocates meanwhile; the
-//! fake server, in the same process, already holds the encrypted file before the measure starts,
-//! and its copy of the block it serves counts in the peak.
+//! Measured in bytes of heap, not in resident memory: a counting global allocator (`peak_alloc`)
+//! gives the live bytes and their peak, which is reset just before the download. The resident set
+//! also counts what the system allocator keeps for later and varies with the load of the machine;
+//! heap bytes do not depend on either. Alone in its test binary, so that no other test allocates
+//! meanwhile; the fake server, in the same process, already holds the encrypted file before the
+//! measure starts, and its copy of the block it serves counts in the peak.
 
 #![cfg(test)]
 
@@ -86,9 +85,10 @@ fn a_64_mib_file_downloads_holding_a_few_blocks_at_most() {
         growth / 1024
     );
     // One block at a time on each side: the fake's copy of the block it serves, pdrive's
-    // response buffer, the decryption's working buffer and the plaintext. Measured on
-    // 2026-11-28: 20 801 KiB, the same on every run (about five blocks). Holding the file would
-    // take 64 MiB at least; a few blocks is the design (ARCHITECTURE § 4.5).
+    // response buffer, the decryption's working buffer and the plaintext. Measured: about
+    // 20 800 KiB, the same on every run (about five blocks). Holding the file would take 64 MiB
+    // at least; a few blocks is the design (memory is bounded by blocks, see the module doc of
+    // `drive/download.rs`).
     let bound = 6 * BLOCK_SIZE;
     assert!(
         growth < bound,

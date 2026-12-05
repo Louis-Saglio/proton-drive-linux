@@ -1,24 +1,25 @@
-//! The event stream of the fake volume (note 10 §§ 1–4).
+//! The event stream of the fake volume (docs/protocol/07-events.md § Endpoints to § Guarantees).
 //!
 //! The journal is not written by each route: it is the difference between the Drive before and
 //! after anything changes it (a request, or a test's `change_drive`), one light (v2) event per
 //! link that changed, the way the real server describes changes ([V] `driveTypes.ts:4335-4366`,
-//! [O] osirison's capture, note 10 annex A1):
+//! [O] osirison's capture, docs/protocol/07-events.md § Captured page):
 //!
 //! - a committed node that appears: `Create` (1) — a draft produces nothing ([V] the event only
-//!   exists after the commit, note 10 § 3.1);
+//!   exists after the commit, docs/protocol/07-events.md § Semantics);
 //! - a node that goes to the trash: `UpdateMetadata` (3) with `IsTrashed`; restored from it:
-//!   `UpdateMetadata` (3) too ([V] ticket 016: the real server's type for a restore);
+//!   `UpdateMetadata` (3) too ([V] the real server's type for a restore);
 //! - a new revision: `Update` (2); a rename or a move: `UpdateMetadata` (3), `ParentLinkID` the
 //!   new parent;
 //! - a committed node that disappears (deleted for good): `Delete` (0);
 //! - **one event per link**: the descendants of a trashed, restored or moved folder get none
-//!   ([O] note 10 § 3.3).
+//!   ([O] docs/protocol/07-events.md § Subtrees).
 //!
-//! Event IDs are opaque and unordered, as the real ones are ([O] annex A1). What a test can make
-//! the stream do: pages of a chosen size (`More`), a forgotten cursor (`Refresh`), an advance
-//! with no event, every event twice, the events of a page in reverse order, a cursor refused
-//! with 2061, a stream no longer accessible (2501), and raw events (unknown type, no link).
+//! Event IDs are opaque and unordered, as the real ones are ([O] docs/protocol/07-events.md §
+//! Captured page). What a test can make the stream do: pages of a chosen size (`More`), a forgotten
+//! cursor (`Refresh`), an advance with no event, every event twice, the events of a page in reverse
+//! order, a cursor refused with 2061, a stream no longer accessible (2501), and raw events (unknown
+//! type, no link).
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,7 +46,8 @@ pub struct FakeEvent {
 
 struct Entry {
     id: String,
-    /// `None`: an advance with nothing the user may see (note 10 § 4, « avance à vide »).
+    /// `None`: an advance with nothing the user may see (docs/protocol/07-events.md § Guarantees,
+    /// row "Empty advance").
     event: Option<FakeEvent>,
 }
 
@@ -110,8 +112,7 @@ fn seen(link: &FakeLink) -> Seen {
 }
 
 /// Whether `link` is still what `old` saw, compared without copying anything: the Drive is
-/// compared after every write, and a tree of 50 000 links must not be copied each time
-/// (ticket 022).
+/// compared after every write, and a tree of 50 000 links must not be copied each time.
 fn unchanged(old: &Seen, link: &FakeLink) -> bool {
     let revision = link
         .file
@@ -184,7 +185,7 @@ impl Journal {
                 _ if now.draft => None,
                 None => (now.state == 1).then_some(1),
                 Some(old) if old.draft => (now.state == 1).then_some(1),
-                // [V] Trashed and restored alike: `UpdateMetadata` (ticket 016, real account).
+                // [V] Trashed and restored alike: `UpdateMetadata` (real account).
                 Some(old) if old.state != now.state => Some(3),
                 Some(old) if old.revision != now.revision => Some(2),
                 Some(old) if old.parent != now.parent || old.name_hash != now.name_hash => Some(3),

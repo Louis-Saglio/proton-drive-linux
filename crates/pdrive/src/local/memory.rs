@@ -1,4 +1,4 @@
-//! [`LocalFs`] in memory, for the orchestrator's tests (ticket 014): the same contract as
+//! [`LocalFs`] in memory, for the orchestrator's tests: the same contract as
 //! [`super::fs::DiskFs`] — checked by the same scenarios (`tests/local_fs.rs`) — on a tree of
 //! nodes, with an XDG trash that keeps what it receives. Hooks reproduce what the disk cannot be
 //! made to do on demand: something changing between an effect's precondition and the effect

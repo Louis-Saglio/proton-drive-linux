@@ -76,8 +76,8 @@ fn a_64_mib_file_uploads_holding_a_few_blocks_at_most() {
     assert_eq!(uploaded.blocks, FILE_SIZE / UPLOAD_BLOCK_SIZE);
     eprintln!("peak heap growth during the upload: {} KiB", growth / 1024);
     // One block at a time: its plaintext, its encrypted copy framed for the storage, its
-    // decryption while it is checked, and on the fake's side the request it receives. Measured
-    // on 2026-11-28: 20 856 KiB, the same on every run (about five blocks).
+    // decryption while it is checked, and on the fake's side the request it receives. Measured:
+    // about 20 850 KiB, the same on every run (about five blocks).
     let bound = 6 * UPLOAD_BLOCK_SIZE;
     assert!(
         growth < bound,

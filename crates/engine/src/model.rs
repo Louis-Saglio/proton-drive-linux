@@ -1,5 +1,6 @@
-//! The engine's vocabulary: names, identities, and the three states it reconciles (ARCHITECTURE
-//! § 6.1): the last synced state, the local observation and the remote mirror.
+//! The engine's vocabulary: names, identities, and the three states it reconciles
+//! (`DEVELOPER_GUIDE` § Three states): the last synced state, the local observation and the remote
+//! mirror.
 //!
 //! Every input is validated once, by its constructor, so that `reconcile` can rely on a few
 //! structural facts (parents exist and come first, names are unique per folder) and never fail.
@@ -12,12 +13,13 @@ use std::sync::Arc;
 pub const MAX_NAME_BYTES: usize = 255;
 
 /// The folder at the root of the local tree where pdrive keeps its marker and temporary files
-/// (ARCHITECTURE § 7.1, § 8.2): never scanned locally, so never applicable from the remote side.
+/// never scanned locally, so never applicable from the remote side.
 pub const RESERVED_ROOT_NAME: &str = ".pdrive";
 
 /// A name both sides can hold: valid UTF-8 (Proton's names are UTF-8), between 1 and 255 bytes,
-/// neither `.` nor `..`, without `/` nor NUL. Compared byte for byte: Linux and Proton's name
-/// hash are case-sensitive and do not normalize Unicode (NFC and NFD are two names, note 12 B36).
+/// neither `.` nor `..`, without `/` nor NUL. Compared byte for byte: Linux and Proton's name hash
+/// are case-sensitive and do not normalize Unicode (NFC and NFD are two names; the community
+/// client's bug B36).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeName(String);
 
@@ -137,7 +139,7 @@ impl fmt::Debug for LocalPath {
 /// (`st_ino`). Everything pdrive syncs is on the root's file system (the observer leaves every
 /// other one out), where the inode alone tells nodes apart.
 ///
-/// The device number (`st_dev`) is not part of it (ticket 028): it is not stable across boots
+/// The device number (`st_dev`) is not part of it: it is not stable across boots
 /// (a btrfs subvolume, a device-mapper volume, a USB disk can come back under another number), and
 /// an identity that held it would make the root and every synced node look replaced after a
 /// reboot. The observer still compares devices within a run, to keep to the root's file system.
@@ -152,7 +154,7 @@ pub struct SyncedId(pub u64);
 ///
 /// Shared rather than owned: Proton's identifiers are 88 characters, and a run holds each one in
 /// the synced state, the mirror, the observation and the plan; a copy is a reference count, not
-/// 120 bytes of heap (ticket 022: a tree of 100 000 files).
+/// 120 bytes of heap (matters on a tree of 100 000 files).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LinkId(pub Arc<str>);
 
@@ -183,7 +185,7 @@ impl fmt::Debug for Sha1Digest {
 pub struct FileSize(pub u64);
 
 /// A local modification time at the nanosecond: two edits in the same second with the same size
-/// are two edits (note 12 B25).
+/// are two edits (the community client's bug B25).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModificationTime {
     seconds: i64,
@@ -232,8 +234,8 @@ pub struct ContentSignature {
     pub modified: ModificationTime,
 }
 
-/// What a local file was, as an action expects to find it again before acting (ARCHITECTURE
-/// § 8.1).
+/// What a local file was, as an action expects to find it again before acting
+/// (`DEVELOPER_GUIDE` § Executing an action safely).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalFileState {
     pub identity: LocalInode,
@@ -261,9 +263,9 @@ pub enum SyncedParent {
 pub enum LocalFileBinding {
     /// The local file that held the synced content, as it was then.
     Bound(LocalFileState),
-    /// The place is vacant by pdrive's doing, which is never a deletion by the user (note 12
-    /// B19): pdrive renamed the local version away as a conflict copy, or it is putting back a
-    /// folder this file was in (ticket 027). The remote version is fetched again.
+    /// The place is vacant by pdrive's doing, which is never a deletion by the user (the
+    /// community client's bug B19): pdrive renamed the local version away as a conflict copy, or
+    /// it is putting back a folder this file was in. The remote version is fetched again.
     SetAside,
 }
 
@@ -273,7 +275,7 @@ pub enum LocalFolderBinding {
     /// The local folder that was synced.
     Bound(LocalInode),
     /// Deleted locally, and being put back by pdrive (the remote side moved it, or it was in
-    /// such a folder): its absence is pdrive's doing, never a deletion (ticket 027). Only a
+    /// such a folder): its absence is pdrive's doing, never a deletion. Only a
     /// folder in this state is recognized by its place alone, as the one pdrive created there.
     Vacant,
 }
@@ -285,7 +287,7 @@ pub enum RemoteBinding {
     Bound,
     /// The link was deleted remotely, and pdrive is putting the node back there (the local side
     /// moved it, or it was in such a folder): its absence is pdrive's doing, never a deletion
-    /// (ticket 027). Only a remote folder at the local place of a row in this state is
+    /// Only a remote folder at the local place of a row in this state is
     /// recognized by its place alone, as the one pdrive created there.
     Vacant,
 }
@@ -419,7 +421,7 @@ impl SyncedTree {
                 return Err(InvalidSyncedTree::DuplicateName(row.id));
             }
             // Files may share an inode: the links of a hard-linked file are synced by path, one
-            // row each (ARCHITECTURE § 6.2). A folder has a single path.
+            // row each (DEVELOPER_GUIDE § Pairing and identity). A folder has a single path.
             if let Some(identity) = row.local_identity() {
                 let shared = match row.node_kind() {
                     NodeKind::Folder => {
@@ -515,7 +517,7 @@ impl SyncedTree {
 // ---------------------------------------------------------------------------------------------
 
 /// Whether a folder's listing is entirely known. `Unknown` freezes what is below it: nothing
-/// there is deleted, nothing is deduced from an absence (note 12 B55, B196).
+/// there is deleted, nothing is deduced from an absence (the community client's bugs B55, B196).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completeness {
     Complete,
@@ -540,7 +542,8 @@ pub enum LocalName {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HardLinks {
     Single,
-    /// `nlink > 1`: the inode is not a node's identity, its path is (ARCHITECTURE § 6.2).
+    /// `nlink > 1`: the inode is not a node's identity, its path is (`DEVELOPER_GUIDE` § Pairing
+    /// and identity).
     Multiple,
 }
 
@@ -694,9 +697,9 @@ impl LocalObservation {
 pub enum RemoteName {
     Valid(NodeName),
     /// Decrypted, but Linux cannot hold it (`/`, `..`, more than 255 bytes…): the node is
-    /// reported and frozen, never deleted (note 12 B215).
+    /// reported and frozen, never deleted (the community client's bug B215).
     Unsyncable(NameDefect),
-    /// Never treated as absent (note 12 B212).
+    /// Never treated as absent (the community client's bug B212).
     Undecryptable,
 }
 
@@ -714,15 +717,15 @@ impl RemoteName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFile {
     pub revision: RevisionId,
-    /// From the revision's extended attributes; absent on some real revisions (ARCHITECTURE
-    /// § 4.5), and then "same content" is never deduced.
+    /// From the revision's extended attributes; absent on some real revisions
+    /// (`DEVELOPER_GUIDE` § Pairing and identity), and then "same content" is never deduced.
     pub sha1: Option<Sha1Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteKind {
     /// Whether the mirror knows every child of this folder: a remote folder is trashed only if
-    /// so, since Proton trashes its whole subtree, seen or not (note 12 B18).
+    /// so, since Proton trashes its whole subtree, seen or not (the community client's bug B18).
     Folder(Completeness),
     File(RemoteFile),
 }
@@ -737,7 +740,7 @@ pub struct RemoteNode {
 }
 
 /// Why a node the mirror knew is no longer in it: the verdict of a read by ID, the only remote
-/// proof of a deletion (ARCHITECTURE § 6.2, note 10).
+/// proof of a deletion (`DEVELOPER_GUIDE` § Pairing and identity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteGone {
     Trashed,
@@ -890,8 +893,8 @@ mod tests {
 
     #[test]
     fn a_mount_point_may_have_the_inode_of_an_entry_of_the_root_file_system() {
-        // Its inode is numbered by its own file system (ticket 028: the identity holds no
-        // device to tell the two apart, and needs none).
+        // Its inode is numbered by its own file system (the identity holds no device to
+        // tell the two apart, and needs none).
         let mount = || LocalEntryKind::Unsupported(UnsupportedKind::OtherFileSystem);
         for other in [
             LocalEntryKind::Folder(Completeness::Complete),

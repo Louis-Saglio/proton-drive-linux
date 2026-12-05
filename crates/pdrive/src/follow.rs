@@ -1,4 +1,4 @@
-//! `pdrive status --follow` (ARCHITECTURE § 12, tickets 021 and 023a): the status now, then again
+//! `pdrive status --follow`: the status now, then again
 //! at each change of what it shows, until whoever reads it goes away. With `--json`, one line in
 //! the format of `pdrive status --json` each time: what the Omarchy bar's widget reads
 //! (`packaging/omarchy-plugin/`).

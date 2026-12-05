@@ -1,16 +1,23 @@
 //! Drive, read side: the "My files" share, its nodes, their names and extended attributes.
 //!
-//! Follows the official SDKs (note 02 §§ 4–8): `GET drive/v2/shares/my-files` opens the share,
+//! Follows the official SDKs (docs/protocol/04-nodes-and-keys.md § Key hierarchy to §
+//! Extended attributes): `GET drive/v2/shares/my-files` opens the share,
 //! `folders/{id}/children` gives the child IDs page by page, `POST volumes/{id}/links` their
 //! metadata by batches, and every key, name and attribute is decrypted down the key chain
 //! address → share → root → children.
 //!
 //! Two rules matter more than the rest, because a sync client acts on what it reads:
 //! - a node that cannot be decrypted is returned with its error, **never omitted** (an omitted
-//!   node reads as a deleted one: bug B212 of the community client, note 12 § 4.1);
+//!   node reads as a deleted one: bug B212 of the community client);
 //! - a listing is complete or it is an error: one failed page fails it all.
 //!
 //! Signatures are checked and reported, never blocking, like the official clients.
+//!
+//! Writes. A move uses the single-node endpoint (`PUT links/{id}/move`) with the target name, so
+//! that a move and a rename are one request; `move-multiple`, the C# SDK's batch route, is not a
+//! v2 route. The name and the passphrase are re-encrypted for the new parent's key under their
+//! original session keys. The trash and restore results are read node by node: a node the
+//! response does not mention is `Unknown`, never counted as done.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -359,7 +366,8 @@ impl ModificationTime {
 
 /// What the writer of a node declared in its extended attributes. Each value is optional:
 /// absent, or of an unexpected type, it is unknown, never guessed (in particular, the size is
-/// never replaced by the encrypted size, which differs, note 12 § 4.3).
+/// never replaced by the encrypted size, which differs: docs/protocol/06-upload-download.md §
+/// Comparing without downloading).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Attributes {
     /// Plaintext size of the active revision (files only).
@@ -379,8 +387,9 @@ pub enum AttributesError {
     NotJson,
 }
 
-/// Parses decrypted extended attributes (note 02 § 8), as tolerantly as the JS SDK: a field of
-/// an unexpected type is ignored, not an error.
+/// Parses decrypted extended attributes (docs/protocol/04-nodes-and-keys.md § Extended
+/// attributes), as tolerantly as the JS SDK: a field of an unexpected type is ignored, not an
+/// error.
 fn parse_attributes(json: &[u8]) -> Result<Attributes, AttributesError> {
     let value: serde_json::Value =
         serde_json::from_slice(json).map_err(|_| AttributesError::NotJson)?;
@@ -544,7 +553,7 @@ pub struct MyFiles {
     volume: VolumeId,
     share: ShareId,
     /// The address the share belongs to: its primary key signs everything written in "My
-    /// files" (note 02 § 4.2, « quelle adresse signe ? »).
+    /// files" (docs/protocol/04-nodes-and-keys.md § Signing address).
     share_address_id: AddressId,
     share_signature: VerificationResult,
     root_node: RemoteNode,
@@ -579,7 +588,7 @@ impl MyFiles {
     }
 }
 
-// ----- Wire format (note 02 § 6.2, `driveTypes.ts:4591-4757`) -----
+// ----- Wire format (`driveTypes.ts:4591-4757`, 04-nodes-and-keys.md § Loading nodes) -----
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -630,8 +639,9 @@ struct RawFolder {
 struct RawFile {
     #[serde(default)]
     active_revision: Option<RawRevision>,
-    /// Base64 of the key packets that carry the content's session key, encrypted to the file's
-    /// own key; the same for every revision (note 03 § 2).
+    /// Base64 of the key packets that carry the content's session key, encrypted to the file's own
+    /// key; the same for every revision (docs/protocol/06-upload-download.md § Who encrypts and
+    /// signs what).
     #[serde(default)]
     content_key_packet: Option<String>,
     #[serde(default)]
@@ -681,8 +691,9 @@ fn tolerate_legacy(result: VerificationResult, created: i64, cutoff: i64) -> Ver
 #[error(transparent)]
 pub struct DecodeNodeError(#[from] UnexpectedLink);
 
-/// Decrypts one node with its parent's key (sequence S-NODE, note 02 § 6.3). Cryptographic
-/// failures are recorded in the node; only a structurally impossible link is an error.
+/// Decrypts one node with its parent's key (sequence S-NODE, docs/protocol/04-nodes-and-keys.md §
+/// S-NODE: decrypting a node). Cryptographic failures are recorded in the node; only a structurally
+/// impossible link is an error.
 fn decode_node(
     raw: RawLinkDetails,
     parent_key: &UnlockedPrivateKey,
@@ -864,8 +875,8 @@ fn decode_node_keeping_file_key(
         (Some(folder), Ok(key)) => Some(match present(folder.node_hash_key.clone()) {
             None => Err(HashKeyError::Missing),
             Some(armored) => {
-                // Signed by the node key (recent SDKs) or by the address key (older clients,
-                // C# roots): both are accepted (note 02 § 4.2).
+                // Signed by the node key (recent SDKs) or by the address key (older clients, C#
+                // roots): both are accepted (docs/protocol/04-nodes-and-keys.md § Signing address).
                 let mut verification_keys = vec![key.public_key()];
                 verification_keys.extend(signer_keys.iter().copied());
                 match decrypt_and_verify(
@@ -922,7 +933,7 @@ fn decode_node_keeping_file_key(
     ))
 }
 
-// ----- Bootstrap (note 02 § 5.1) -----
+// ----- Bootstrap (04-nodes-and-keys.md § S-BOOT: "My files") -----
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -955,7 +966,8 @@ struct RawShare {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenMyFilesError {
-    // Creating a volume could re-activate a locked one (note 02 § 5.2): never done on our own.
+    // Creating a volume could re-activate a locked one (docs/protocol/04-nodes-and-keys.md §
+    // S-VOLCREATE: creating the volume): never done on our own.
     #[error(
         "this Proton account has no Drive volume yet; open Proton Drive once on the web to \
          create it"
@@ -1051,7 +1063,7 @@ pub fn open_my_files(
     })
 }
 
-// ----- Listing (note 02 § 6) -----
+// ----- Listing (04-nodes-and-keys.md § Reading) -----
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -1092,9 +1104,10 @@ pub enum ListChildrenError {
     PaginationWithoutAnchor { folder: LinkId },
 }
 
-/// The IDs of every child of `folder` (`GET …/folders/{id}/children`, every page), in the order
-/// of the listing, nothing decrypted: what examining a folder needs (note 10 § 10.5). All or
-/// nothing: a page that fails fails the listing. Needs no key.
+/// The IDs of every child of `folder` (`GET …/folders/{id}/children`, every page), in the order of
+/// the listing, nothing decrypted: what examining a folder needs (the remote mirror compares it
+/// with its own copy: `crates/pdrive/src/sync/remote_mirror.rs`). All or nothing: a page that fails
+/// fails the listing. Needs no key.
 pub fn list_children(
     client: &AuthenticatedClient,
     volume: &VolumeId,
@@ -1247,8 +1260,9 @@ pub fn list_folder(
             received.insert(raw.link.link_id.clone(), raw);
         }
         for id in batch {
-            // An absent node is how the API says "does not exist" (note 02 § 6.2): it may have
-            // been deleted after the listing. Reading it as absent would be a guess.
+            // An absent node is how the API says "does not exist"
+            // (docs/protocol/04-nodes-and-keys.md § Loading nodes in batches): it may have been
+            // deleted after the listing. Reading it as absent would be a guess.
             let raw = received
                 .remove(id)
                 .ok_or_else(|| ListFolderError::Missing {
@@ -1423,7 +1437,7 @@ pub fn resolve_path<'a>(
     Ok(current)
 }
 
-// ----- Writes (note 02 § 9) -----
+// ----- Writes (docs/protocol/05-metadata-writes.md) -----
 
 /// Largest batch of `trash_multiple` and `restore_multiple`: the JS SDK's
 /// (`nodes/apiService.ts:921`).
@@ -1434,8 +1448,9 @@ pub const MAX_NODES_PER_BATCH: usize = 100;
 const MAX_ANCESTRY_DEPTH: usize = 256;
 
 /// A name pdrive is about to write. Stricter than the SDKs (non-empty, at most 255 UTF-16 units,
-/// note 02 § 7.3): what Linux can hold, at most 255 bytes of UTF-8, no `/` nor NUL, neither `.`
-/// nor `..`. pdrive never creates remotely a name it could not apply locally.
+/// docs/protocol/04-nodes-and-keys.md § Validation): what Linux can hold, at most 255 bytes of
+/// UTF-8, no `/` nor NUL, neither `.` nor `..`. pdrive never creates remotely a name it could not
+/// apply locally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewName(String);
 
@@ -1532,7 +1547,7 @@ fn read_links(
 }
 
 /// Where a node is and whether it is active, as the server says now: what a sync client needs
-/// about a node it no longer finds in its folder's listing (ticket 014: in the trash, or
+/// about a node it no longer finds in its folder's listing (in the trash, or
 /// below a node in the trash, or gone). Nothing decrypted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkState {
@@ -1745,8 +1760,8 @@ fn check_sandbox(
 }
 
 /// What must still hold on the server for a write to go ahead on the node the caller saw
-/// (ARCHITECTURE § 8.1): a difference is not an error to work around but a sign that the
-/// caller's view is stale.
+/// a difference is not an error to work around but a sign that the caller's view is stale
+/// (see `docs/DEVELOPER_GUIDE.md` § Executing an action safely).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expectation {
     /// Same kind, state, parent and name (by `NameHash`): renames, moves, restores.
@@ -1902,11 +1917,12 @@ pub enum CreateFolderInError {
     },
 }
 
-/// `POST drive/v2/volumes/{v}/folders` (note 02 § 9.1, `nodes/cryptoService.ts:751-814`): a
-/// new node key locked by a new passphrase, the passphrase encrypted to the parent's key and
-/// signed (detached) by the share's address, the name encrypted to the parent's key and signed,
-/// its `Hash` under the parent's hash key, a new hash key encrypted to and signed by the new
-/// node key. No extended attributes (the JS SDK only sends them with a modification time).
+/// `POST drive/v2/volumes/{v}/folders` (docs/protocol/05-metadata-writes.md § Create a folder,
+/// `nodes/cryptoService.ts:751-814`): a new node key locked by a new passphrase, the passphrase
+/// encrypted to the parent's key and signed (detached) by the share's address, the name encrypted
+/// to the parent's key and signed, its `Hash` under the parent's hash key, a new hash key encrypted
+/// to and signed by the new node key. No extended attributes (the JS SDK only sends them with a
+/// modification time).
 ///
 /// No sandbox check: [`DriveClient::create_folder`] and [`create_test_folder`] decide where.
 fn create_folder_in(
@@ -1961,7 +1977,8 @@ fn create_folder_in(
         "NodeHashKey": encrypted_hash_key.armored(),
         "NodePassphrase": passphrase.armored(),
         "NodePassphraseSignature": passphrase_signature.armored(),
-        // Both SDKs send `SignatureEmail` here, whatever the generated types say (note 02 § 9.1).
+        // Both SDKs send `SignatureEmail` here, whatever the generated types say
+        // (docs/protocol/05-metadata-writes.md § Create a folder).
         "SignatureEmail": signer.email,
         "Name": encrypted_name.armored(),
         "Hash": hash.as_str(),
@@ -1979,7 +1996,8 @@ fn create_folder_in(
                     conflict: api_failure(&error)
                         .and_then(|failure| failure.conflict.link_id.clone()),
                 },
-                // 2011 is also documented for a parent that does not exist (note 02 § 16.3).
+                // 2011 is also documented for a parent that does not exist
+                // (docs/protocol/05-metadata-writes.md § Create a folder).
                 Some(ApiCode::NotExists | ApiCode::NotEnoughPermissions) => {
                     CreateFolderInError::ParentNotFound
                 }
@@ -2122,11 +2140,11 @@ struct RawRevisionSummary {
 
 /// Reads and writes "My files", within a [`Sandbox`].
 ///
-/// Every write re-reads the nodes it touches by ID just before acting, and goes ahead only if
-/// they are still as the caller saw them (parent, `NameHash`, state; and the revision before a
-/// trash). The `NameHash` sent back as `OriginalHash` is the server's, freshly read: a rename
-/// right after a move works (the community client's bug B46/B121, note 12 § 4.3), and a
-/// change made elsewhere meanwhile stops the write instead of being overwritten.
+/// Every write re-reads the nodes it touches by ID just before acting, and goes ahead only if they
+/// are still as the caller saw them (parent, `NameHash`, state; and the revision before a trash).
+/// The `NameHash` sent back as `OriginalHash` is the server's, freshly read: a rename right after a
+/// move works (the community client's bug B46/B121), and a change made elsewhere meanwhile stops
+/// the write instead of being overwritten.
 ///
 /// Writes are sent once, never replayed: after a transport error the outcome is unknown, and
 /// the caller re-reads.
@@ -2245,9 +2263,10 @@ pub enum RenameError {
 }
 
 impl DriveClient<'_> {
-    /// `PUT drive/v2/volumes/{v}/links/{l}/rename` (note 02 § 9.2): the new name under the
-    /// session key of the current one, its `Hash` under the parent's hash key, `OriginalHash`
-    /// the server's current `NameHash`. `parent` is the folder `node` was listed in.
+    /// `PUT drive/v2/volumes/{v}/links/{l}/rename` (docs/protocol/05-metadata-writes.md § Rename):
+    /// the new name under the session key of the current one, its `Hash` under the parent's hash
+    /// key, `OriginalHash` the server's current `NameHash`. `parent` is the folder `node` was
+    /// listed in.
     pub fn rename(
         &self,
         node: &RemoteNode,
@@ -2409,10 +2428,10 @@ pub enum MoveNodeError {
 }
 
 impl DriveClient<'_> {
-    /// `PUT drive/v2/volumes/{v}/links/{l}/move` (note 02 § 9.3), with the name the node takes
-    /// in its new folder, so that a move and a rename are one request (note 12 § 4.3). The name
-    /// keeps its session key and the passphrase too, both re-encrypted to the new parent's key;
-    /// the node key, its hash key and its content do not change. `parent` is the folder `node`
+    /// `PUT drive/v2/volumes/{v}/links/{l}/move` (docs/protocol/05-metadata-writes.md § Move), with
+    /// the name the node takes in its new folder, so that a move and a rename are one request. The
+    /// name keeps its session key and the passphrase too, both re-encrypted to the new parent's
+    /// key; the node key, its hash key and its content do not change. `parent` is the folder `node`
     /// was listed in.
     pub fn move_node(
         &self,
@@ -2566,9 +2585,10 @@ impl DriveClient<'_> {
 pub struct TrashError(pub ChangeTrashStateError);
 
 impl DriveClient<'_> {
-    /// `POST drive/v2/volumes/{v}/trash_multiple` (note 02 § 9.6): into Proton's trash, from
-    /// which the web client restores. A folder takes its whole subtree with it. One batch of at
-    /// most [`MAX_NODES_PER_BATCH`] nodes, all active; the outcome is given node by node.
+    /// `POST drive/v2/volumes/{v}/trash_multiple` (docs/protocol/05-metadata-writes.md § Trash,
+    /// restore, delete): into Proton's trash, from which the web client restores. A folder takes
+    /// its whole subtree with it. One batch of at most [`MAX_NODES_PER_BATCH`] nodes, all active;
+    /// the outcome is given node by node.
     pub fn trash(&self, nodes: &[&RemoteNode]) -> Result<Vec<(LinkId, BatchOutcome)>, TrashError> {
         self.change_trash_state(nodes, TrashDirection::ToTrash)
             .map_err(TrashError)
@@ -2580,8 +2600,9 @@ impl DriveClient<'_> {
 pub struct RestoreError(pub ChangeTrashStateError);
 
 impl DriveClient<'_> {
-    /// `PUT drive/v2/volumes/{v}/trash/restore_multiple` (note 02 § 9.6): back to where they
-    /// were. One batch of at most [`MAX_NODES_PER_BATCH`] trashed nodes.
+    /// `PUT drive/v2/volumes/{v}/trash/restore_multiple` (docs/protocol/05-metadata-writes.md §
+    /// Trash, restore, delete): back to where they were. One batch of at most
+    /// [`MAX_NODES_PER_BATCH`] trashed nodes.
     pub fn restore(
         &self,
         nodes: &[&RemoteNode],
@@ -2741,7 +2762,7 @@ pub enum CheckDownloadError {
 impl DriveClient<'_> {
     /// Whether the content of `file` may be downloaded: in test mode, only below the test
     /// folder (the rules forbid reading any file pdrive did not create there). Checked before
-    /// any block is requested (ticket 006).
+    /// any block is requested.
     pub fn check_download(&self, file: &RemoteNode) -> Result<(), CheckDownloadError> {
         precheck_node(
             &self.sandbox,

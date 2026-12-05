@@ -1,5 +1,6 @@
-//! Reconciliation (ARCHITECTURE § 6.3, § 6.4): from the synced state, the local observation and
-//! the remote mirror, the plan that makes both sides converge without ever losing data.
+//! Reconciliation (`DEVELOPER_GUIDE` § Reconciliation, § First sync and `reset`): from the synced
+//! state, the local observation and the remote mirror, the plan that makes both sides converge
+//! without ever losing data.
 //!
 //! The plan is computed in two stages.
 //!
@@ -7,17 +8,30 @@
 //!    place and content it must have on both sides), gone (deleted on one side, to trash on the
 //!    other), forgotten (deleted on both), pending (a deletion that cannot be carried out
 //!    safely), or frozen (something about it cannot be known: no action touches it). The rules
-//!    are those of the matrix of § 6.3: an edit or a move beats a deletion, the remote side wins
-//!    a move/move conflict and keeps the name in an edit conflict, a folder deleted on one side
-//!    is trashed on the other only if everything in it there is unchanged and known, otherwise
-//!    what changed is salvaged; creations of the same name are merged (folders, files with the
-//!    same SHA-1) or the local one becomes a conflict copy.
+//!    are those of `DEVELOPER_GUIDE` § Reconciliation: an edit or a move beats a deletion, the
+//!    remote side wins a move/move conflict and keeps the name in an edit conflict, a folder
+//!    deleted on one side is trashed on the other only if everything in it there is unchanged and
+//!    known, otherwise what changed is salvaged; creations of the same name are merged (folders,
+//!    files with the same SHA-1) or the local one becomes a conflict copy.
 //! 2. **An ordered plan.** The difference between each side and the target becomes actions,
 //!    ordered by simulating both sides as the actions apply: a parent exists before its
 //!    children are created or moved in, a name is freed before it is taken, a folder is trashed
 //!    after what leaves it has left. Each action names its paths as they will be when it runs
 //!    and lists the earlier actions it depends on: when one fails, the executor skips its
 //!    dependents and carries on with the rest (the next cycle replans from the real state).
+//!
+//! Parking. Two names swapped, a node taking the place of its own folder, or a node to trash that
+//! holds a wanted place is first moved to a free hidden name (`swap_name`,
+//! `.pdrive-swap-N-<name>`), then to its place. The row of a parked node whose other side is
+//! already in place records the parking place, so a stop between the two leaves the next cycle a
+//! simple move. A row already parked stays under its parking name while its place is held,
+//! instead of changing name every cycle.
+//!
+//! Row dependencies. An action that gives a row a place freed earlier in the plan depends on the
+//! action that frees it; a row placed under a row the plan moves depends on those moves; a
+//! revision (downloaded or uploaded) waits for the moves of its own node (a downloaded file is a
+//! new inode). A folder's trash waits as long as a descendant row still hangs below it (an
+//! orphan row would make `synced` invalid: the node is reported as `Stalled`).
 //!
 //! The plan is disposable: recomputed at every cycle, never stored.
 
@@ -83,7 +97,8 @@ pub struct RowPlace {
     pub name: NodeName,
 }
 
-/// What a local node must still be, checked just before the action (ARCHITECTURE § 8.1).
+/// What a local node must still be, checked just before the action (`DEVELOPER_GUIDE` § Executing
+/// an action safely).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalExpectation {
     Folder(LocalInode),
@@ -211,7 +226,7 @@ pub enum Action {
     /// effect: the row of a folder put back where it was deleted, and those of everything below
     /// it that comes back with it. Once this folder exists and its row is rewritten, their
     /// absence stays pdrive's doing until they are put back too, whatever stops the run in
-    /// between (ticket 027): never a deletion.
+    /// between: never a deletion.
     CreateLocalFolder {
         row: RowRef,
         link: LinkId,
@@ -1063,9 +1078,10 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Merges creations of the same name on both sides, top-down (§ 6.4): folders always, files
-    /// when both SHA-1 are known and equal. A remote file without SHA-1 is never adopted
-    /// blindly (note 12 B248); a local file not yet hashed waits for its hash.
+    /// Merges creations of the same name on both sides, top-down (first sync merge): folders
+    /// always, files when both SHA-1 are known and equal. A remote file without SHA-1 is never
+    /// adopted blindly (the community client's bug B248); a local file not yet hashed waits for its
+    /// hash.
     fn pair_creations(&mut self) {
         let mut work: Vec<(Option<usize>, LinkId)> = vec![(None, self.remote.root().clone())];
         for index in 0..self.items.len() {
@@ -1172,7 +1188,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// The matrix of § 6.3, node by node.
+    /// The matrix of `DEVELOPER_GUIDE` § Reconciliation, node by node.
     fn decide_placements(&mut self) {
         for index in 0..self.items.len() {
             let ix = Ix(index);
@@ -1468,12 +1484,11 @@ impl<'a> Planner<'a> {
         depth
     }
 
-    /// The rows a folder put back on `side` marks vacant there before it is created (ticket
-    /// 027): its own; and, when it comes back because it moved (or with a folder that did),
-    /// those of every synced node below it that is not on that side — in that folder now, or
-    /// not known yet. Once the folder's row is rewritten, nothing else would remember that their
-    /// absence is no deletion: a run stopped before they are put back too would trash them on
-    /// the other side.
+    /// The rows a folder put back on `side` marks vacant there before it is created: its own; and,
+    /// when it comes back because it moved (or with a folder that did), those of every synced node
+    /// below it that is not on that side — in that folder now, or not known yet. Once the folder's
+    /// row is rewritten, nothing else would remember that their absence is no deletion: a run
+    /// stopped before they are put back too would trash them on the other side.
     fn vacated_by(&self, ix: Ix, side: Side) -> Vec<SyncedId> {
         let Some(node) = self.synced_node(ix) else {
             return Vec::new();
@@ -1508,7 +1523,8 @@ impl<'a> Planner<'a> {
         vacated
     }
 
-    /// Settles every candidate deletion (§ 6.3, deletion of a folder; note 12 B211, B214).
+    /// Settles every candidate deletion (`DEVELOPER_GUIDE` § Deletions and the trash; the community
+    /// client's bugs B211, B214).
     fn decide_liveness(&mut self) {
         // A row forgotten while a row below it stays would dangle: wait.
         for position in 0..self.synced.len() {
@@ -1666,11 +1682,11 @@ impl<'a> Planner<'a> {
         false
     }
 
-    /// Two items cannot end up under the same name. The winner keeps it: one already there on
-    /// the remote side, else one already there locally (note 07 § 5.2: the remote change
-    /// wins); the others become conflict copies. Nothing takes a name held by a pinned item; a
-    /// remote node that loses its own name to such an item is frozen. Returns the items to
-    /// freeze.
+    /// Two items cannot end up under the same name. The winner keeps it: one already there on the
+    /// remote side, else one already there locally (the official Windows client's name-collision
+    /// rule: the remote change wins, `DEVELOPER_GUIDE` § Design sources); the others become
+    /// conflict copies. Nothing takes a name held by a pinned item; a remote node that loses its
+    /// own name to such an item is frozen. Returns the items to freeze.
     fn resolve_collisions(&mut self) -> Vec<Ix> {
         let mut taken: HashMap<Option<Ix>, HashSet<NodeName>> = HashMap::new();
         let mut pinned: HashSet<Place> = HashSet::new();
@@ -2225,8 +2241,9 @@ impl<'a> Scheduler<'a> {
                     signature: file.signature,
                 };
                 let LocalFileBinding::Bound(synced_state) = synced_file.local else {
-                    // Set aside, and found again with the remote content: the download that
-                    // put it back was done but not recorded (§ 9). Bound to it now.
+                    // Set aside, and found again with the remote content: the download that put it
+                    // back was done but not recorded (DEVELOPER_GUIDE § Crash recovery). Bound to
+                    // it now.
                     let sha1 = file.sha1?;
                     return (remote.sha1 == Some(sha1)).then(|| SyncedRecord {
                         place,

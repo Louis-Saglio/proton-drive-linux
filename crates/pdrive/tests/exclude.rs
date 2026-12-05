@@ -1,4 +1,4 @@
-//! Selective sync through the orchestrator (ticket 019, ARCHITECTURE § 6.5): `exclude add`,
+//! Selective sync through the orchestrator (`DEVELOPER_GUIDE` § Selective sync): `exclude add`,
 //! `list`, `remove` on the real state database, with the in-memory ports; the refusal of a
 //! folder not entirely synced; a stop between the two steps of `add`, then the startup; and the
 //! runs that follow, which never trash, download nor upload anything of an excluded folder.
@@ -479,7 +479,7 @@ fn stopped_after_the_trash_the_exclusion_is_finished_at_startup() {
         Err(AddError::Interrupted)
     ));
     // In the trash, but the rows still there: without the exclusion, the next run would see a
-    // local deletion and trash it in Proton Drive (note 12 B197).
+    // local deletion and trash it in Proton Drive (bug B197 of the community client).
     assert_eq!(world.local_tree(), only(&[("b.txt", Some("b1"))]));
     assert_eq!(world.db().load_synced().unwrap().len(), 5);
 

@@ -1,6 +1,6 @@
-//! A scan of 50 000 files (ticket 012): its duration and its heap, measured with a counting
+//! A scan of 50 000 files: its duration and its heap, measured with a counting
 //! global allocator (`peak_alloc`), alone in its test binary so that no other test allocates
-//! meanwhile. The numbers are printed (`--nocapture`) and recorded in the ticket.
+//! meanwhile. The numbers are printed (`--nocapture`).
 
 #![cfg(test)]
 
@@ -63,7 +63,7 @@ fn fifty_thousand_files_are_scanned_in_bounded_time_and_memory() {
         mib(kept),
         kept / entries.len()
     );
-    // ARCHITECTURE § 5 budgets about 200 bytes per entry for the observation; the walk's own
+    // The budget is about 200 bytes per entry for the observation; the walk's own
     // bookkeeping comes on top while it runs.
     assert!(kept / entries.len() < 300, "{kept} bytes kept");
     assert!(peak < 48 * 1024 * 1024, "{peak} bytes at the peak");
