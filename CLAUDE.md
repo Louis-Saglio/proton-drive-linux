@@ -26,23 +26,17 @@ Read before any work:
 
 ## Conventions
 
-- Development principles (the `rust-developer` skill): one dedicated error per fallible function,
-  defined right above it; no `unwrap`/`expect`/`panic`/indexing in production (an exception is
-  proven under `#[expect(…, reason = "…")]`); wrapper types for the concepts of the domain; `enum`
-  rather than booleans or strings; pure functions, I/O at the boundaries; long, cohesive
-  functions; YAGNI; each dependency justified by a comment in its `Cargo.toml`.
-- Documentation and comments follow the content rules of the `documentation` skill
-  (https://github.com/Louis-Saglio/documentation-skill): one source per fact, the present state
-  only, no ticket reference, no reference to a person or to a machine.
+- Skills: `rust-developer` (https://github.com/Louis-Saglio/rust-developer-skill) and
+  `documentation` (https://github.com/Louis-Saglio/documentation-skill).
 - Comments: the why, never the what. Everything is in English: code, documents, tickets, commit
-  messages; the CLI's output is Dropbox-like.
+  messages.
 - `pdrive-engine` stays pure (no I/O, no production dependency). Only `pdrive-proton/src/crypto`
   imports `proton_rpgp` / `proton_srp` (apart from `fake-proton`, a test crate that builds its
   accounts directly with `proton_rpgp`).
 - No backward compatibility and no schema migration as long as nothing is released.
 - No secret (token, key passphrase, key) in an output, a log, an error or a test.
-- The repository is public: no personal data, account detail or machine-specific path in a file,
-  a ticket or a commit message. Those go in `CLAUDE.local.md`.
+- The repository is public: no personal data or account detail in a file, a ticket or a commit
+  message.
 
 ## Forbidden
 
