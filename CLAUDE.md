@@ -31,6 +31,9 @@ Read before any work:
   proven under `#[expect(…, reason = "…")]`); wrapper types for the concepts of the domain; `enum`
   rather than booleans or strings; pure functions, I/O at the boundaries; long, cohesive
   functions; YAGNI; each dependency justified by a comment in its `Cargo.toml`.
+- Documentation and comments follow the content rules of the `documentation` skill
+  (https://github.com/Louis-Saglio/documentation-skill): one source per fact, the present state
+  only, no ticket reference, no reference to a person or to a machine.
 - Comments: the why, never the what. Everything is in English: code, documents, tickets, commit
   messages; the CLI's output is Dropbox-like.
 - `pdrive-engine` stays pure (no I/O, no production dependency). Only `pdrive-proton/src/crypto`
