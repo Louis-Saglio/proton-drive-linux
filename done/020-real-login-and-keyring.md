@@ -192,3 +192,8 @@ keyring.
   nonexistent bus by default); I was refused permission to delete it outside the repository: the
   file remains, harmless, and it is the very path of the lock in production. The real keyring was
   never reached (nonexistent bus in this test).
+
+Status recorded in ARCHITECTURE.md § 18 before it was folded into the developer guide: the real
+login (`pdrive login`: SRP, TOTP, `drive` scope), the systemd unit and the bar plugin have been in
+daily use on the author's account since 2 Dec 2026. Not seen on the real server yet: a human
+verification (9001) at sign-in, and a two-password account.

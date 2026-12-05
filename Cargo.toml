@@ -6,8 +6,8 @@ members = [
     "crates/pdrive",
     "crates/fake-proton",
 ]
-# `refs/` holds read-only third-party clones (some are Cargo workspaces): they must never be
-# compiled nor attached to this workspace.
+# The git-ignored folder of read-only third-party clones (some are Cargo workspaces): it must
+# never be compiled nor attached to this workspace.
 exclude = ["refs"]
 
 [workspace.package]

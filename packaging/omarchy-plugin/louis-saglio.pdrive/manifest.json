@@ -4,7 +4,7 @@
   "name": "pdrive",
   "version": "0.1.0",
   "author": "Louis Saglio",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "description": "Status of pdrive, a Proton Drive sync client for Linux (third-party, not supported by Proton): an icon per state, details and actions in a panel.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Panel.qml" },

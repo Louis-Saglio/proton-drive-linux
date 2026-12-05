@@ -24,8 +24,8 @@ ShellRoot {
   readonly property string hostileName: Quickshell.env("PDRIVE_TEST_HOSTILE_NAME")
   readonly property string hostileRoot: Quickshell.env("PDRIVE_TEST_HOSTILE_ROOT")
 
-  property int phase: 0
-  property real phaseStarted: Date.now()
+  property int stage: 0
+  property real stageStarted: Date.now()
   property real endedAt: 0
   property int failed: 0
 
@@ -39,11 +39,11 @@ ShellRoot {
   }
 
   function next() {
-    phase++
-    phaseStarted = Date.now()
+    stage++
+    stageStarted = Date.now()
   }
 
-  // The fakes' log as last read: FileView reloads it when it changes, the phases wait for it.
+  // The fakes' log as last read: FileView reloads it when it changes, the stages wait for it.
   function logLines() {
     return String(log.text() || "").split("\n").filter(function(l) { return l !== "" })
   }
@@ -94,14 +94,14 @@ ShellRoot {
   }
 
   function step() {
-    var waited = Date.now() - phaseStarted
-    if (phase !== 0 && waited > 20000) {
-      fail("timed out in phase " + phase + " (status " + JSON.stringify(widget.status)
+    var waited = Date.now() - stageStarted
+    if (stage !== 0 && waited > 20000) {
+      fail("timed out in stage " + stage + " (status " + JSON.stringify(widget.status)
            + ", missing " + widget.missing + ", log " + JSON.stringify(logLines()) + ")")
       finish()
       return
     }
-    switch (phase) {
+    switch (stage) {
     case 0: {
       var failures = Checks.run(Model, Quickshell.env("PDRIVE_TEST_REAL_LINE"))
       for (var i = 0; i < failures.length; i++) fail("model: " + failures[i])

@@ -1,15 +1,7 @@
-# pdrive, the Proton Drive sync daemon, as a systemd user service (ARCHITECTURE.md § 10).
+# pdrive, the Proton Drive sync daemon, as a systemd user service.
 # pdrive is a third-party application, not supported by Proton.
 #
-# Install (once `pdrive init` has set up the sync):
-#   cargo install --path crates/pdrive
-#   cp packaging/pdrive.service ~/.config/systemd/user/
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now pdrive.service
-#   journalctl --user -u pdrive -f          # its log
-#
-# The daemon uses the session `pdrive login` stored in the system keyring. Signed out, or with
-# the keyring locked, it waits (`Needs attention`) and tries again every minute.
+# Installation: docs/USER_GUIDE.md. How the daemon is run: docs/DEVELOPER_GUIDE.md.
 
 [Unit]
 Description=pdrive: Proton Drive sync (third-party, not supported by Proton)

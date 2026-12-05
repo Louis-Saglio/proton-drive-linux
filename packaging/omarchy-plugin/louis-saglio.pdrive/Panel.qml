@@ -6,8 +6,8 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// pdrive's status in the Omarchy bar, like Dropbox's icon in a tray: an icon per state, the
-// headline as its tooltip, and a panel with the details and the everyday actions.
+// pdrive's status in the Omarchy bar: an icon per state, the headline as its tooltip, and a
+// panel with the details and the everyday actions.
 //
 // One long-running command feeds it, `pdrive status --json --follow`: one JSON line now and one
 // at each change, pushed by the daemon (nothing is polled). Every text in it is untrusted (file

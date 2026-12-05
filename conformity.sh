@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mechanical guard of the `rust-developer` skill (ticket 025), run by `./gate.sh`.
+# Mechanical guard of the project's Rust conventions (CLAUDE.md), run by `./gate.sh`.
 #
 # Counts, in production code (`crates/*/src`, without the items under `#[cfg(test)]`):
 #   - `Result<…, String>`: an error is a dedicated type, never a string;

@@ -1,8 +1,7 @@
 # `pdrive` user guide
 
-`pdrive` keeps a folder on your computer synchronized in both directions with a folder in
-Proton Drive, the way the Dropbox client does with `~/Dropbox`. This guide explains how to install
-it, configure it and use it. For a careful first run, step by step, start with
+`pdrive` keeps a folder on your computer (usually `~/ProtonDrive`) synchronized in both directions
+with a folder in Proton Drive. This guide explains how to install it, configure it and use it. For a careful first run, step by step, start with
 [`first-run.md`](first-run.md). Back to the [README](../README.md).
 
 pdrive is a third-party application, not supported by Proton.
@@ -52,7 +51,7 @@ systemctl --user daemon-reload
 systemctl --user enable pdrive.service
 ```
 
-The unit runs `~/.cargo/bin/pdrive daemon`. For a different path, run `systemctl --user edit
+If `pdrive` is installed somewhere other than `~/.cargo/bin`, run `systemctl --user edit
 pdrive.service` and redefine `ExecStart`.
 
 ## Logging in
@@ -215,8 +214,8 @@ guard (folder emptied or replaced on purpose, held deletions that you refuse) an
 of an unreadable state database, which is moved aside (`state.db.<date>.bak`) and never deleted. It
 works with the daemon stopped as well as running.
 
-**The journal** of the daemon: `journalctl --user -u pdrive` (one line per effect, per new
-problem and per state change; never any secret).
+**The journal** of the daemon (see [Where the data is](#where-the-data-is)): one line per effect,
+per new problem and per state change; never any secret.
 
 ## Where the data is
 
@@ -229,3 +228,4 @@ problem and per state change; never any secret).
 | Marker and downloads in progress | `.pdrive/` at the root of the synced folder, never uploaded |
 | Files deleted elsewhere | The desktop trash (`~/.local/share/Trash`, or `.Trash-<uid>` on another disk) |
 | Files deleted here | The Proton Drive trash |
+| Daemon log | `journalctl --user -u pdrive` |

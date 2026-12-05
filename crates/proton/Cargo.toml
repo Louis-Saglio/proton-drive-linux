@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 # Minimal blocking HTTPS client (no async runtime); rustls with bundled webpki roots, so as to
-# depend neither on OpenSSL nor on the machine's certificate store. Without `gzip`: the API's
+# depend neither on OpenSSL nor on the system's certificate store. Without `gzip`: the API's
 # JSON answers are small, and it is one dependency less.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # JSON of the API and of the imported session file.
@@ -24,24 +24,24 @@ zeroize = "1"
 # One dedicated error type per fallible function, without writing `Display`/`Error` by hand.
 thiserror = "2"
 # Proton's exact cryptography (OpenPGP with Proton's profile, AEAD/SEIPDv2; SRP and the bcrypt of
-# the key password): the base of the official C# Drive SDK's cryptography (RESEARCH § 4–5). The
+# the key password): the base of the official C# Drive SDK's cryptography (docs/protocol/). The
 # official repository pinned by `rev` (the mirror has no tags); never the `proton-*` crates of
 # crates.io, republished by a third party. Only `src/crypto.rs` imports them.
 proton-rpgp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 proton-srp = { git = "https://github.com/ProtonMail/proton-crypto-rs", rev = "3f28b875d94da5e27743d53bab5978fec6e59239" }
 
 # The digests the official clients compute outside OpenPGP: HMAC-SHA256 of node names under the
-# parent's hash key (`NameHash`, note 02 § 7.2), and SHA-256 of each encrypted block, which the
-# signed manifest lists (note 03 §§ 6.1 and 10: computed on upload, checked on download). Same
+# parent's hash key (`NameHash`), and SHA-256 of each encrypted block, which the signed manifest
+# lists (computed on upload, checked on download); see docs/protocol/. Same
 # versions as already in the tree via rPGP: no new crate is compiled.
 hmac = "0.12"
 sha2 = "0.10"
 # SHA-1 of a file's plaintext, the digest the official clients declare in the extended
-# attributes (`Digests.SHA1`, note 03 § 11) and that a download is checked against. Same version
+# attributes (`Digests.SHA1`) and that a download is checked against. Same version
 # as already in the tree via rPGP: no new crate is compiled.
 sha1 = "0.10"
-# Randomness of the passphrases and hash keys pdrive generates (P1, note 02 § 3.2: 32 random
-# bytes), straight from the kernel (`getrandom(2)`). Already in the tree through rPGP's `rand`,
+# Randomness of the passphrases and hash keys pdrive generates (32 random bytes), straight from
+# the kernel (`getrandom(2)`). Already in the tree through rPGP's `rand`,
 # same version: no new crate is compiled.
 getrandom = "0.4"
 
@@ -51,8 +51,8 @@ fake-proton = { path = "../fake-proton" }
 # Temporary directories for the tests' session file.
 tempfile = "3"
 # Test global allocator that counts the live heap bytes and their peak (reset at will): the
-# memory bound of transfers is measured in allocated bytes, deterministic, and no longer in RSS,
-# which the machine's load and the allocator made vary. Writing such an allocator takes `unsafe`,
+# memory bound of transfers is measured in allocated bytes, deterministic, rather than in RSS,
+# which the host's load and the allocator make vary. Writing such an allocator takes `unsafe`,
 # forbidden in the workspace; this one is 200 lines, MIT, without dependencies. Tests only
 # (`download_memory.rs`, `upload_memory.rs`).
 peak_alloc = "0.3"

@@ -1,7 +1,7 @@
 # Temporary worktrees of Claude Code's sub-agents, and local agent settings.
 /.claude/
 /target/
-# Shallow clones of the reference implementations (read-only, see RESEARCH.md).
+# Local clones of third-party sources, read for reference: never compiled, never committed.
 /refs/
 # Machine-specific instructions for coding agents (paths, accounts): never committed.
 /CLAUDE.local.md

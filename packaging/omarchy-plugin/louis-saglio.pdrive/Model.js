@@ -1,6 +1,6 @@
 .pragma library
 
-// The widget's logic, kept pure so that tests/model-harness.qml can check it without a window.
+// The widget's logic, kept pure so that tests/model-checks.js can check it without a window.
 // Everything that comes from pdrive is untrusted text: a file name in a problem can be anything
 // a file name can be. It is parsed strictly, bounded, and only ever shown in plain-text items.
 

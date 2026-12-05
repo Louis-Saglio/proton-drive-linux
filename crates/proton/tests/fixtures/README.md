@@ -2,8 +2,7 @@
 
 Copied as is (only the formatting changes: Rust constants → JSON) from the official repository
 `https://github.com/ProtonMail/proton-crypto-rs`, commit
-`3f28b875d94da5e27743d53bab5978fec6e59239` (the one `pdrive-proton` depends on), cloned into
-`refs/proton-crypto-rs`. MIT license, Copyright (c) 2025 Proton AG: full text in
+`3f28b875d94da5e27743d53bab5978fec6e59239` (the one `pdrive-proton` depends on). MIT license, Copyright (c) 2025 Proton AG: full text in
 `LICENSE-proton-crypto-rs`.
 
 | File | Source | Contents |
@@ -18,7 +17,7 @@ Used by the unit tests in `src/crypto.rs` and `src/account.rs` (`include_str!`).
 ## `dotnet-crypto/`: crypto layer of the official C# SDK
 
 Copied as is from `https://github.com/ProtonDriveApps/dotnet-crypto`, commit
-`fc2c10881e6fb44fc8a181c8db99cba73d06dfdb` (cloned into `refs/dotnet-crypto`), directory
+`fc2c10881e6fb44fc8a181c8db99cba73d06dfdb`, directory
 `tests/data/pgp/`. MIT license, Copyright (c) 2025 Proton AG: full text in
 `LICENSE-dotnet-crypto`. Relationships between files established by `tests/dotnet/Pgp/PgpSamples.cs`
 and verified by our tests (`src/crypto.rs`, module `dotnet_vectors`):

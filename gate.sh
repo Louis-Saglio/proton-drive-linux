@@ -9,7 +9,7 @@ step() { printf '\n== %s ==\n' "$*"; }
 step "Formatting (cargo fmt --check)"
 cargo fmt --all -- --check
 
-step "Conformity to the rust-developer skill (conformity.sh)"
+step "Conformity to the Rust conventions (conformity.sh)"
 ./conformity.sh
 
 # `--locked`: the committed Cargo.lock must match the manifests, otherwise a dependency could

@@ -8,11 +8,11 @@ should see, and what to do if you don't. The details of each command are in the
 pdrive is a third-party application, not supported by Proton.
 
 Sign-in (password and TOTP code), reading, upload, download, sync, the daemon, the systemd unit
-and the Omarchy bar plugin have been used on the author's account since 2 December 2026 (see the
-[appendix](#appendix-what-has-been-verified-on-a-real-account)). What has only run against the
+and the Omarchy bar plugin have been verified on a real account. What has only run against the
 fake Proton server of the tests: two-password accounts and Proton's human-verification challenge.
 If your account is in one of those cases, read
-[What may differ from the fake server](#what-may-differ-from-the-fake-server) first.
+[What may differ from the fake server](#what-may-differ-from-the-fake-server) first. The checks
+against a real account can be rerun by hand: see the [developer guide](DEVELOPER_GUIDE.md).
 
 ## Before you start
 
@@ -29,27 +29,12 @@ If your account is in one of those cases, read
 
 ### Build and install
 
-From a clone of the repository:
+Follow [Installation](USER_GUIDE.md#installation) in the user guide, up to `pdrive --version`,
+which should print `pdrive 0.1.0`. If `pdrive` is not found, `~/.cargo/bin` is not in your
+`PATH`: type `~/.cargo/bin/pdrive` instead, or add it to the `PATH`.
 
-```sh
-cargo install --path crates/pdrive --locked
-pdrive --version
-```
-
-`cargo install` compiles in optimized mode (like `cargo build --release`) and copies the binary to
-`~/.cargo/bin/pdrive`. You should see `pdrive 0.1.0`. If `pdrive` is not found, `~/.cargo/bin`
-is not in your `PATH`: type `~/.cargo/bin/pdrive` instead, or add it to the `PATH`.
-
-### What goes where
-
-| What | Where |
-| --- | --- |
-| The session (tokens) and the key passphrase | Your keyring (gnome-keyring), an item named `pdrive`. Never your password. |
-| The state database (what is synced, settings) | `~/.local/state/pdrive/state.db` |
-| The session lock | `~/.local/state/pdrive/session.lock` (empty file, harmless) |
-| The daemon socket | `$XDG_RUNTIME_DIR/pdrive/control.sock` (usually `/run/user/1000/pdrive/`) |
-| In the synced folder | `.pdrive/`: a marker (`root-id`) and downloads in progress (`tmp/`). Never uploaded. |
-| The daemon log | `journalctl --user -u pdrive` |
+Where pdrive keeps its data (keyring item, state database, socket, `.pdrive/` marker, log) is in
+[Where the data is](USER_GUIDE.md#where-the-data-is).
 
 ## Step 1 — Sign in (no risk)
 
@@ -84,8 +69,8 @@ If something else happens:
   [What may differ from the fake server](#what-may-differ-from-the-fake-server).
 - **`… no access to Drive (no drive scope) …`**: Proton did not grant Drive access to a
   third-party application. It is not your account that needs to change but pdrive (see
-  [What may differ from the fake server](#what-may-differ-from-the-fake-server)). This did not
-  happen on the author's account; open an issue.
+  [What may differ from the fake server](#what-may-differ-from-the-fake-server)). This has
+  not happened on the account used for verification; open an issue.
 - **`another pdrive process (the daemon?) is using the session`**: a daemon is already running.
   Stop it (`pdrive stop`) and start again.
 
@@ -189,18 +174,13 @@ history would be format bugs: open an issue and stop the test here.
 The daemon does the same thing continuously: a change made here goes to Proton within a few
 seconds, and a change made elsewhere arrives in about 30 seconds.
 
-Install the systemd unit (once):
+Install the systemd unit as described in [Installation](USER_GUIDE.md#installation) (once), then:
 
 ```sh
-mkdir -p ~/.config/systemd/user
-cp packaging/pdrive.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable pdrive.service
 pdrive start
 ```
 
-`enable` makes it start every time you log in to your session. `pdrive start` should print
-`Starting pdrive...` then `Done!`. Then:
+`pdrive start` should print `Starting pdrive...` then `Done!`. Then:
 
 ```sh
 pdrive status
@@ -214,18 +194,8 @@ Create a file in `~/ProtonDriveTest/trial` (for example `echo hello > from-daemo
 the file is in the web app. In the other direction, upload `from-web-2.txt` into `trial/` in the
 web application: it appears locally in about 30 seconds.
 
-The other possible states:
-
-- `Offline` (with the reason below it): Proton is not responding, or there is no network. The
-  daemon retries on its own, with longer and longer intervals (up to 5 minutes), and resumes as
-  soon as it gets an answer.
-- `Error: Proton Drive: …`: Proton refuses (human verification 9001, access denied). Same
-  backoff. Read the log, and note the message.
-- `Needs attention: …`: it needs you. For example `Not signed in` (run `pdrive login`), a locked
-  keyring (unlock it), or the local folder not found.
-- `Waiting: N deletions need confirmation (pdrive resume --allow-deletions)`: many deletions at
-  once (more than 50, or more than 10% of the files); nothing has been deleted. Check that this
-  is intended before confirming.
+The other states (`Offline`, `Error`, `Needs attention`, `Waiting`) and what to do about each are
+in the [user guide](USER_GUIDE.md#commands). If one shows up, read the log and note the message.
 
 While the daemon is running, `pdrive whoami`, `ls`, `get` and `login` are refused (the daemon
 holds the session): run `pdrive stop` first.
@@ -234,20 +204,9 @@ To suspend and resume: `pdrive pause`, `pdrive resume`.
 
 ### The Omarchy bar
 
-The plugin shows pdrive's state in your bar: one icon per state, a tooltip, and on click a panel
-(files in progress, problems, Pause/Resume, Start, Open folder, Proton Drive). It reads
-`pdrive status --json --follow`. Installation (details in
-[`packaging/omarchy-plugin/README.md`](../packaging/omarchy-plugin/README.md)):
-
-```sh
-ln -s "$PWD/packaging/omarchy-plugin/louis-saglio.pdrive" ~/.config/omarchy/plugins/louis-saglio.pdrive
-omarchy-shell shell rescanPlugins
-omarchy plugin enable louis-saglio.pdrive
-omarchy bar move louis-saglio.pdrive --section right
-```
-
-If the icon says "pdrive not found (...)", set the plugin's `binary` to `~/.cargo/bin/pdrive`.
-The plugin is in use on the author's machine. What to look at:
+Install the plugin as described in
+[`packaging/omarchy-plugin/README.md`](../packaging/omarchy-plugin/README.md); the user guide
+[describes what it shows](USER_GUIDE.md#the-omarchy-bar). What to look at:
 
 - the seven icons exist and can be told apart (up to date, syncing, paused, offline,
   attention, error, stopped): `pdrive pause` then `pdrive resume`, `pdrive stop` then
@@ -304,11 +263,9 @@ needed: you can move them to the trash (what is in the test folder stays in Prot
   copy is in the Nautilus trash; modified on both sides, the other version is in the conflicted
   copy; an earlier version is in the web app's version history. As a last resort: your
   backup.
-- **`pdrive reset`**: pdrive forgets what it believed was synced and re-merges both sides,
-  without deleting anything (two different contents produce a conflicted copy). It is the way out
-  of `Needs attention` when the local folder was emptied or replaced, of a deletion confirmation
-  that you refuse, or of an unreadable state database (it is then moved aside, never deleted). It
-  works with the daemon stopped as well as running.
+- **`pdrive reset`**: the way out of a guard, of a deletion confirmation that you refuse or of an
+  unreadable state database, without deleting anything; see
+  [Common problems](USER_GUIDE.md#common-problems).
 - **Go back to the test setup**: `pdrive stop`, `mv ~/.local/state/pdrive ~/.local/state/pdrive-all`,
   `mv ~/.local/state/pdrive-trial ~/.local/state/pdrive`, `pdrive start`.
 - **Report a problem**: the daemon's log says everything it does, without any secret:
@@ -334,34 +291,8 @@ open an issue:
   password` on a typo is worth reporting.
 - **A human verification at sign-in**: pdrive handles the challenge as the tests' fake server
   presents it (the address to open, then Enter), but Proton has never asked for it on the
-  author's account. pdrive does not open an anonymous session before signing in (`POST
+  real account used so far. pdrive does not open an anonymous session before signing in (`POST
   auth/v4/sessions`, which the Windows client and the web app do); if Proton asks for human
   verification at every login, this is the lead to follow.
 - **A two-password account**: the `Second password (mailbox password):` prompt has only run
   against the fake server.
-
-## Appendix: what has been verified on a real account
-
-The author's account. Everything below ran with an imported session, never by a new
-sign-in; the sign-in itself was then used by hand. No file name, identifier or token is recorded
-here.
-
-| Date | Ticket | Verified | Result |
-| --- | --- | --- | --- |
-| 2026-11-28 | 001 | `core/v4/users` with the imported session; first refresh under the identity `external-drive-pdrive@0.1.0-alpha` | Accepted; the session was rewritten immediately (rotating tokens), the request replayed successfully. |
-| 2026-11-28 | 002 | Unlocking the key chain with the imported key passphrase | All active keys unlocked (1 user key, 5 address keys across 5 addresses), signing key present. |
-| 2026-11-28 | 004 | End-to-end read-only: identity, keys, bootstrap of "My files", listing of the root | 5 nodes (5 active files), 0 decryption errors, all signatures valid. 9 requests, 0.6 s. |
-| 2026-11-28 | 005 | First writes: creation of `proton-drive-linux-tests/` at the root, then inside it creation, renaming, moving, trashing and restoring of folders | Everything accepted on the first try, each step re-read; 19 s. |
-| 2026-11-28 | 009 | Upload and download of files from 0 B to 20 MiB, new revision, concurrent upload refused, interrupted uploads cleaned up; then `pdrive mkdir`, `put`, `get`, `put --replace`, `ls`, `rm` | Everything succeeded on the first try: each file re-read identical (signed manifest, size and SHA-1 verified). Upload 2 to 4 MiB/s, download 4 to 9 MiB/s. |
-| 2026-11-28 | 016 | `pdrive sync --once` in both directions: uploads, downloads, modifications on each side, conflict, renames, moves, deletions to each trash, restoration from the Proton trash | Everything succeeded on the first try; each change made elsewhere seen at the very next sync. A sync with no changes costs 11 requests. |
-| 2026-12-01 | 023 | The daemon (production delays): upload at startup, idle, editing, renaming with moving and deleting a folder, stop by `SIGTERM` during uploads, changes made while stopped, restart; `status` and `filestatus` at each step | Everything succeeded on the first try, 158 requests (budget of 200). At idle, one request per polling, 1.9 per minute. A change made here goes out in 4 to 9 s; what changed while stopped is caught up 9 to 10 s after the restart. (The brief `Syncing` seen after a download has been fixed since ticket 026.) |
-
-Each test worked in a timestamped subfolder of `proton-drive-linux-tests/`, put back in the trash
-at the end. Outside this folder, no file content was downloaded or decrypted: only names and
-metadata were read.
-
-One of the author's files at the root has no extended attributes (size, date and SHA-1 not declared),
-probably uploaded by an old Proton client. `pdrive ls --long /` shows it with a size of `?`; the
-sync never assumes that its content is known.
-
-These tests can be rerun by hand, outside the green gate: see the [developer guide](DEVELOPER_GUIDE.md#tests-on-a-real-account).

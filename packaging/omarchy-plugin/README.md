@@ -1,15 +1,13 @@
 # pdrive plugin for the Omarchy bar
 
-`louis-saglio.pdrive/` shows the state of `pdrive` in the Omarchy bar (Quickshell): one icon
-per state (up to date, syncing, paused, offline, attention, error, stopped), the state in a
-tooltip, and on click a panel with the details (files in progress, problems) and the actions
-Pause/Resume, Start, Open the folder, Open Proton Drive in the browser. It reads
+`louis-saglio.pdrive/` shows the state of `pdrive` in the Omarchy bar (Quickshell). What it shows
+and offers is described in the [user guide](../../docs/USER_GUIDE.md#the-omarchy-bar). It reads
 `pdrive status --json --follow`. pdrive is a third-party application, not supported by Proton.
 
 ## Installation
 
-1. Install `pdrive`: `cargo install --path crates/pdrive` (into `~/.cargo/bin`, which must be
-   in the session's `PATH`; otherwise, set the path, see below).
+1. Install `pdrive` as the [user guide](../../docs/USER_GUIDE.md#installation) describes, with
+   `~/.cargo/bin` in the session's `PATH` (otherwise, set the path, see below).
 2. Link the plugin (from the repository root):
 
    ```sh
@@ -29,7 +27,7 @@ or one starting with `~/` is accepted, for example `~/.cargo/bin/pdrive`.
 
 ## Tests
 
-`cargo test -p pdrive --test omarchy_plugin` (in `./gate.sh`): manifest, translations, plain text
-everywhere. With `-- --ignored`, the plugin is also loaded off-screen by Quickshell against a fake
-pdrive (`tests/harness.qml`); that needs `qs` and `/usr/share/omarchy/shell`, shipped by Omarchy,
-and `./gate.sh` runs it where they are installed.
+`cargo test -p pdrive --test omarchy_plugin` checks the manifest, the translations and that every
+text is plain text. With `-- --ignored`, the plugin is also loaded off-screen by Quickshell
+against a fake pdrive (`tests/harness.qml`); that needs `qs` and `/usr/share/omarchy/shell`,
+shipped by Omarchy.

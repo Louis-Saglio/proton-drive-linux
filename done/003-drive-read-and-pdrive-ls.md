@@ -171,3 +171,7 @@ Known limitations:
 
 ARCHITECTURE.md updated (§ 2, § 4.1, § 4.5, § 11); tickets 004, 005 and 006 completed with an
 "Inherited from ticket 003" section.
+
+Measured detail of the build-profile change, kept from ARCHITECTURE.md § 2 when it was folded into
+the developer guide: the slow case was a listing of 130 nodes (S2K unlocking of each node key),
+28 s unoptimized, 0.5 s with the dependencies at `opt-level = 2`.
