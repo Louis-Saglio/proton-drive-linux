@@ -3,7 +3,6 @@ name = "fake-proton"
 description = "In-memory fake Proton server, for tests only."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

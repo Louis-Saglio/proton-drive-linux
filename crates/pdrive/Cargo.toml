@@ -3,7 +3,6 @@ name = "pdrive"
 description = "Proton Drive sync client for Linux: daemon and CLI."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

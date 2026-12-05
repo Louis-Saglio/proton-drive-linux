@@ -32,7 +32,7 @@ pdrive is a third-party application, not supported by Proton.
 
 ## Installation
 
-To build, you need Rust (stable, 1.96 or newer), a C compiler, `pkg-config` and the D-Bus
+To build, you need Rust (stable), a C compiler, `pkg-config` and the D-Bus
 development files (`libdbus-1-dev` on Debian and Ubuntu, part of `dbus` on Arch). At runtime:
 gnome-keyring (or another Secret Service) and systemd.
 

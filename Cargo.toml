@@ -13,8 +13,6 @@ exclude = ["refs"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# Floor set by the protocol's dependencies (proton-sdk / proton-drive-rs: 1.96).
-rust-version = "1.96"
 publish = false
 license = "MIT"
 repository = "https://github.com/Louis-Saglio/proton-drive-linux"

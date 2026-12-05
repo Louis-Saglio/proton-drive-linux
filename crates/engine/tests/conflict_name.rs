@@ -231,7 +231,7 @@ fn the_names_it_gives_are_recognized_as_conflict_copies_and_only_those() {
         }
     }
     let spaced = ConflictLabel {
-        device: DeviceName::new("Sam's laptop".to_owned()).unwrap(),
+        device: DeviceName::new("alice's laptop".to_owned()).unwrap(),
         ..label()
     };
     let made =
