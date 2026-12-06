@@ -11,19 +11,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
 use common::{CLIENT_UID, alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::{
     ContentFormat, ContentOptions, DriveBuilder, FakeDraft, FakeDrive, FakeProton, FakeRevision,
-    Fault, KeyMaterial, RecordedRequest, SignatureCheck, forged_content_key_packet, inspect_file,
-    realistic_id,
+    Fault, KeyMaterial, RecordedRequest, SignatureCheck, content_key_packet_for,
+    forged_content_key_packet, inspect_file, realistic_id,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::api::NetworkPolicy;
 use pdrive_proton::drive::{
-    AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
-    DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, RevisionState,
-    Sha1Digest, SignatureFault, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadBlockError, UploadError,
-    UploadRevisionError, UploadRevisionSeenError, UploadedRevision, list_folder, open_my_files,
+    AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck,
+    DownloadError, DownloadSeenError, DraftCleanup, DriveClient, ListedNode, ModificationTime,
+    MyFiles, NewName, RemoteNode, RevisionState, Sha1Digest, SignatureFault, UPLOAD_BLOCK_SIZE,
+    UnlockedFolder, UploadBlockError, UploadError, UploadRevisionError, UploadRevisionSeenError,
+    UploadedRevision, list_folder, open_my_files,
 };
 use pdrive_proton::ids::{LinkId, RevisionId};
 use pdrive_proton::sandbox::{PrecheckNodeRefusal, Sandbox};
@@ -114,6 +116,25 @@ fn is_revision_deletion(request: &RecordedRequest) -> bool {
 
 fn is_storage_upload(request: &RecordedRequest) -> bool {
     request.method == "POST" && request.path == "storage/uploads"
+}
+
+/// `POST drive/v2/volumes/{id}/links`: a batch read despite its method.
+fn is_links_batch(request: &RecordedRequest) -> bool {
+    request.method == "POST"
+        && matches!(
+            request.path.split('/').collect::<Vec<_>>().as_slice(),
+            ["drive", "v2", "volumes", _, "links"]
+        )
+}
+
+/// Requests that change something on the account.
+fn writes(opened: &Opened) -> usize {
+    opened
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request.method != "GET" && !is_links_batch(request))
+        .count()
 }
 
 fn is_commit(request: &RecordedRequest) -> bool {
@@ -301,7 +322,7 @@ fn a_new_revision_replaces_the_content_and_reads_back_identical() {
     assert_eq!(opened.count(is_revision_deletion), 0);
 }
 
-/// Issue #1: a new revision reuses the file's session key, which the server could have chosen —
+/// A new revision reuses the file's session key, which the server could have chosen —
 /// a `ContentKeyPacket` needs nothing but the file's public key — and then read everything
 /// uploaded with it. Only a packet whose signature verifies under the file's own key is used;
 /// otherwise nothing is sent, not even a draft. Each case: the server's packet with the
@@ -347,22 +368,12 @@ fn a_content_key_the_file_never_signed_gets_no_revision() {
             }
         })
         .unwrap();
-    let writes_before = opened
-        .fake
-        .requests()
-        .iter()
-        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
-        .count();
+    let writes_before = writes(&opened);
 
     for (link_id, expected) in [
         (&kept, SignatureFault::Invalid),
         (&unsigned, SignatureFault::Missing),
-        (
-            &borrowed,
-            SignatureFault::UnknownSigner {
-                claimed: Some("alice@proton.test".to_owned()),
-            },
-        ),
+        (&borrowed, SignatureFault::NotByNodeKey),
     ] {
         let node = opened.node(link_id);
         match opened.upload_revision(&node, b"secret") {
@@ -372,15 +383,116 @@ fn a_content_key_the_file_never_signed_gets_no_revision() {
             other => panic!("{link_id}: {other:?}"),
         }
     }
-    let writes_after = opened
-        .fake
-        .requests()
-        .iter()
-        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
-        .count();
-    assert_eq!(writes_after, writes_before);
+    assert_eq!(writes(&opened), writes_before);
     assert_eq!(opened.count(is_new_revision), 0);
     assert_eq!(opened.count(is_storage_upload), 0);
+}
+
+/// A manifest is signed by the address key, carries no context, and for a one-block file
+/// without thumbnails is 32 bytes the server holds: exactly an AES-256 session key. Served as
+/// another file's content key with its `ManifestSignature` as `ContentKeyPacketSignature`, it
+/// must not pass: only the file's own key vouches for a content key. Nothing is sent, and the
+/// file is not downloaded either.
+#[test]
+fn a_manifest_and_its_signature_moved_onto_a_content_key_are_refused() {
+    let mut files = Vec::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            for name in ["donor", "target"] {
+                files.push(
+                    builder
+                        .file_with_content(&root, name, FIRST, &ContentOptions::current())
+                        .unwrap(),
+                );
+            }
+        },
+        fast_policy(),
+    );
+    let (donor, target) = (files[0].clone(), files[1].clone());
+    let donor_revision = opened.file_on_server(&donor).active_revision.unwrap();
+    let manifest: Vec<u8> = donor_revision
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            base64::engine::general_purpose::STANDARD
+                .decode(&block.hash)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(manifest.len(), 32, "a one-block file without thumbnails");
+    let manifest_signature = donor_revision.manifest_signature.unwrap();
+    opened
+        .fake
+        .change_drive(|drive| {
+            let link = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == target)
+                .unwrap();
+            let packet = content_key_packet_for(&link.node_key, &manifest).unwrap();
+            let file = link.file.as_mut().unwrap();
+            file.content_key_packet = packet;
+            file.content_key_packet_signature = manifest_signature;
+        })
+        .unwrap();
+    let writes_before = writes(&opened);
+
+    let node = opened.node(&target);
+    match opened.upload_revision(&node, b"secret") {
+        Err(UploadRevisionError::Seen(UploadRevisionSeenError::ContentKeySignature(fault))) => {
+            assert_eq!(fault, SignatureFault::NotByNodeKey);
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut written = Vec::new();
+    match opened.drive().download(&node, opened.root(), &mut written) {
+        Err(DownloadError::Seen(DownloadSeenError::ContentKeySignature(fault))) => {
+            assert_eq!(fault, SignatureFault::NotByNodeKey);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(written.is_empty());
+    assert_eq!(writes(&opened), writes_before);
+    assert_eq!(opened.count(is_new_revision), 0);
+    assert_eq!(opened.count(is_storage_upload), 0);
+}
+
+/// The copy of the content key `…/verification` serves is what the blocks are checked against
+/// before they are sent: one that does not open to the key the file's own key vouched for stops
+/// the upload before any block, and the draft is deleted.
+#[test]
+fn a_verification_copy_of_another_content_key_stops_the_upload() {
+    let (opened, file) = with_file(FIRST, ContentFormat::SeipdV2, fast_policy());
+    let node_key = opened
+        .fake
+        .drive()
+        .unwrap()
+        .links
+        .into_iter()
+        .find(|link| link.link_id == file)
+        .unwrap()
+        .node_key;
+    opened
+        .fake
+        .serve_verification_content_key_packet(forged_content_key_packet(&node_key).unwrap());
+    let before = opened.node(&file).revision;
+
+    let error = opened
+        .upload_revision(&opened.node(&file), b"secret")
+        .unwrap_err();
+
+    match &error {
+        UploadRevisionError::Seen(UploadRevisionSeenError::Aborted { cause, draft, .. }) => {
+            assert!(matches!(**cause, AbortCause::ContentKeyMismatch), "{cause}");
+            assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.count(is_storage_upload), 0);
+    assert_eq!(opened.count(is_commit), 0);
+    assert!(opened.file_on_server(&file).draft.is_none());
+    assert_eq!(opened.node(&file).revision, before);
 }
 
 /// The community client's bug B249: an upload planned on a stale view became the current

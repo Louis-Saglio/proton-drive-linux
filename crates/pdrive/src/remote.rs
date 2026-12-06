@@ -24,7 +24,9 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use pdrive_engine::guards::RemoteRootObservation;
-use pdrive_engine::remote_decision::{DelaySeconds, Placement, ReadNode, RemoteEvent};
+use pdrive_engine::remote_decision::{
+    Authenticity, DelaySeconds, Placement, ReadNode, RemoteEvent,
+};
 use pdrive_engine::{FileSize, LinkId, ModificationTime, NodeName, RevisionId, Sha1Digest};
 
 use crate::state::EventCursor;
@@ -284,6 +286,11 @@ pub trait RemoteDrive {
 
     /// The synced folder itself, read by ID now: for the root guard.
     fn observe_root(&mut self) -> Result<RemoteRootObservation, ObserveRootError>;
+
+    /// Whether the key chain from the account's own keys down to the synced folder holds, and
+    /// the folder can be written in: a break above the folder (the share, an ancestor) is in no
+    /// node of the mirror, and would otherwise be said only when a write is refused.
+    fn root_authenticity(&self) -> Authenticity;
 
     /// The latest event of the volume: the cursor to keep **before** anything is listed.
     fn latest_event(&mut self) -> Result<EventCursor, LatestEventError>;

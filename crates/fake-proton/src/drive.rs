@@ -20,7 +20,9 @@ use proton_rpgp::{
 };
 use sha2::Digest as _;
 
-use crate::keys::{GenerateKeyError, KeyMaterial, LockError, generate_key, lock, random_token};
+use crate::keys::{
+    GenerateKeyError, KeyMaterial, LockError, generate_key, lock, random_passphrase,
+};
 
 /// The user ID of node and share keys as both SDKs make them: `Drive key <no-reply@proton.me>`
 /// (`CS/Cryptography/CryptoGenerator.cs:23-26`).
@@ -353,6 +355,8 @@ pub struct DriveBuilder {
     stranger: PrivateKey,
     share_key: PrivateKey,
     share_passphrase: String,
+    /// The passphrase and signature of the next node, if a test transplants them.
+    next_passphrase: Option<Transplant>,
     secrets: HashMap<String, NodeSecrets>,
     drive: FakeDrive,
     serial: u64,
@@ -947,18 +951,41 @@ impl DriveBuilder {
         address_id: &str,
         email: &str,
     ) -> Result<Self, NewDriveBuilderError> {
+        Self::with_share_passphrase(address_key, address_id, email, None)
+    }
+
+    /// [`DriveBuilder::new`], with a share key the server made: locked with the transplant's
+    /// plaintext, served with its signature.
+    pub fn with_transplanted_share(
+        address_key: &KeyMaterial,
+        address_id: &str,
+        email: &str,
+        transplant: &Transplant,
+    ) -> Result<Self, NewDriveBuilderError> {
+        Self::with_share_passphrase(address_key, address_id, email, Some(transplant))
+    }
+
+    fn with_share_passphrase(
+        address_key: &KeyMaterial,
+        address_id: &str,
+        email: &str,
+        transplant: Option<&Transplant>,
+    ) -> Result<Self, NewDriveBuilderError> {
         let address_key = address_key.0.clone();
         let stranger = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL)
             .map_err(NewDriveBuilderError::StrangerKey)?;
         let share_key = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL)
             .map_err(NewDriveBuilderError::ShareKey)?;
-        let share_passphrase = random_token();
-        let (passphrase, passphrase_signature) = encrypt_with_detached_signature(
+        let share_passphrase =
+            transplant.map_or_else(random_passphrase, |transplant| transplant.plaintext.clone());
+        let (passphrase, signed) = encrypt_with_detached_signature(
             share_passphrase.as_bytes(),
             &address_key,
             &address_key,
         )
         .map_err(NewDriveBuilderError::SharePassphrase)?;
+        let passphrase_signature =
+            transplant.map_or(signed, |transplant| transplant.signature.clone());
         let share = FakeShare {
             share_id: realistic_id("fake-share-1"),
             address_id: address_id.to_owned(),
@@ -974,6 +1001,7 @@ impl DriveBuilder {
             stranger,
             share_key,
             share_passphrase,
+            next_passphrase: None,
             secrets: HashMap::new(),
             drive: FakeDrive {
                 volume_id: realistic_id("fake-volume-1"),
@@ -1007,6 +1035,14 @@ impl DriveBuilder {
     }
 }
 
+/// A secret the server chose, served with a valid signature it took from other data the
+/// account signed: Proton signatures carry no context.
+#[derive(Clone)]
+pub struct Transplant {
+    pub plaintext: String,
+    pub signature: String,
+}
+
 /// Who signs a passphrase a test forges.
 pub enum Forgery<'a> {
     /// A key of the server's own.
@@ -1024,9 +1060,79 @@ pub enum ForgeError {
     Signature(#[source] Box<proton_rpgp::Error>),
     #[error("an armored signature is not UTF-8")]
     NotUtf8(#[source] FromUtf8Error),
+    #[error("cannot encrypt the forged part")]
+    Encryption(#[source] EncryptSignedError),
 }
 
 impl DriveBuilder {
+    /// The next node made gets a key the server made, locked with the transplant's plaintext
+    /// and served with its signature.
+    pub fn transplant_next_passphrase(&mut self, transplant: Transplant) {
+        self.next_passphrase = Some(transplant);
+    }
+
+    /// Folder `link_id`'s hash key replaced by `plaintext`, signed by `signer` (`None`: the
+    /// folder's own key).
+    pub fn forge_hash_key(
+        &mut self,
+        link_id: &str,
+        plaintext: &[u8],
+        signer: Option<&KeyMaterial>,
+    ) -> Result<(), ForgeError> {
+        let key = self
+            .secrets
+            .get(link_id)
+            .map(|secrets| secrets.key.clone())
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        let signer = signer.map_or(&key, |signer| &signer.0);
+        let armored = encrypt_signed(plaintext, &key, signer, Compression::Plain)
+            .map_err(ForgeError::Encryption)?;
+        let folder = self
+            .drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == link_id)
+            .and_then(|link| link.folder.as_mut())
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        folder.node_hash_key = armored;
+        Ok(())
+    }
+
+    /// Node `link_id`'s name replaced by `plaintext`, signed by `signer`, under a session key
+    /// the server chose.
+    pub fn forge_name(
+        &mut self,
+        link_id: &str,
+        plaintext: &[u8],
+        signer: &KeyMaterial,
+    ) -> Result<(), ForgeError> {
+        let link = self
+            .drive
+            .links
+            .iter()
+            .find(|link| link.link_id == link_id)
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        let parent_key = match &link.parent_link_id {
+            None => self.share_key.clone(),
+            Some(parent) => self
+                .secrets
+                .get(parent)
+                .map(|secrets| secrets.key.clone())
+                .ok_or_else(|| ForgeError::UnknownNode(parent.clone()))?,
+        };
+        let armored = encrypt_signed(plaintext, &parent_key, &signer.0, Compression::Plain)
+            .map_err(ForgeError::Encryption)?;
+        if let Some(link) = self
+            .drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == link_id)
+        {
+            link.name = armored;
+        }
+        Ok(())
+    }
+
     fn forged_signature(&self, passphrase: &str, by: &Forgery<'_>) -> Result<String, ForgeError> {
         let signer = match by {
             Forgery::Unsigned => return Ok(String::new()),
@@ -1074,6 +1180,25 @@ pub enum ForgeContentKeyError {
     NodeKey(#[source] Box<proton_rpgp::Error>),
     #[error("cannot encrypt the session key")]
     KeyPackets(#[source] Box<proton_rpgp::Error>),
+}
+
+/// A `ContentKeyPacket` of `session_key` (AES-256) for the file whose armored, locked
+/// `NodeKey` is `node_key`: what a server that knows the bytes it wants as a content key serves.
+pub fn content_key_packet_for(
+    node_key: &str,
+    session_key: &[u8],
+) -> Result<String, ForgeContentKeyError> {
+    let locked = proton_rpgp::LockedPrivateKey::import_single_enforce(
+        node_key.as_bytes(),
+        DataEncoding::Armored,
+    )
+    .map_err(|error| ForgeContentKeyError::NodeKey(Box::new(error)))?;
+    let session_key = SessionKey::new(session_key, SymmetricKeyAlgorithm::AES256);
+    let key_packets = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(locked.as_public_key())
+        .encrypt_session_key(&session_key)
+        .map_err(|error| ForgeContentKeyError::KeyPackets(Box::new(error)))?;
+    Ok(BASE64.encode(key_packets))
 }
 
 /// A `ContentKeyPacket` a server can make with nothing but the file's public key (read from its
@@ -1537,18 +1662,22 @@ impl DriveBuilder {
         self.serial += 1;
         let link_id = realistic_id(&format!("fake-link-{}", self.serial));
         let node_key = generate_key(DRIVE_KEY_NAME, DRIVE_KEY_EMAIL).map_err(NodeError::NodeKey)?;
-        let node_passphrase = random_token();
+        let transplant = self.next_passphrase.take();
+        let node_passphrase = transplant
+            .as_ref()
+            .map_or_else(random_passphrase, |transplant| transplant.plaintext.clone());
         let passphrase_recipient = if damage == Damage::UndecryptableNodeKey {
             &self.stranger
         } else {
             &parent_key
         };
-        let (passphrase, passphrase_signature) = encrypt_with_detached_signature(
+        let (passphrase, signed) = encrypt_with_detached_signature(
             node_passphrase.as_bytes(),
             passphrase_recipient,
             &self.address_key,
         )
         .map_err(NodeError::Passphrase)?;
+        let passphrase_signature = transplant.map_or(signed, |transplant| transplant.signature);
         let name_recipient = if damage == Damage::UndecryptableName {
             &self.stranger
         } else {
@@ -1578,7 +1707,7 @@ impl DriveBuilder {
         let (folder, file, hash_key) = match file {
             None => {
                 // The JS SDK's format: 32 random bytes as base64; any opaque bytes do.
-                let hash_key = random_token().into_bytes();
+                let hash_key = random_passphrase().into_bytes();
                 // [O] the real root of "My files" has no extended attributes.
                 let xattr = if parent.is_none() {
                     None

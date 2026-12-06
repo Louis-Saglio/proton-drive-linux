@@ -1456,14 +1456,8 @@ impl DriveClient<'_> {
         // key signed this one, the server may know the key the new content would be encrypted
         // under. The JS SDK reuses it without that check (docs/protocol/06-upload-download.md §
         // New revision of an existing file).
-        if let Some(fault) = content_key_fault(
-            &content_key,
-            current.file.as_ref(),
-            present(current.link.signature_email.clone()).as_deref(),
-            &file_key,
-            self.account,
-            now,
-        ) {
+        if let Some(fault) = content_key_fault(&content_key, current.file.as_ref(), &file_key, now)
+        {
             return Err(UploadRevisionSeenError::ContentKeySignature(fault));
         }
 

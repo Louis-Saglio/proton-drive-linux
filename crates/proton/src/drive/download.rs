@@ -441,7 +441,6 @@ impl DriveClient<'_> {
             .server_time()
             .ok_or(DownloadSeenError::NoServerTime)?;
         let raw_file = current.file.clone();
-        let link_signer = present(current.link.signature_email.clone());
         let (listed, file_key) =
             decode_node_keeping_file_key(current.clone(), parent.as_parent(), self.account, now)
                 .map_err(DownloadSeenError::Link)?;
@@ -466,14 +465,7 @@ impl DriveClient<'_> {
             .map_err(|_| DownloadSeenError::ContentKeyNotBase64)?;
         let session_key: SessionKey =
             decrypt_content_key(&key_packet, &file_key).map_err(DownloadSeenError::ContentKey)?;
-        if let Some(fault) = content_key_fault(
-            &session_key,
-            raw_file.as_ref(),
-            link_signer.as_deref(),
-            &file_key,
-            self.account,
-            now,
-        ) {
+        if let Some(fault) = content_key_fault(&session_key, raw_file.as_ref(), &file_key, now) {
             return Err(DownloadSeenError::ContentKeySignature(fault));
         }
 

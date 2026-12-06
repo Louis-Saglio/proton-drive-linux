@@ -154,6 +154,35 @@ pub enum VerificationResult {
     NotSigned,
     /// Signed, but by none of the keys given.
     NoKey,
+    /// Signed by one of the keys given, over data of a shape no Proton client writes there.
+    /// Proton signatures carry no context, and the server holds data in clear that the same keys
+    /// signed elsewhere (Drive manifests, other Proton applications' signed parts): such a
+    /// signature may have been moved here, and proves nothing about this secret.
+    UnexpectedContent,
+}
+
+/// Whether `plaintext` has the shape of a passphrase the Proton clients generate (P1 of
+/// docs/protocol/03-cryptography.md): 32 bytes in standard base64 with padding, 44 characters.
+/// Checked before a passphrase's signature counts, so that a signature over other data the
+/// account signed cannot vouch for a key the server made.
+pub(crate) fn is_generated_passphrase(plaintext: &[u8]) -> bool {
+    plaintext.len() == 44
+        && STANDARD
+            .decode(plaintext)
+            .is_ok_and(|bytes| Zeroizing::new(bytes).len() == 32)
+}
+
+/// A verification of a secret whose generated shape `shape` tells: a valid signature over a
+/// `plaintext` of any other shape is [`VerificationResult::UnexpectedContent`].
+pub(crate) fn of_generated_secret(
+    verification: VerificationResult,
+    plaintext: &[u8],
+    shape: fn(&[u8]) -> bool,
+) -> VerificationResult {
+    match verification {
+        VerificationResult::Valid if !shape(plaintext) => VerificationResult::UnexpectedContent,
+        other => other,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -344,7 +373,8 @@ pub enum UnlockWithEncryptedPassphraseError {
 /// Unlocks a share or node key whose passphrase is a message encrypted to `decryption_keys` (the
 /// parent's key) with a detached signature (sequence S-KEY, docs/protocol/04-nodes-and-keys.md §
 /// S-KEY: unlocking a share or node key). The result of the signature check comes with the key; it
-/// never prevents the unlocking.
+/// never prevents the unlocking. A passphrase not of the generated shape makes a valid signature
+/// [`VerificationResult::UnexpectedContent`].
 pub(crate) fn unlock_with_encrypted_passphrase(
     key: &LockedPrivateKey,
     passphrase: &ArmoredMessage,
@@ -359,13 +389,23 @@ pub(crate) fn unlock_with_encrypted_passphrase(
         return Err(UnlockWithEncryptedPassphraseError::PassphraseNotText);
     }
     let verification = match signature {
-        Some(signature) => verify_detached(plaintext.expose(), signature, verification_keys, now),
+        Some(signature) => of_generated_secret(
+            verify_detached(plaintext.expose(), signature, verification_keys, now),
+            plaintext.expose(),
+            is_generated_passphrase,
+        ),
         None => VerificationResult::NotSigned,
     };
     let unlocked = key
         .unlock(plaintext.expose())
         .map_err(UnlockWithEncryptedPassphraseError::Key)?;
     Ok((unlocked, verification))
+}
+
+/// Whether a decrypted hash key has a shape the SDKs generate: a P1 passphrase (JS) or 32 raw
+/// bytes (C#, `CryptoGenerator.cs:28-31`).
+pub(crate) fn is_generated_hash_key(plaintext: &[u8]) -> bool {
+    plaintext.len() == 32 || is_generated_passphrase(plaintext)
 }
 
 /// The key of a folder's `NameHash`es: opaque bytes, used as they decrypt (the JS SDK makes 44
@@ -1024,6 +1064,33 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn only_the_shapes_the_clients_generate_count_as_passphrases_and_hash_keys() {
+        let passphrase = STANDARD.encode([7_u8; 32]);
+        assert!(is_generated_passphrase(passphrase.as_bytes()));
+        assert!(is_generated_hash_key(passphrase.as_bytes()));
+        assert!(is_generated_hash_key(&[7; 32]));
+        for other in [
+            b"BEGIN:VCALENDAR".as_slice(),
+            &[7; 32],
+            STANDARD.encode([7_u8; 31]).as_bytes(),
+            STANDARD.encode([7_u8; 33]).as_bytes(),
+            &[b'='; 44],
+        ] {
+            assert!(!is_generated_passphrase(other), "{other:?}");
+        }
+        assert!(!is_generated_hash_key(&[7; 33]));
+        assert!(!is_generated_hash_key(b"short"));
+        assert_eq!(
+            of_generated_secret(VerificationResult::Valid, b"x", is_generated_passphrase),
+            VerificationResult::UnexpectedContent
+        );
+        assert_eq!(
+            of_generated_secret(VerificationResult::NoKey, b"x", is_generated_passphrase),
+            VerificationResult::NoKey
+        );
+    }
 
     /// The modulus of go-srp's and proton-srp's tests (`srp_round_trip.rs`), really signed by
     /// Proton's modulus key.

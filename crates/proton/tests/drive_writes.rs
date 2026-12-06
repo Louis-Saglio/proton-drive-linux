@@ -132,8 +132,13 @@ impl Opened {
             .into_iter()
             .skip(since)
             .filter(|request| {
-                !(request.method == "GET"
-                    || (request.method == "POST" && request.path.ends_with("/links")))
+                // `POST drive/v2/volumes/{id}/links` is a batch read despite its method.
+                let is_links_batch = request.method == "POST"
+                    && matches!(
+                        request.path.split('/').collect::<Vec<_>>().as_slice(),
+                        ["drive", "v2", "volumes", _, "links"]
+                    );
+                !(request.method == "GET" || is_links_batch)
             })
             .collect()
     }
@@ -146,8 +151,8 @@ fn readable_and_signed(node: &RemoteNode) {
     assert_eq!(node.signatures.name, Some(VerificationResult::Valid));
 }
 
-/// Signatures and `NameHash` as an official client checks them. (The fake's own trees use
-/// another passphrase format; what pdrive creates is checked for the SDKs' format separately.)
+/// Signatures and `NameHash` as an official client checks them. (The passphrase format of what
+/// pdrive creates is checked separately: `sdk_format`.)
 fn well_formed(inspected: &InspectedNode, expected_name: &str) {
     assert_eq!(inspected.name, expected_name);
     assert_eq!(
@@ -202,7 +207,7 @@ fn by_stranger(node: Option<&LinkId>, part: ChainPart) -> BrokenLink {
     }
 }
 
-/// Issue #2: a share key the server made itself, its passphrase signed by a key of its own.
+/// A share key the server made itself, its passphrase signed by a key of its own.
 /// Everything still reads (the server holds the key, so it reads too), and is reported; nothing
 /// is written under it, before a single request: what pdrive would encrypt there, the server
 /// could read.
@@ -240,7 +245,7 @@ fn nothing_is_written_under_a_share_key_the_account_never_signed() {
     assert_eq!(opened.request_count(), before);
 }
 
-/// Issue #2 one level down: a folder key the server swapped for its own, its passphrase signed
+/// One level down: a folder key the server swapped for its own, its passphrase signed
 /// by a key of its own. Its siblings stay writable; nothing is created, renamed or moved in or
 /// under it, and it is not moved either (the move would carry the forged key into a sound
 /// folder). Trashing it encrypts nothing, and stays allowed.

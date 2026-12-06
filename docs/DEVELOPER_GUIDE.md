@@ -416,31 +416,52 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
   signatures and only report them, because a person sees the warning; an unattended daemon has
   no one to judge one, so pdrive refuses instead. The rules (`crates/proton/src/drive.rs`,
   `account.rs`):
+  - **A signature proves the bytes, not what they are: check the decrypted secret's shape
+    before trusting its signature.** Proton signatures are detached or inline, binary, and carry
+    no context, and the same keys sign data the server holds in clear: the address keys sign
+    every manifest (for a one-block file, 32 bytes: exactly an AES-256 key) and other
+    applications' data (Calendar's signed event parts), the user keys sign Contacts' cards. A
+    signature taken from there and served beside a secret the server chose verifies. So a
+    secret's signature counts only if the secret has the exact shape a Proton client generates
+    there (a token: 64 hexadecimal characters; a share or node passphrase: 32 bytes in base64,
+    44 characters; a hash key: that, or 32 bytes; a name being renamed: the name the caller saw,
+    one Linux can hold), and only if made by the one key that signs it there: the file's own key
+    for a content key, the folder's own key for a hash key (the address key only at a share's
+    root, where the C# SDK signs it). Otherwise the signature reads `UnexpectedContent` or
+    `NotByNodeKey`. What remains is in § Known limits.
   - **Verification keys** are the authenticated keys of the account's own addresses only: an
-    address key whose token is signed by an unlocked user key (or a legacy key unlocked by the key
-    passphrase), active, and not flagged compromised (`Flags` bit 1). An inactive key, or one
-    that does not unlock, is the server's word alone and verifies nothing; the fingerprint of an
-    inactive one is kept only to name the problem ("a key retired by a password reset and not
-    recovered"). Only `account.rs` can build such a key (`AuthenticatedPublicKey`), so nothing
+    address key whose token (of the token shape) is signed by an unlocked user key, or a legacy
+    key unlocked by the key passphrase, active, and not flagged compromised (`Flags` bit 1). An
+    inactive key, or one that does not unlock, is the server's word alone and verifies nothing.
+    The OpenPGP key IDs (not fingerprints) of the inactive and of the compromised keys are kept
+    only to name a problem ("a key retired by a password reset and not recovered", "a key
+    flagged compromised"): the key ID in a signature is its writer's to choose, so it is a label,
+    never a verdict. Only `account.rs` can build such a key (`AuthenticatedPublicKey`), so nothing
     else can be handed to a verification by mistake. No date tolerance either: `CreateTime` is
     the server's to set.
   - **A node is authenticated** if its parent is, and its `NodePassphraseSignature` is valid
-    under such a key of the address it names; the root's parent is the share, whose
-    `PassphraseSignature` must be valid the same way. A folder's hash key signature must also be
-    valid before a name is hashed with it. `RemoteNode::chain` carries the result: authenticated,
-    or the first broken link (which node, which part, which fault).
+    under such a key of the address it names, over a passphrase of the generated shape; the
+    root's parent is the share, whose `PassphraseSignature` must be valid the same way. A
+    folder's hash key signature must also hold before a name is hashed with it.
+    `RemoteNode::chain` carries the result: authenticated, or the first broken link (which node,
+    which part, which fault).
   - **Writes** — uploading a file, a new revision, creating a folder, renaming, moving into a
     folder, moving a node — are refused before any request under a broken chain, with an error
-    naming the broken link. A rename or a move also needs the current name signed by the account:
-    the new name reuses its session key. A new revision needs the file's
-    `ContentKeyPacketSignature` valid under the file's key: a content key packet needs nothing
-    but a public key to be made. Trash and restore encrypt nothing and stay allowed.
-  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` and its manifest
-    signature, all by the account's own keys, before any block is fetched: another user's keys
-    (from `keys/all`, the server's word too) and a revision without a signer are refused, by
-    `pdrive get` as by the daemon, which never replaces a local file with such content.
-  - **Reads** never stop: a node that fails a check is listed, synced as read, and reported
-    (`pdrive status`, `ls --long`).
+    naming the broken link. A rename or a move also needs the current name signed by the account
+    and equal to the name the caller saw: the new name reuses its session key. A new revision
+    needs the file's `ContentKeyPacketSignature` valid under the file's own key: a content key
+    packet needs nothing but a public key to be made. Trash and restore encrypt nothing and stay
+    allowed. A refused write is not parked: it fails before any write request, and the sync's
+    usual retry schedule (1 minute, doubling up to 1 hour) tries it again, reporting it each
+    run, until the chain is sound or the user acts.
+  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` (by the file's key) and
+    its manifest signature (by the account's own keys), before any block is fetched: another
+    user's keys (from `keys/all`, the server's word too) and a revision without a signer are
+    refused, by `pdrive get` as by the daemon, which never replaces a local file with such
+    content.
+  - **Reads** never stop: a node that fails a check is listed, synced as read, and reported as a
+    warning (`pdrive status`, `ls --long`); a break at the synced folder or above it (the share,
+    an ancestor) is reported on the synced folder at every run.
   - **A password reset** retires every key: Drive stays locked until the user recovers the
     previous keys and restores the files on the web. pdrive names each stage and stops; it never
     creates or reactivates a volume (`POST drive/volumes` is not a route, a test keeps it so).
@@ -492,7 +513,18 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
   content signed by a key a password reset retired and that was not recovered, are listed and
   reported, but nothing is written under them and their files are not downloaded. Content signed
   by collaborators (another user's keys) is refused the same way; pdrive does not sync shared
-  folders.
+  folders. Content keys signed by an address key (older clients) are refused too.
+- **Signatures without context** (§ Talking to Proton): the shape checks leave a few
+  transplants open, each needing a signature by the account over data of the very shape
+  expected. A name being renamed or moved: any short UTF-8 text the address key signed elsewhere
+  (a Calendar part), wrapped by the server in a name message of its own, would pass if it is the
+  name the caller saw; the protocol makes a rename reuse the name's session key, so the server
+  would read the new name (never the content). The hash key at the root of a share: the address
+  key is accepted there, and a manifest's 32 bytes have the C# hash key's shape, so the server
+  could know the root's hash key and test guessed names against the root's name hashes. A
+  passphrase or token: only data the account signed with that exact shape, which no Proton
+  application is known to sign in clear. These are weaknesses of the protocol that the official
+  clients share (they check signatures without shape and only report them).
 - Not seen on the real server yet: a human verification (9001) at sign-in and a two-password
   account; the fake server follows the official code.
 

@@ -2291,7 +2291,7 @@ fn sync(
                     Report::Done(effect) => writeln!(stdout, "{effect}"),
                     Report::Problem(problem) => {
                         problems += 1;
-                        writeln!(stderr, "Not synced: {problem}")
+                        writeln!(stderr, "{}: {problem}", problem.label())
                     }
                     Report::Pending(_) => Ok(()),
                 };
@@ -2512,6 +2512,9 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     SignatureFault::Invalid => "invalid",
                     SignatureFault::UnknownSigner { .. } => "unknown signer",
                     SignatureFault::RetiredKey => "retired key",
+                    SignatureFault::CompromisedKey => "compromised key",
+                    SignatureFault::NotByNodeKey => "not by node key",
+                    SignatureFault::UnexpectedContent => "misplaced signature",
                     SignatureFault::NotChecked => "unchecked",
                 };
                 format!("key {fault}")
@@ -2530,6 +2533,7 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     VerificationResult::Invalid => "invalid",
                     VerificationResult::NotSigned => "not signed",
                     VerificationResult::NoKey => "unknown signer",
+                    VerificationResult::UnexpectedContent => "misplaced signature",
                 };
                 format!("{part} {result}")
             }

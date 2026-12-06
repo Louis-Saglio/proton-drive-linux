@@ -217,13 +217,13 @@ against the fake server.
 ### Content key of a new revision (#1)
 
 - `upload_revision_seen` decrypts the file's content key with its (authenticated) node key, then
-  requires `ContentKeyPacketSignature` to be `Valid` under that key (or an authenticated key of
-  the link's signer, for older clients); missing or anything else is
-  `ContentKeySignature(fault)`, before the draft is created.
+  requires `ContentKeyPacketSignature` to be `Valid` under that key and no other; missing or
+  anything else is `ContentKeySignature(fault)`, before the draft is created. (The first version
+  also accepted the link signer's address keys, for older clients: review showed a one-block
+  manifest and its `ManifestSignature` then pass as a content key, see § Review below.)
 - The `/verification` copy: the packet the server returns there must decrypt to the very key just
-  verified, else the upload aborts (`ContentKeyMismatch`, existing check). That is stronger than a
-  signature check on that copy, which carries no signature of its own; no separate test was added
-  for it beyond the existing mismatch path.
+  verified, else the upload aborts (`ContentKeyMismatch`) before any block and the draft is
+  deleted. That copy carries no signature of its own; key equality is the check.
 
 ### Download verification (#3)
 
@@ -241,6 +241,10 @@ against the fake server.
 - `OpenMyFilesError::DriveLocked` when no active key decrypts the share passphrase;
   `NoDriveVolume` (2501) now names both causes. The daemon treats both as "needs attention".
   No volume is ever created.
+- `DriveLocked` is returned only when the share's address has inactive keys (what a reset
+  leaves); a passphrase no key opens otherwise stays `ShareKey(..)`. The volume's `State` (3 when
+  locked, [S]) is not read: the answer of `my-files` for a locked volume is not documented, and
+  the 2501 and undecryptable-passphrase paths cover the reset.
 - Root guard messages for a changed or missing remote root now say what a reset needs.
 
 ### Changed expectations (on purpose, per the ticket)
@@ -277,6 +281,45 @@ against the fake server.
   `a_tree_restored_after_a_reset_with_reactivated_keys_verifies_and_is_writable`, and
   `a_node_signed_by_a_retired_key_is_named_and_nothing_is_written_under_it`.
 
+### Review (PR #47)
+
+An independent review found that a valid signature did not prove what the code assumed: Proton
+signatures carry no context, and the same keys sign data the server holds in clear (manifests,
+Calendar's signed parts by the address key, Contacts' signed cards by the user key). Fixed:
+
+- Content key: the file's own key only, on upload and download (`NotByNodeKey` otherwise).
+  Regression test `a_manifest_and_its_signature_moved_onto_a_content_key_are_refused`: a
+  one-block manifest and its signature moved onto another file are refused, nothing is sent; with
+  the address keys accepted again, the test fails (the revision uploads).
+- Share and node passphrases: the signature counts only over the generated shape (44-character
+  base64 of 32 bytes), else `UnexpectedContent` (new `VerificationResult` and `SignatureFault`
+  variants). Test: a key the server made, locked with a signed calendar text, for a node and
+  for the share.
+- Address-key tokens: 64 hexadecimal characters before the signature is checked, else
+  `UnlockAddressKeyError::TokenShape`. Test: a token that is a contact card the user key signed
+  unlocks no key and verifies nothing.
+- Rename and move: the current name must be one Linux can hold and equal the name the caller
+  saw. Test: a binary name, and a name swapped since the listing.
+- Hash keys: the folder's own key only (the address key only at a share's root, where the C# SDK
+  signs it), and the generated shapes only (44-character base64, or 32 bytes for C#). Test.
+- `DriveLocked` only with inactive keys on the share's address; test of the other case.
+- A broken chain at or above the synced folder (the share, an ancestor) is reported on the
+  synced folder at every run (`RemoteDrive::root_authenticity`), even with nothing to sync.
+  Read-side reports are labelled "Warning:", not "Not synced:".
+- Compromised keys are named (`CompromisedKey`, their key IDs kept like retired ones'); content
+  key faults no longer name the link's signer.
+- A test for the `/verification` copy, a round trip of `remote_node.unverified`, test filters
+  naming the batch-read route exactly, no issue numbers in comments, the verification table of
+  06 repaired, missing citation links added.
+- The fake server now generates passphrases and hash keys in the clients' shape (it used 64 hex
+  characters).
+- What remains is in DEVELOPER_GUIDE § Known limits (signatures without context): a short text
+  signed elsewhere as a name being renamed, and the root's hash key signed by the address key.
+- Not done: a hash key signed by a retired key is not named `RetiredKey` (an inline signature's
+  issuer is not read). Below the root only the folder's key is accepted, so such a signature is
+  `NotByNodeKey`; at the root, a retired address key would mean the share passphrase is locked
+  too, which `DriveLocked` already reports.
+
 ### Deviations and limits
 
 - Stages 3–4 are tested at the `pdrive-proton` level (read, download, create folder) rather than
@@ -284,8 +327,8 @@ against the fake server.
 - Stage 2 in the end-to-end test keeps the test folder (the sandbox of an imported session must
   exist), and changes the volume and share; a real reset would also remove the test folder.
 - An address key without `Flags` is treated as compromised; the real API always sends it.
-- A refused write is retried on the usual schedule rather than parked until the chain changes; the
-  problem is reported each run.
+- A refused write is retried on the usual schedule (1 minute, doubling up to 1 hour) rather than
+  parked until the chain changes; it fails before any write request, and is reported each run.
 
 ### Live tests (once, sandbox only, sequential)
 
@@ -296,3 +339,16 @@ against the fake server.
 - `live_transfer`: passed (upload, new revisions, drafts, download; every node of ours
   authenticated, downloads verified under the new rules).
 - A password reset was not exercised live: the server's answers after a reset stay [S].
+
+### Live tests after the review
+
+Run once more, deliberately, because the shape and key checks now gate real data; sandbox only,
+sequential.
+
+- `live_keys`: passed.
+- `live_read`: passed. Share passphrase signature valid over a passphrase of the generated
+  shape, root writable (its hash key accepted); both nodes of the root listing decrypted, verified
+  and authenticated; no `UnexpectedContent`, no `NoKey`.
+- `live_metadata`: passed (every node of ours authenticated, hash keys by the folder's own key).
+- `live_transfer`: passed (new revisions under content keys verified by the file key only;
+  downloads verified).

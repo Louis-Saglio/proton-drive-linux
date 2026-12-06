@@ -260,6 +260,15 @@ enum AddressKeyProtection {
     KeyPassphrase,
 }
 
+/// Whether a decrypted address-key token has the shape Proton generates: 64 hexadecimal
+/// characters (docs/protocol/02-authentication.md § Address keys). Checked before the token's
+/// signature counts: the user keys also sign data the server holds in clear (Proton Contacts'
+/// signed cards), and a signature carries no context, so a signature over such data must not
+/// let a key the server made unlock as the account's.
+fn is_generated_token(plaintext: &[u8]) -> bool {
+    plaintext.len() == 64 && plaintext.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Bit 1 of an address key's `Flags`: set while the key may verify signatures; Proton clears it
 /// when the key is compromised (docs/protocol/02-authentication.md § Address keys).
 const KEY_FLAG_NOT_COMPROMISED: i64 = 1;
@@ -435,6 +444,8 @@ pub struct UnlockedAddress {
     verification_keys: Vec<AuthenticatedPublicKey>,
     /// The key IDs of its inactive keys: see [`UnlockedAddress::is_retired`].
     retired_key_ids: Vec<SignerKeyId>,
+    /// The key IDs of its keys flagged compromised: see [`UnlockedAddress::is_compromised`].
+    compromised_key_ids: Vec<SignerKeyId>,
     /// The active key flagged primary (else the first active one), whether or not it could be
     /// unlocked: signing with another key than the one the official clients would choose is not
     /// an option.
@@ -480,6 +491,20 @@ impl UnlockedAddress {
         self.retired_key_ids.contains(&signer)
     }
 
+    /// Whether the address has inactive keys at all: what a password reset leaves.
+    #[must_use]
+    pub fn has_retired_keys(&self) -> bool {
+        !self.retired_key_ids.is_empty()
+    }
+
+    /// Whether `signer` is the key ID of one of the address's keys flagged compromised. Like
+    /// [`UnlockedAddress::is_retired`], a name for a signature, never a verdict: the key ID in a
+    /// signature is the signer's (or the server's) to write.
+    #[must_use]
+    pub fn is_compromised(&self, signer: SignerKeyId) -> bool {
+        self.compromised_key_ids.contains(&signer)
+    }
+
     /// The key that signs for this address, if it could be unlocked.
     #[must_use]
     pub fn primary_key(&self) -> Option<&UnlockedAddressKey> {
@@ -496,6 +521,11 @@ pub enum UnlockAddressKeyError {
     TokenSignature(VerificationResult),
     #[error("its token is not signed (organization keys are not supported)")]
     UnsignedToken,
+    #[error(
+        "its token is not the 64 hexadecimal characters Proton generates: its signature may have \
+         been taken from other data the account signed"
+    )]
+    TokenShape,
     #[error(transparent)]
     Key(UnlockKeyError),
 }
@@ -555,6 +585,15 @@ impl AccountKeys {
         self.addresses
             .iter()
             .any(|address| address.is_retired(signer))
+    }
+
+    /// Whether `signer` is a key of the account's own addresses flagged compromised
+    /// ([`UnlockedAddress::is_compromised`]).
+    #[must_use]
+    pub fn is_compromised_key(&self, signer: SignerKeyId) -> bool {
+        self.addresses
+            .iter()
+            .any(|address| address.is_compromised(signer))
     }
 
     /// The first enabled address: the one that creates the Drive volume and signs by default.
@@ -635,6 +674,7 @@ fn unlock_key_chain(
                 primary_among(&address.keys, |key| (key.role, key.state)).map(|key| key.id.clone());
             let mut verification_keys = Vec::new();
             let mut retired_key_ids = Vec::new();
+            let mut compromised_key_ids = Vec::new();
             let keys = address
                 .keys
                 .iter()
@@ -649,6 +689,9 @@ fn unlock_key_chain(
                             decrypt_message(token, &decryption_keys)
                                 .map_err(UnlockAddressKeyError::TokenUndecryptable)
                                 .and_then(|passphrase| {
+                                    if !is_generated_token(passphrase.expose()) {
+                                        return Err(UnlockAddressKeyError::TokenShape);
+                                    }
                                     // A token whose signature does not verify may have been
                                     // planted by the server: the key is rejected
                                     // (`proton-crypto-account/src/crypto/key_import.rs:20-45`).
@@ -676,9 +719,11 @@ fn unlock_key_chain(
                     };
                     match unlocked {
                         Ok(unlocked) => {
-                            if key.compromise == Compromise::NotCompromised {
-                                verification_keys
-                                    .push(AuthenticatedPublicKey(unlocked.public_key().clone()));
+                            match key.compromise {
+                                Compromise::NotCompromised => verification_keys
+                                    .push(AuthenticatedPublicKey(unlocked.public_key().clone())),
+                                Compromise::Compromised => compromised_key_ids
+                                    .extend(key.private_key.key_ids().unwrap_or_default()),
                             }
                             Some(UnlockedAddressKey {
                                 id: key.id.clone(),
@@ -703,6 +748,7 @@ fn unlock_key_chain(
                 keys,
                 verification_keys,
                 retired_key_ids,
+                compromised_key_ids,
                 primary_key_id,
             }
         })
@@ -773,6 +819,18 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn a_token_is_64_hexadecimal_characters_and_nothing_else() {
+        assert!(is_generated_token(&[b'a'; 64]));
+        assert!(is_generated_token(
+            &"0123456789abcdefABCDEF".repeat(3).as_bytes()[..64]
+        ));
+        assert!(!is_generated_token(&[b'a'; 63]));
+        assert!(!is_generated_token(&[b'a'; 65]));
+        assert!(!is_generated_token(&[b'g'; 64]));
+        assert!(!is_generated_token(b"BEGIN:VCARD\r\nEND:VCARD"));
+    }
     use crate::crypto::{KeyPassword, KeySalt, derive_key_passphrase};
 
     fn vectors() -> Value {

@@ -376,6 +376,16 @@ fn reason_text(reason: UnsyncableReason) -> String {
 }
 
 impl Problem {
+    /// What the line says before the problem: an unverified node is synced as read, only
+    /// reported.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unverified { .. } => "Warning",
+            _ => "Not synced",
+        }
+    }
+
     /// The path a problem is about, as reported (relative to the synced folder), and why it is
     /// not synced, as `pdrive filestatus` shows it after `unsyncable`; `None` for a problem of the
     /// whole run.
@@ -2367,6 +2377,12 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 );
             }
             self.report_unverified();
+            if let Authenticity::Unverified(problem) = self.remote.root_authenticity() {
+                self.problem(Problem::Unverified {
+                    path: format!("{} (the synced folder)", self.settings.remote_display_path),
+                    problem,
+                });
+            }
             let paths = entry_paths(&observed.observation);
             for (entry, reason) in &observed.unreadable {
                 let path = shown(paths.get(entry.0).cloned().flatten());

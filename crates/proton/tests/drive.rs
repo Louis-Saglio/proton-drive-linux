@@ -10,17 +10,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::{KEY_PASSPHRASE, alice, alice_with_drive, fast_policy, memory_client};
 use fake_proton::{
     ContentOptions, Damage, DriveBuilder, FakeAddress, FakeAddressKey, FakeProton, FakeUser,
-    FakeUserKey, FileSpec, Forgery, KeyMaterial, inactive_address_key, user_key,
+    FakeUserKey, FileSpec, Forgery, KeyMaterial, Transplant, address_key_with_token,
+    inactive_address_key, other_user, user_key,
 };
-use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
+use pdrive_proton::account::{
+    AccountKeys, ByteCount, KeyUnlockFailure, UnlockAddressKeyError, fetch_user_info,
+    unlock_account_keys,
+};
 use pdrive_proton::api::SendError;
-use pdrive_proton::crypto::VerificationResult;
+use pdrive_proton::crypto::{UnlockWithEncryptedPassphraseError, VerificationResult};
 use pdrive_proton::drive::{
     Attributes, AttributesError, BrokenLink, ChainPart, CreateFolderError, CreateFolderInError,
     DisplayPath, DownloadError, DownloadSeenError, DriveClient, KeyChain, ListFolderError,
-    ListedNode, MyFiles, NameError, NewName, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
-    ResolvePathError, Resolved, SignatureFault, SignedPart, list_folder, open_my_files,
-    resolve_path,
+    ListedNode, MoveNodeError, MyFiles, NameError, NewName, NodeKind, NodeState, OpenMyFilesError,
+    RemoteNode, RenameError, ResolvePathError, Resolved, SignatureFault, SignedPart, list_folder,
+    open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::Sandbox;
 use pdrive_proton::session::{AuthenticatedClient, RequestError};
@@ -583,7 +587,19 @@ struct Keys {
     /// The user key and its address key of before a reset, reactivated: active, not primary,
     /// the user key locked with the current key passphrase.
     reactivated: KeyMaterial,
+    /// Active, and its token decrypts, but the token is a contact card the user key signed in
+    /// Proton Contacts, its signature moved over: a key the server made.
+    planted: KeyMaterial,
 }
+
+/// A contact card as Proton Contacts signs it with the user key and stores it in clear: data
+/// the server holds with a valid signature by the account.
+const SIGNED_CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Someone\r\nEND:VCARD";
+
+/// A calendar event part as Proton Calendar signs it with the address key and stores it in
+/// clear: UTF-8 text the server holds with a valid signature by the account.
+const SIGNED_EVENT: &str =
+    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event@proton.test\r\nEND:VEVENT\r\nEND:VCALENDAR";
 
 /// Alice after a password reset whose previous keys she reactivated only in part, with "My
 /// files" built by `build` (its share and root signed with [`Keys::current`]).
@@ -604,12 +620,21 @@ fn alice_after_a_reset(build: impl FnOnce(&mut DriveBuilder, &Keys)) -> FakeUser
         address_key("fake-address-key-3", &current_user, &current_user);
     let (reactivated_key, reactivated) =
         address_key("fake-address-key-4", &reactivated_user, &current_user);
+    let (planted_key, planted) = address_key_with_token(
+        "fake-address-key-5",
+        EMAIL,
+        &current_user,
+        SIGNED_CARD,
+        &current_user.sign_detached(SIGNED_CARD.as_bytes()).unwrap(),
+    )
+    .unwrap();
     let keys = Keys {
         current,
         retired,
         locked,
         compromised,
         reactivated,
+        planted,
     };
     let mut builder = DriveBuilder::new(&keys.current, "fake-address-1", EMAIL).unwrap();
     build(&mut builder, &keys);
@@ -651,6 +676,10 @@ fn alice_after_a_reset(build: impl FnOnce(&mut DriveBuilder, &Keys)) -> FakeUser
                     active: true,
                     ..reactivated_key
                 },
+                FakeAddressKey {
+                    primary: false,
+                    ..planted_key
+                },
             ],
         }],
         drive: Some(builder.build()),
@@ -667,12 +696,23 @@ fn drive_client(opened: &Opened) -> DriveClient<'_> {
     )
 }
 
+/// `POST drive/v2/volumes/{id}/links`: a batch read despite its method.
+fn is_links_batch(method: &str, path: &str) -> bool {
+    method == "POST"
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            ["drive", "v2", "volumes", _, "links"]
+        )
+}
+
 fn writes(opened: &Opened) -> Vec<(String, String)> {
     opened
         .fake
         .requests()
         .into_iter()
-        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
+        .filter(|request| {
+            request.method != "GET" && !is_links_batch(&request.method, &request.path)
+        })
         .map(|request| (request.method, request.path))
         .collect()
 }
@@ -680,19 +720,20 @@ fn writes(opened: &Opened) -> Vec<(String, String)> {
 /// Which of the [`Keys`] signs.
 type Signer = fn(&Keys) -> &KeyMaterial;
 
-/// Issue #4: an inactive key, an active key that does not unlock, and a key flagged
-/// compromised are the server's word alone. A share passphrase, a node passphrase or a manifest
-/// signed by one of them verifies nothing: read and reported, never written under nor
-/// downloaded. The inactive one is named for what a password reset made it.
+/// An inactive key, an active key that does not unlock, a key flagged compromised, and a key
+/// whose token signature was moved from a contact card are the server's word alone. A share passphrase, a node passphrase or a manifest signed by one of
+/// them verifies nothing: read and reported, never written under nor downloaded. The inactive
+/// and the compromised ones are named for what they are.
 #[test]
 fn keys_that_are_not_authenticated_vouch_for_nothing() {
-    let claimed = SignatureFault::UnknownSigner {
+    let unknown = SignatureFault::UnknownSigner {
         claimed: Some(EMAIL.to_owned()),
     };
-    let cases: [(Signer, SignatureFault); 3] = [
+    let cases: [(Signer, SignatureFault); 4] = [
         (|keys| &keys.retired, SignatureFault::RetiredKey),
-        (|keys| &keys.locked, claimed.clone()),
-        (|keys| &keys.compromised, claimed),
+        (|keys| &keys.locked, unknown.clone()),
+        (|keys| &keys.compromised, SignatureFault::CompromisedKey),
+        (|keys| &keys.planted, unknown),
     ];
     for (signer, fault) in cases {
         let opened = open(alice_after_a_reset(|builder, keys| {
@@ -750,7 +791,7 @@ fn keys_that_are_not_authenticated_vouch_for_nothing() {
     }
 }
 
-/// Issue #4, below a sound share: the node a key that is not authenticated signed is the first
+/// Below a sound share: the node a key that is not authenticated signed is the first
 /// broken link, its siblings are untouched.
 #[test]
 fn a_node_signed_by_a_retired_key_is_named_and_nothing_is_written_under_it() {
@@ -849,10 +890,11 @@ fn a_tree_restored_after_a_reset_with_reactivated_keys_verifies_and_is_writable(
             .file_with_content(&restored, "notes.txt", &content, &ContentOptions::current())
             .unwrap();
     }));
-    // Only the key whose token no active key decrypts fails; the inactive one is not tried.
+    // Only the key whose token no active key decrypts and the planted one fail; the inactive
+    // one is not tried.
     assert_eq!(
         opened.account.failures().len(),
-        1,
+        2,
         "{:?}",
         opened.account.failures()
     );
@@ -880,4 +922,241 @@ fn a_tree_restored_after_a_reset_with_reactivated_keys_verifies_and_is_writable(
             &NewName::new("after the reset".to_owned()).unwrap(),
         )
         .unwrap();
+}
+
+/// The planted key's token decrypts, and its signature is valid: by the user key, over a
+/// contact card. Only the token's shape tells it is not a token: the key is refused and
+/// verifies nothing.
+#[test]
+fn a_token_signature_moved_from_a_contact_card_unlocks_no_key() {
+    let opened = open(alice_after_a_reset(|_, _| {}));
+
+    assert!(
+        opened.account.failures().iter().any(|failure| matches!(
+            failure,
+            KeyUnlockFailure::AddressKey {
+                error: UnlockAddressKeyError::TokenShape,
+                ..
+            }
+        )),
+        "{:?}",
+        opened.account.failures()
+    );
+    let address = &opened.account.addresses()[0];
+    // The current, compromised (still decrypting) and reactivated keys; never the planted one.
+    assert_eq!(address.keys().len(), 3);
+    assert_eq!(address.verification_keys().len(), 2);
+}
+
+/// A key the server made, locked with a text the address key signed elsewhere (a calendar
+/// event part) and served with that signature: the signature is valid, the passphrase is not
+/// the shape a Proton client generates, so the key vouches for nothing: for a node and for the
+/// share alike.
+#[test]
+fn a_passphrase_signature_moved_from_other_signed_text_authenticates_nothing() {
+    let opened = open(alice_after_a_reset(|builder, keys| {
+        let root = builder.root();
+        builder.transplant_next_passphrase(Transplant {
+            plaintext: SIGNED_EVENT.to_owned(),
+            signature: keys.current.sign_detached(SIGNED_EVENT.as_bytes()).unwrap(),
+        });
+        builder.folder(&root, "planted").unwrap();
+    }));
+    let children: Vec<RemoteNode> = opened
+        .list_root()
+        .unwrap()
+        .into_iter()
+        .map(ListedNode::into_node)
+        .collect();
+    let planted = by_name(&children, "planted");
+    assert_eq!(
+        planted.signatures.node_key,
+        Some(VerificationResult::UnexpectedContent)
+    );
+    let expected = BrokenLink {
+        node: Some(planted.link_id.clone()),
+        part: ChainPart::NodeKey,
+        fault: SignatureFault::UnexpectedContent,
+    };
+    assert_eq!(planted.chain, KeyChain::Broken(expected.clone()));
+    let folder = opened.resolve("/planted").unwrap();
+    let before = writes(&opened);
+    match drive_client(&opened).create_folder(
+        folder.folder().unwrap(),
+        &NewName::new("x".to_owned()).unwrap(),
+    ) {
+        Err(CreateFolderError::Create(CreateFolderInError::Unauthenticated(link))) => {
+            assert_eq!(link, expected);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(writes(&opened), before);
+
+    // The share.
+    let (user, address_key) =
+        FakeUser::generated_with_address_key("alice", EMAIL, KEY_PASSPHRASE).unwrap();
+    let transplant = Transplant {
+        plaintext: SIGNED_EVENT.to_owned(),
+        signature: address_key.sign_detached(SIGNED_EVENT.as_bytes()).unwrap(),
+    };
+    let builder =
+        DriveBuilder::with_transplanted_share(&address_key, "fake-address-1", EMAIL, &transplant)
+            .unwrap();
+    let opened = open(FakeUser {
+        drive: Some(builder.build()),
+        ..user
+    });
+    assert_eq!(
+        opened.my_files.root().writable(),
+        Err(BrokenLink {
+            node: None,
+            part: ChainPart::Share,
+            fault: SignatureFault::UnexpectedContent,
+        })
+    );
+}
+
+/// A hash key is signed by the folder's own key, and is 32 bytes (C#) or a passphrase (JS).
+/// Under a folder: a hash key signed by the address key (a manifest's 32 bytes and signature
+/// would pass for one), or by the folder's key but of another shape, leaves the folder
+/// unwritable. At the root of the share, the address key is accepted, as the C# SDK signs it
+/// there (a limit: `DEVELOPER_GUIDE` § Known limits).
+#[test]
+fn a_hash_key_not_signed_by_its_folder_or_not_of_a_generated_shape_is_refused() {
+    let mut ids = Vec::new();
+    let opened = open(alice_after_a_reset(|builder, keys| {
+        let root = builder.root();
+        for name in ["by-address-key", "wrong-shape"] {
+            ids.push(builder.folder(&root, name).unwrap());
+        }
+        builder
+            .forge_hash_key(&ids[0], &[7; 32], Some(&keys.current))
+            .unwrap();
+        builder.forge_hash_key(&ids[1], b"short", None).unwrap();
+        builder
+            .forge_hash_key(&root, &[9; 32], Some(&keys.current))
+            .unwrap();
+    }));
+
+    for (path, fault) in [
+        ("/by-address-key", SignatureFault::NotByNodeKey),
+        ("/wrong-shape", SignatureFault::UnexpectedContent),
+    ] {
+        let folder = opened.resolve(path).unwrap();
+        assert_eq!(
+            folder.folder().unwrap().writable(),
+            Err(BrokenLink {
+                node: Some(folder.node().link_id.clone()),
+                part: ChainPart::HashKey,
+                fault,
+            }),
+            "{path}"
+        );
+    }
+    assert_eq!(opened.my_files.root().writable(), Ok(()));
+}
+
+/// A share passphrase none of the address's keys opens is a reset's doing only if the address
+/// has inactive keys; otherwise it is named for what it is, not as a locked Drive.
+#[test]
+fn a_share_no_key_opens_without_a_reset_is_not_called_locked() {
+    let (user, _) = FakeUser::generated_with_address_key("alice", EMAIL, KEY_PASSPHRASE).unwrap();
+    let stranger = other_user(EMAIL).unwrap();
+    let builder = DriveBuilder::new(&stranger, "fake-address-1", EMAIL).unwrap();
+    let fake = FakeProton::start(FakeUser {
+        drive: Some(builder.build()),
+        ..user
+    })
+    .unwrap();
+    let (client, _, _) = memory_client(&fake, fast_policy());
+    let info = fetch_user_info(&client).unwrap();
+    let account = unlock_account_keys(&client, &info.keys).unwrap();
+
+    let error = open_my_files(&client, &account).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            OpenMyFilesError::ShareKey(UnlockWithEncryptedPassphraseError::Passphrase(_))
+        ),
+        "{error:?}"
+    );
+}
+
+/// A rename or a move reuses the current name's session key. A name message the server made
+/// around a signature by the address key over other data passes the signature check: the name
+/// must also be one Linux can hold and the very name the caller saw. Here: binary data (a
+/// manifest is), and a name swapped since the listing (another node's, validly signed).
+#[test]
+fn a_name_that_is_not_the_one_seen_is_neither_renamed_nor_moved() {
+    let mut ids = Vec::new();
+    let opened = open(alice_after_a_reset(|builder, keys| {
+        let root = builder.root();
+        for name in ["binary", "swapped", "other", "target"] {
+            ids.push(builder.folder(&root, name).unwrap());
+        }
+        builder
+            .forge_name(&ids[0], &[0xff; 32], &keys.current)
+            .unwrap();
+    }));
+    let listed = opened.list_root().unwrap();
+    let node = |link_id: &str| {
+        listed
+            .iter()
+            .find(|child| child.node().link_id.as_str() == link_id)
+            .unwrap()
+    };
+    let (binary, swapped, target) = (node(&ids[0]), node(&ids[1]), node(&ids[3]));
+    assert_eq!(
+        binary.node().signatures.name,
+        Some(VerificationResult::Valid)
+    );
+    let (swapped_id, other_id) = (ids[1].clone(), ids[2].clone());
+    opened
+        .fake
+        .change_drive(|drive| {
+            let other_name = drive
+                .links
+                .iter()
+                .find(|link| link.link_id == other_id)
+                .unwrap()
+                .name
+                .clone();
+            let link = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == swapped_id)
+                .unwrap();
+            link.name = other_name;
+        })
+        .unwrap();
+    let drive = drive_client(&opened);
+    let root = opened.my_files.root();
+    let before = writes(&opened);
+
+    for victim in [binary, swapped] {
+        let expected = BrokenLink {
+            node: Some(victim.node().link_id.clone()),
+            part: ChainPart::Name,
+            fault: SignatureFault::UnexpectedContent,
+        };
+        match drive.rename(
+            victim.node(),
+            root,
+            &NewName::new("new".to_owned()).unwrap(),
+        ) {
+            Err(RenameError::Unauthenticated(link)) => assert_eq!(link, expected),
+            other => panic!("{other:?}"),
+        }
+        match drive.move_node(
+            victim.node(),
+            root,
+            target.folder().unwrap(),
+            &NewName::new("moved".to_owned()).unwrap(),
+        ) {
+            Err(MoveNodeError::Unauthenticated(link)) => assert_eq!(link, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(writes(&opened), before);
 }

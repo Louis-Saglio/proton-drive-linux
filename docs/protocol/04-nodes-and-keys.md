@@ -261,7 +261,13 @@ tolerances. [O] On a real account, every signature of every node read was valid.
 
 pdrive reports the same problems but, having no one to judge a warning, refuses writes under a
 node whose key chain is not authenticated by the account's own active keys, and downloads that do
-not verify (DEVELOPER_GUIDE § Talking to Proton).
+not verify (DEVELOPER_GUIDE § Talking to Proton). Signatures here carry no context, and the same
+address and user keys sign data the server holds in clear (manifests, other Proton
+applications' signed parts): pdrive counts a secret's signature only if the secret has the shape
+the clients generate (P1 for passphrases; P1 or 32 bytes for a hash key, the C# SDK's being raw
+bytes [V] [`cs/Cryptography/CryptoGenerator.cs:28-31`]) and, for a content key or a hash key, only
+if the node's own key made it (the address key only for a root's hash key, which the C# SDK signs
+with it [V] [`cs/Volumes/VolumeOperations.cs:228-260`]).
 
 ## Password reset
 
@@ -406,6 +412,7 @@ needs no device.
 [`cs/Cryptography/CryptoGenerator.cs:28-31`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Cryptography/CryptoGenerator.cs#L28-L31
 [`cs/Nodes/NodeOperations.cs:340-348`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Nodes/NodeOperations.cs#L340-L348
 [`cs/Serialization/Iso8601DateTimeOffsetResultJsonConverter.cs:36-46`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Serialization/Iso8601DateTimeOffsetResultJsonConverter.cs#L36-L46
+[`cs/Volumes/VolumeOperations.cs:228-260`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Volumes/VolumeOperations.cs#L228-L260
 [`driveTypes.ts:3194-3203`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3194-L3203
 [`driveTypes.ts:3312-3325`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3312-L3325
 [`driveTypes.ts:3443-3457`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3443-L3457
@@ -469,4 +476,5 @@ needs no device.
 [`js/internal/shares/manager.ts:76-80`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/shares/manager.ts#L76-L80
 [`js/internal/shares/manager.ts:96-114`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/shares/manager.ts#L96-L114
 [`js/internal/uids.ts:1-78`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/uids.ts#L1-L78
+[`js/internal/upload/manager.ts:341-369`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/manager.ts#L341-L369
 [`windows-drive/…/Proton.Drive.Sdk.Sync.Shared/MappingType.cs:3-40`]: https://github.com/ProtonDriveApps/windows-drive/blob/123f65d8aa2338ee2649e4e3d21b8beb8429eb2a/sync/cs/src/Proton.Drive.Sdk.Sync.Shared/MappingType.cs#L3-L40

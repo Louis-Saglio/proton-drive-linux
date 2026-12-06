@@ -924,12 +924,21 @@ fn writes_since(world: &World, since: usize) -> Vec<(String, String)> {
         .requests()
         .into_iter()
         .skip(since)
-        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
+        .filter(|request| request.method != "GET" && !is_links_batch(request))
         .map(|request| (request.method, request.path))
         .collect()
 }
 
-/// Issue #3: content none of the account's keys signed (here, revisions without a signer, the
+/// `POST drive/v2/volumes/{id}/links`: a batch read despite its method.
+fn is_links_batch(request: &fake_proton::RecordedRequest) -> bool {
+    request.method == "POST"
+        && matches!(
+            request.path.split('/').collect::<Vec<_>>().as_slice(),
+            ["drive", "v2", "volumes", _, "links"]
+        )
+}
+
+/// Content none of the account's keys signed (here, revisions without a signer, the
 /// server's to make) is never downloaded: neither a new file, nor a new version over a synced
 /// one. Each is named, and stays so at the next run.
 #[test]
@@ -975,8 +984,9 @@ fn content_the_account_never_signed_is_not_downloaded_nor_replaces_a_local_file(
     assert_eq!(writes_since(&world, since), []);
 }
 
-/// Issue #2 before a first sync: a share key the server made (its passphrase not signed by the
-/// account) reads, but nothing local is sent under it: no folder, no file, no block.
+/// Before a first sync, a share key the server made (its passphrase not signed by the
+/// account): said at every run, even with nothing to do, and nothing local is sent under it: no
+/// folder, no file, no block.
 #[test]
 fn nothing_is_uploaded_under_a_share_the_account_never_signed() {
     let world = World::new();
@@ -984,9 +994,20 @@ fn nothing_is_uploaded_under_a_share_the_account_never_signed() {
         .fake
         .change_drive(|drive| drive.share.passphrase_signature = String::new())
         .unwrap();
+    world.init();
+    let output = world.sync();
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    // Reported, not a failure: the sync is otherwise up to date.
+    assert!(output.status.success(), "{shown}");
+    assert!(
+        shown.lines().any(|line| line.contains(
+            "(the synced folder): not verified in Proton Drive (the passphrase signature of the \
+             \"My files\" share is missing: pdrive writes nothing in or under it)"
+        )),
+        "{shown}"
+    );
     world.write("secret.txt", b"not for the server");
     world.write("folder/inside.txt", b"nor this");
-    world.init();
     let since = world.fake.requests().len();
 
     let output = world.sync();
@@ -1008,7 +1029,7 @@ fn nothing_is_uploaded_under_a_share_the_account_never_signed() {
     );
 }
 
-/// Issue #2 below the root, as `pdrive status` and the run report it: a folder whose key the
+/// Below the root, as `pdrive status` and the run report it: a folder whose key the
 /// account never signed is synced as read and named, and nothing local goes into it.
 #[test]
 fn a_folder_with_a_forged_key_is_named_and_gets_nothing_uploaded() {

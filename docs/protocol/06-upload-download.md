@@ -345,9 +345,10 @@ The reused session key is the one decrypted when the node was loaded, whose
 under it without blocking on that signature [V] [`js/internal/upload/manager.ts:341-369`]
 [`js/internal/nodes/cryptoService.ts:218-250`]. A `ContentKeyPacket` needs nothing but the
 file's public key to be made, so a server that substituted its own would read every revision
-uploaded after. pdrive requires the signature to be valid under the file's (authenticated) key
-before anything is sent; the copy returned by the verification data (U4) must decrypt to that same
-key.
+uploaded after. pdrive requires the signature to be valid under the file's own (authenticated)
+key, and no other key, before anything is sent ([Verification](#verification) says why); the copy
+returned by the verification data (U4) must decrypt to that same key, else the upload stops before
+any block and its draft is deleted.
 
 ### Optimistic control
 
@@ -473,11 +474,6 @@ self-contained data packet; MDC (v1) or AEAD tags (v2) make a tampered block an 
 | Block signature (`EncSignature`) | no: "We plan to drop signatures of individual blocks" | no |
 | Manifest signature | yes, **at the end** | yes |
 | `ContentKeyPacketSignature`, `XAttr` signature | at node load, non-blocking | same |
-
-pdrive differs: before any block is fetched, the file's key chain, its `ContentKeyPacketSignature`
-and its manifest signature must all be valid under the account's own authenticated keys (never
-keys fetched for another address, never the node key standing in for a missing signer), and the
-content is written out only once the manifest verifies.
 | SHA-1 of the plaintext vs `XAttr` | no | no |
 
 [V] [`js/internal/download/cryptoService.ts:32-125`]
@@ -493,6 +489,15 @@ the whole file is read; the `XAttr` signature is the early hint [V]
 Seeking needs `BlockSizes`: position → block index and offset by accumulation; the JS seekable stream
 checks neither block hashes nor the manifest [V]
 [`js/internal/download/fileDownloader.ts:63-158`].
+
+pdrive differs: before any block is fetched, the file's key chain, its `ContentKeyPacketSignature`
+(by the file's own key only) and its manifest signature (by the account's own authenticated
+address keys only: never keys fetched for another address, never the node key standing in for a
+missing signer) must all be valid, and the content is written out only once the manifest
+verifies. Why the file key alone for the content key: a manifest is signed by the address key,
+and for a one-block file without thumbnails it is 32 bytes the server holds, exactly an AES-256
+session key; a signature carries no context, so an address-key signature would let such a
+manifest pass for a content key.
 
 ## Comparing without downloading
 
@@ -576,6 +581,7 @@ clients: at most 5 file uploads (JS), 6 block transfers in total (C#), 4 file tr
 [`js/internal/download/cryptoService.ts:32-125`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/cryptoService.ts#L32-L125
 [`js/internal/download/fileDownloader.ts:63-158`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/fileDownloader.ts#L63-L158
 [`js/internal/download/fileDownloader.ts:73-78`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/fileDownloader.ts#L73-L78
+[`js/internal/nodes/cryptoService.ts:218-250`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/nodes/cryptoService.ts#L218-L250
 [`js/internal/nodes/cryptoService.ts:581-590`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/nodes/cryptoService.ts#L581-L590
 [`js/internal/upload/apiService.ts:101-110`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/apiService.ts#L101-L110
 [`js/internal/upload/apiService.ts:113-134`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/apiService.ts#L113-L134

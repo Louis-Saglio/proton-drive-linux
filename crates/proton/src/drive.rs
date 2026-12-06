@@ -50,8 +50,9 @@ use crate::crypto::{
     EncryptSignedError, EncryptWithDetachedSignatureError, GenerateNodeKeyError, KeyPurpose,
     LockedPrivateKey, NameHash, NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
     UnlockWithEncryptedPassphraseError, UnlockedPrivateKey, VerificationResult, decrypt_and_verify,
-    decrypt_message, encrypt_signed, encrypt_with_detached_signature, generate_node_key, name_hash,
-    random_passphrase, session_key_of, signature_issuer, unlock_with_encrypted_passphrase,
+    decrypt_message, encrypt_signed, encrypt_with_detached_signature, generate_node_key,
+    is_generated_hash_key, name_hash, of_generated_secret, random_passphrase, session_key_of,
+    signature_issuer, unlock_with_encrypted_passphrase,
 };
 use crate::ids::{LinkId, RevisionId, ShareId, VolumeId};
 use crate::sandbox::{
@@ -476,6 +477,14 @@ pub enum SignatureFault {
     /// By a key of one of the account's addresses that a password reset retired and nobody
     /// reactivated.
     RetiredKey,
+    /// By a key of one of the account's addresses flagged compromised.
+    CompromisedKey,
+    /// Not by the node's own key, the only key that signs this part (a content key, a folder's
+    /// hash key).
+    NotByNodeKey,
+    /// A valid signature over data of a shape no Proton client writes there: likely moved from
+    /// other data the account signed (`VerificationResult::UnexpectedContent`).
+    UnexpectedContent,
     /// The key that would be checked cannot be unlocked.
     NotChecked,
 }
@@ -498,13 +507,23 @@ impl fmt::Display for SignatureFault {
                 "is by a key retired by a password reset and not recovered (reactivate the \
                  previous keys in Proton's web settings)",
             ),
+            Self::CompromisedKey => formatter.write_str(
+                "is by a key of the account flagged compromised (in Proton's web settings)",
+            ),
+            Self::NotByNodeKey => formatter.write_str("is not by the node's own key"),
+            Self::UnexpectedContent => formatter.write_str(
+                "covers data that is not what a Proton client writes there (a signature taken \
+                 from elsewhere?)",
+            ),
             Self::NotChecked => formatter.write_str("cannot be checked (the key does not unlock)"),
         }
     }
 }
 
 /// Names what is wrong with a signature `result` (`None`: valid). `signature` (detached) tells a
-/// key a password reset retired from an unknown one; `claimed` is the signer the server names.
+/// key a password reset retired, or one flagged compromised, from an unknown one: a label only,
+/// since the key ID a signature names is its writer's choice. `claimed` is the signer the server
+/// names.
 fn signature_fault(
     result: VerificationResult,
     signature: Option<&DetachedSignature>,
@@ -515,42 +534,53 @@ fn signature_fault(
         VerificationResult::Valid => None,
         VerificationResult::NotSigned => Some(SignatureFault::Missing),
         VerificationResult::Invalid => Some(SignatureFault::Invalid),
-        VerificationResult::NoKey => Some(
-            if signature
-                .and_then(signature_issuer)
-                .is_some_and(|issuer| account.is_retired_key(issuer))
-            {
-                SignatureFault::RetiredKey
-            } else {
-                SignatureFault::UnknownSigner {
-                    claimed: claimed.map(str::to_owned),
-                }
+        VerificationResult::UnexpectedContent => Some(SignatureFault::UnexpectedContent),
+        VerificationResult::NoKey => Some(match signature.and_then(signature_issuer) {
+            Some(issuer) if account.is_retired_key(issuer) => SignatureFault::RetiredKey,
+            Some(issuer) if account.is_compromised_key(issuer) => SignatureFault::CompromisedKey,
+            _ => SignatureFault::UnknownSigner {
+                claimed: claimed.map(str::to_owned),
             },
-        ),
+        }),
     }
 }
 
-/// What is wrong with the signature of a file's content key, if anything: `ContentKeyPacketSignature`
-/// over the raw session key, by the file's key (whose own chain the caller checks), or by an
-/// authenticated key of the link's own signer for older clients (`nodes/cryptoService.ts:657-664`).
+/// What is wrong with a signature that only the node's own key makes, if anything.
+fn node_key_fault(result: VerificationResult) -> Option<SignatureFault> {
+    match result {
+        VerificationResult::Valid => None,
+        VerificationResult::NotSigned => Some(SignatureFault::Missing),
+        VerificationResult::Invalid => Some(SignatureFault::Invalid),
+        VerificationResult::UnexpectedContent => Some(SignatureFault::UnexpectedContent),
+        VerificationResult::NoKey => Some(SignatureFault::NotByNodeKey),
+    }
+}
+
+/// What is wrong with the signature of a file's content key, if anything:
+/// `ContentKeyPacketSignature` over the raw session key, by the file's own key (whose chain the
+/// caller checks) and no other. The address keys are not accepted, unlike the SDKs' fallback for
+/// older clients (`nodes/cryptoService.ts:657-664`): they also sign every revision's manifest,
+/// which for a one-block file is 32 bytes the server holds, exactly an AES-256 session key, and a
+/// signature carries no context. The file key signs nothing the server sees in clear.
 fn content_key_fault(
     content_key: &crate::crypto::SessionKey,
     raw_file: Option<&RawFile>,
-    link_signer: Option<&str>,
     file_key: &UnlockedPrivateKey,
-    account: &AccountKeys,
     now: ServerTime,
 ) -> Option<SignatureFault> {
-    let signature = raw_file
+    let verification = match raw_file
         .and_then(|raw| present(raw.content_key_packet_signature.clone()))
-        .map(DetachedSignature::from_armored);
-    let mut keys: Vec<&PublicKey> = vec![file_key.public_key()];
-    keys.extend(public_keys(&own_public_keys(account, link_signer)));
-    let verification = match &signature {
+        .map(DetachedSignature::from_armored)
+    {
         None => VerificationResult::NotSigned,
-        Some(signature) => crate::crypto::verify_content_key(content_key, signature, &keys, now),
+        Some(signature) => crate::crypto::verify_content_key(
+            content_key,
+            &signature,
+            &[file_key.public_key()],
+            now,
+        ),
     };
-    signature_fault(verification, signature.as_ref(), link_signer, account)
+    node_key_fault(verification)
 }
 
 /// The signature a link of the key chain stands on.
@@ -681,6 +711,7 @@ impl UnlockedFolder {
         ParentKey {
             key: &self.key,
             chain: &self.chain,
+            kind: ParentKind::Folder,
         }
     }
 }
@@ -691,6 +722,14 @@ impl UnlockedFolder {
 struct ParentKey<'a> {
     key: &'a UnlockedPrivateKey,
     chain: &'a KeyChain,
+    kind: ParentKind,
+}
+
+/// What a node's parent key is: a folder's, or the share's (the node is the root).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentKind {
+    Folder,
+    Share,
 }
 
 /// A file as a caller last saw it: where, and with which active revision. A download or a new
@@ -1057,12 +1096,15 @@ fn decode_node_keeping_file_key(
         (Some(folder), Ok(key)) => Some(match present(folder.node_hash_key.clone()) {
             None => Err(HashKeyError::Missing),
             Some(armored) => {
-                // Signed by the node key (recent SDKs) or by the address key (older clients, C#
-                // roots): both are accepted (docs/protocol/04-nodes-and-keys.md § Signing
-                // address). The node key vouches for nothing unless its own chain holds, which
-                // `UnlockedFolder::writable` checks first.
+                // The node key signs it (both SDKs); the address key only at the root of a
+                // volume the C# SDK created (`VolumeOperations.cs:228-260`). Nowhere else is an
+                // address key accepted: it also signs manifests, 32 bytes the server holds, the
+                // very shape of a C# hash key. The node key vouches for nothing unless its own
+                // chain holds, which `UnlockedFolder::writable` checks first.
                 let mut verification_keys = vec![key.public_key()];
-                verification_keys.extend(signer_keys.iter().copied());
+                if parent.kind == ParentKind::Share {
+                    verification_keys.extend(signer_keys.iter().copied());
+                }
                 match decrypt_and_verify(
                     &ArmoredMessage::from_armored(armored),
                     &[key],
@@ -1070,7 +1112,11 @@ fn decode_node_keeping_file_key(
                     now,
                 ) {
                     Ok((plaintext, verification)) => {
-                        signatures.hash_key = Some(verification);
+                        signatures.hash_key = Some(of_generated_secret(
+                            verification,
+                            plaintext.expose(),
+                            is_generated_hash_key,
+                        ));
                         Ok(NameHashKey::from_plaintext(plaintext))
                     }
                     Err(error) => Err(HashKeyError::Undecryptable(error)),
@@ -1078,9 +1124,14 @@ fn decode_node_keeping_file_key(
             }
         }),
     };
-    let hash_key_fault = signatures.hash_key.and_then(|verification| {
-        signature_fault(verification, None, signature_email.as_deref(), account)
-    });
+    let hash_key_fault = signatures
+        .hash_key
+        .and_then(|verification| match parent.kind {
+            ParentKind::Folder => node_key_fault(verification),
+            ParentKind::Share => {
+                signature_fault(verification, None, signature_email.as_deref(), account)
+            }
+        });
 
     let (node_key_status, folder, file_key) = match (node_key, hash_key) {
         (Ok(key), Some(hash_key)) => (
@@ -1233,7 +1284,11 @@ pub fn open_my_files(
         now,
     )
     .map_err(|error| match error {
-        UnlockWithEncryptedPassphraseError::Passphrase(_) => OpenMyFilesError::DriveLocked,
+        // A reset leaves the address's previous keys inactive: only then is a passphrase none of
+        // its keys opens the reset's doing, and not a key that failed or a garbled passphrase.
+        UnlockWithEncryptedPassphraseError::Passphrase(_) if address.has_retired_keys() => {
+            OpenMyFilesError::DriveLocked
+        }
         other => OpenMyFilesError::ShareKey(other),
     })?;
     let share_chain = match signature_fault(
@@ -1257,6 +1312,7 @@ pub fn open_my_files(
         ParentKey {
             key: &share_key,
             chain: &share_chain,
+            kind: ParentKind::Share,
         },
         account,
         now,
@@ -2013,9 +2069,13 @@ fn is_as_expected(expected: &RemoteNode, raw: &RawLinkDetails, expectation: Expe
 
 /// Whether the current name of a node, as just read, is one an own key signed: a rename or a
 /// move encrypts the new name under the session key of this one, which a name the server made
-/// would let it read.
+/// would let it read. The signature alone does not tell: the server may wrap a detached
+/// signature over other data the account signed into a message of its own. So the name must
+/// also be one Linux can hold and the very name the caller saw (`seen`), which rules out the
+/// binary data the account signs (manifests); see `DEVELOPER_GUIDE` § Known limits for text.
 fn authenticated_name(
     current: &RawLinkDetails,
+    seen: &RemoteNode,
     parent: &UnlockedFolder,
     account: &AccountKeys,
     now: ServerTime,
@@ -2028,7 +2088,25 @@ fn authenticated_name(
         &keys,
         now,
     ) {
-        Ok((_, verification)) => signature_fault(verification, None, claimed.as_deref(), account),
+        Ok((plaintext, verification)) => {
+            let is_seen_name = |plaintext: &[u8]| {
+                std::str::from_utf8(plaintext).is_ok_and(|text| {
+                    NewName::new(text.to_owned()).is_ok()
+                        && seen.name.as_ref().is_ok_and(|name| name.as_str() == text)
+                })
+            };
+            signature_fault(
+                match verification {
+                    VerificationResult::Valid if !is_seen_name(plaintext.expose()) => {
+                        VerificationResult::UnexpectedContent
+                    }
+                    other => other,
+                },
+                None,
+                claimed.as_deref(),
+                account,
+            )
+        }
         Err(_) => Some(SignatureFault::Invalid),
     };
     match fault {
@@ -2570,7 +2648,7 @@ impl DriveClient<'_> {
             .server_time()
             .ok_or(RenameError::NoServerTime)?;
         let signer = share_signer(self.account, self.my_files).ok_or(RenameError::NoSigningKey)?;
-        authenticated_name(current, parent, self.account, now)
+        authenticated_name(current, node, parent, self.account, now)
             .map_err(RenameError::Unauthenticated)?;
         let session_key = session_key_of(
             &ArmoredMessage::from_armored(current.link.name.clone()),
@@ -2755,7 +2833,7 @@ impl DriveClient<'_> {
             .ok_or(MoveNodeError::NoServerTime)?;
         let signer =
             share_signer(self.account, self.my_files).ok_or(MoveNodeError::NoSigningKey)?;
-        authenticated_name(current, parent, self.account, now)
+        authenticated_name(current, node, parent, self.account, now)
             .map_err(MoveNodeError::Unauthenticated)?;
         let name_session_key = session_key_of(
             &ArmoredMessage::from_armored(current.link.name.clone()),

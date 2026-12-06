@@ -766,6 +766,10 @@ impl RemoteDrive for MemoryDrive {
         })
     }
 
+    fn root_authenticity(&self) -> Authenticity {
+        Authenticity::Verified
+    }
+
     fn latest_event(&mut self) -> Result<EventCursor, LatestEventError> {
         self.requests.events += 1;
         if self.stream_unavailable {

@@ -499,6 +499,16 @@ impl RemoteDrive for ProtonDrive<'_> {
         }
     }
 
+    fn root_authenticity(&self) -> Authenticity {
+        let writable = self.root.folder().map_or(Ok(()), UnlockedFolder::writable);
+        match self.root.node().chain.check().and(writable) {
+            Ok(()) => Authenticity::Verified,
+            Err(link) => {
+                Authenticity::Unverified(format!("{link}: pdrive writes nothing in or under it"))
+            }
+        }
+    }
+
     fn observe_root(&mut self) -> Result<RemoteRootObservation, ObserveRootError> {
         let root_link = self.root_link().clone();
         let state = read_link_states(self.client, self.my_files, std::slice::from_ref(&root_link))
@@ -1110,6 +1120,9 @@ fn authenticity(node: &RemoteNode) -> Authenticity {
                 VerificationResult::Invalid => "does not verify",
                 VerificationResult::NotSigned => "is missing",
                 VerificationResult::NoKey => "is by a key that is not the account's",
+                VerificationResult::UnexpectedContent => {
+                    "covers data that is not what a Proton client writes there"
+                }
             };
             Authenticity::Unverified(format!("the signature of its {part} {result}"))
         }

@@ -784,12 +784,7 @@ fn a_content_key_signature_that_does_not_verify_stops_the_download() {
         .unwrap();
 
     for (link_id, expected) in [
-        (
-            &first,
-            SignatureFault::UnknownSigner {
-                claimed: Some("alice@proton.test".to_owned()),
-            },
-        ),
+        (&first, SignatureFault::NotByNodeKey),
         (&third, SignatureFault::Missing),
     ] {
         match opened.download(link_id) {

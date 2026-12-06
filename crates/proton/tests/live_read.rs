@@ -208,6 +208,7 @@ struct SignatureCounts {
     invalid: usize,
     not_signed: usize,
     no_key: usize,
+    unexpected_content: usize,
     absent: usize,
 }
 
@@ -218,6 +219,7 @@ impl SignatureCounts {
             Some(VerificationResult::Invalid) => self.invalid += 1,
             Some(VerificationResult::NotSigned) => self.not_signed += 1,
             Some(VerificationResult::NoKey) => self.no_key += 1,
+            Some(VerificationResult::UnexpectedContent) => self.unexpected_content += 1,
             None => self.absent += 1,
         }
     }
