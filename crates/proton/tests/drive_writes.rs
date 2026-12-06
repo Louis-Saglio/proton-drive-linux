@@ -9,16 +9,18 @@ mod common;
 
 use common::{alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::{
-    FakeProton, FileSpec, InspectedNode, KeyMaterial, RecordedRequest, SignatureCheck, inspect_node,
+    Damage, FakeProton, FileSpec, Forgery, InspectedNode, KeyMaterial, RecordedRequest,
+    SignatureCheck, inspect_node,
 };
 use pdrive_proton::account::{AccountKeys, fetch_user_info, unlock_account_keys};
 use pdrive_proton::api::{ApiCode, Method, Route, SendError};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, ChangeTrashStateError, CheckDownloadError, CreateFolderError,
-    CreateFolderInError, CreateTestFolderError, DriveClient, ListedNode, MAX_NODES_PER_BATCH,
-    MoveNodeError, MyFiles, NewName, NodeKind, NodeState, RemoteNode, RenameError, TrashError,
-    UnlockedFolder, create_test_folder, list_folder, open_my_files,
+    BatchOutcome, BrokenLink, ChainPart, ChangeTrashStateError, CheckDownloadError,
+    CreateFolderError, CreateFolderInError, CreateTestFolderError, DriveClient, KeyChain,
+    ListedNode, MAX_NODES_PER_BATCH, MoveNodeError, MyFiles, NewName, NodeKind, NodeState,
+    RemoteNode, RenameError, SignatureFault, TrashError, UnlockedFolder, create_test_folder,
+    list_folder, open_my_files,
 };
 use pdrive_proton::ids::LinkId;
 use pdrive_proton::sandbox::{
@@ -130,8 +132,13 @@ impl Opened {
             .into_iter()
             .skip(since)
             .filter(|request| {
-                !(request.method == "GET"
-                    || (request.method == "POST" && request.path.ends_with("/links")))
+                // `POST drive/v2/volumes/{id}/links` is a batch read despite its method.
+                let is_links_batch = request.method == "POST"
+                    && matches!(
+                        request.path.split('/').collect::<Vec<_>>().as_slice(),
+                        ["drive", "v2", "volumes", _, "links"]
+                    );
+                !(request.method == "GET" || is_links_batch)
             })
             .collect()
     }
@@ -144,8 +151,8 @@ fn readable_and_signed(node: &RemoteNode) {
     assert_eq!(node.signatures.name, Some(VerificationResult::Valid));
 }
 
-/// Signatures and `NameHash` as an official client checks them. (The fake's own trees use
-/// another passphrase format; what pdrive creates is checked for the SDKs' format separately.)
+/// Signatures and `NameHash` as an official client checks them. (The passphrase format of what
+/// pdrive creates is checked separately: `sdk_format`.)
 fn well_formed(inspected: &InspectedNode, expected_name: &str) {
     assert_eq!(inspected.name, expected_name);
     assert_eq!(
@@ -184,6 +191,188 @@ fn api_code(error: &RequestError) -> Option<ApiCode> {
         RequestError::Send(SendError::Api { failure, .. }) => failure.code,
         _ => None,
     }
+}
+
+// ----- An unauthenticated key chain -----
+
+/// The fault a write must name: `part` of node `node` (`None`: the share) is by a key that is
+/// not the account's.
+fn by_stranger(node: Option<&LinkId>, part: ChainPart) -> BrokenLink {
+    BrokenLink {
+        node: node.cloned(),
+        part,
+        fault: SignatureFault::UnknownSigner {
+            claimed: Some("alice@proton.test".to_owned()),
+        },
+    }
+}
+
+/// A share key the server made itself, its passphrase signed by a key of its own.
+/// Everything still reads (the server holds the key, so it reads too), and is reported; nothing
+/// is written under it, before a single request: what pdrive would encrypt there, the server
+/// could read.
+#[test]
+fn nothing_is_written_under_a_share_key_the_account_never_signed() {
+    let opened = open(|drive| {
+        let root = drive.root();
+        drive.folder(&root, "a").unwrap();
+        drive.folder(&root, "b").unwrap();
+        drive.forge_share(&Forgery::Stranger).unwrap();
+    });
+    let drive = opened.drive();
+    let a = opened.child(opened.root(), "a");
+    let b = opened.child(opened.root(), "b");
+    let expected = by_stranger(None, ChainPart::Share);
+    assert_eq!(opened.root().writable(), Err(expected.clone()));
+    assert_eq!(a.node().chain, KeyChain::Broken(expected.clone()));
+    assert_eq!(opened.names(opened.root()), ["a", "b"]);
+    let before = opened.request_count();
+
+    match drive.create_folder(opened.root(), &name("new")) {
+        Err(CreateFolderError::Create(CreateFolderInError::Unauthenticated(link))) => {
+            assert_eq!(link, expected);
+        }
+        other => panic!("{other:?}"),
+    }
+    match drive.rename(a.node(), opened.root(), &name("c")) {
+        Err(RenameError::Unauthenticated(link)) => assert_eq!(link, expected),
+        other => panic!("{other:?}"),
+    }
+    match drive.move_node(a.node(), opened.root(), b.folder().unwrap(), &name("a")) {
+        Err(MoveNodeError::Unauthenticated(link)) => assert_eq!(link, expected),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.request_count(), before);
+}
+
+/// One level down: a folder key the server swapped for its own, its passphrase signed
+/// by a key of its own. Its siblings stay writable; nothing is created, renamed or moved in or
+/// under it, and it is not moved either (the move would carry the forged key into a sound
+/// folder). Trashing it encrypts nothing, and stays allowed.
+#[test]
+fn nothing_is_written_under_a_node_key_the_account_never_signed() {
+    let mut forged = String::new();
+    let opened = open(|drive| {
+        let root = drive.root();
+        forged = drive.folder(&root, "forged").unwrap();
+        drive.folder(&forged, "inner").unwrap();
+        drive.folder(&root, "sound").unwrap();
+        drive.forge_node(&forged, &Forgery::Stranger).unwrap();
+    });
+    let drive = opened.drive();
+    let forged_folder = opened.child(opened.root(), "forged");
+    let sound = opened.child(opened.root(), "sound");
+    let inner = opened.child(forged_folder.folder().unwrap(), "inner");
+    let expected = by_stranger(Some(&id(&forged)), ChainPart::NodeKey);
+    assert_eq!(
+        forged_folder.node().chain,
+        KeyChain::Broken(expected.clone())
+    );
+    assert_eq!(inner.node().chain, KeyChain::Broken(expected.clone()));
+    assert_eq!(sound.node().chain, KeyChain::Authenticated);
+    let before = opened.request_count();
+
+    match drive.create_folder(forged_folder.folder().unwrap(), &name("new")) {
+        Err(CreateFolderError::Create(CreateFolderInError::Unauthenticated(link))) => {
+            assert_eq!(link, expected);
+        }
+        other => panic!("{other:?}"),
+    }
+    match drive.move_node(
+        sound.node(),
+        opened.root(),
+        forged_folder.folder().unwrap(),
+        &name("sound"),
+    ) {
+        Err(MoveNodeError::Unauthenticated(link)) => assert_eq!(link, expected),
+        other => panic!("{other:?}"),
+    }
+    match drive.move_node(
+        forged_folder.node(),
+        opened.root(),
+        sound.folder().unwrap(),
+        &name("forged"),
+    ) {
+        Err(MoveNodeError::Unauthenticated(link)) => assert_eq!(link, expected),
+        other => panic!("{other:?}"),
+    }
+    match drive.rename(inner.node(), forged_folder.folder().unwrap(), &name("x")) {
+        Err(RenameError::Unauthenticated(link)) => assert_eq!(link, expected),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.request_count(), before);
+
+    drive
+        .create_folder(sound.folder().unwrap(), &name("still writable"))
+        .unwrap();
+    let report = drive.trash(&[forged_folder.node()]).unwrap();
+    assert_eq!(report, [(id(&forged), BatchOutcome::Done)]);
+}
+
+/// A rename or a move reuses the current name's session key: under a name the server wrote
+/// (unsigned, or signed by a key of its own), the new name would be encrypted with a key the
+/// server knows. Nothing is sent, whatever the node's `CreateTime` (a 2020 one included: the
+/// server sets it too).
+#[test]
+fn a_name_the_account_never_signed_is_neither_renamed_nor_moved() {
+    let mut ids = Vec::new();
+    let opened = open(|drive| {
+        let root = drive.root();
+        for (name, damage) in [
+            ("unsigned", Damage::UnsignedName),
+            ("by-stranger", Damage::NameSignedByStranger),
+        ] {
+            ids.push(drive.damaged(&root, name, None, damage).unwrap());
+        }
+        drive.folder(&root, "target").unwrap();
+    });
+    // Created before names were signed, as the server says: the server says so alone.
+    let unsigned = ids[0].clone();
+    opened
+        .fake
+        .change_drive(|drive| {
+            for link in &mut drive.links {
+                if link.link_id == unsigned {
+                    link.create_time = 1_577_836_800;
+                }
+            }
+        })
+        .unwrap();
+    let drive = opened.drive();
+    let target = opened.child(opened.root(), "target");
+    let before = opened.request_count();
+
+    for (wanted, fault) in [
+        ("unsigned", SignatureFault::Missing),
+        (
+            "by-stranger",
+            SignatureFault::UnknownSigner {
+                claimed: Some("alice@proton.test".to_owned()),
+            },
+        ),
+    ] {
+        let node = opened.child(opened.root(), wanted);
+        assert_eq!(node.node().chain, KeyChain::Authenticated, "{wanted}");
+        let expected = BrokenLink {
+            node: Some(node.node().link_id.clone()),
+            part: ChainPart::Name,
+            fault,
+        };
+        match drive.rename(node.node(), opened.root(), &name("renamed")) {
+            Err(RenameError::Unauthenticated(link)) => assert_eq!(link, expected),
+            other => panic!("{other:?}"),
+        }
+        match drive.move_node(
+            node.node(),
+            opened.root(),
+            target.folder().unwrap(),
+            &name(wanted),
+        ) {
+            Err(MoveNodeError::Unauthenticated(link)) => assert_eq!(link, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(opened.writes_since(before), []);
 }
 
 // ----- Creating a folder -----

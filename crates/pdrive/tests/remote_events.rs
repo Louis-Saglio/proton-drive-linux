@@ -107,6 +107,9 @@ impl RemoteDrive for Hooked {
     ) -> Result<pdrive_engine::guards::RemoteRootObservation, ObserveRootError> {
         self.drive.observe_root()
     }
+    fn root_authenticity(&self) -> pdrive_engine::remote_decision::Authenticity {
+        self.drive.root_authenticity()
+    }
     fn latest_event(&mut self) -> Result<EventCursor, LatestEventError> {
         self.drive.latest_event()
     }

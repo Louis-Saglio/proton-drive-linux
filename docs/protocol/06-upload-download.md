@@ -340,6 +340,16 @@ these differences [V] [`js/internal/upload/manager.ts:341-369`]: no key generate
 the existing `NodeKey` and content session key are reused, so the block format follows the file's
 first revision; no `Name`, `Hash` or `MIMEType`; on failure only the draft revision is deleted (E9).
 
+The reused session key is the one decrypted when the node was loaded, whose
+`ContentKeyPacketSignature` check only reports an author problem: the JS SDK uploads a new revision
+under it without blocking on that signature [V] [`js/internal/upload/manager.ts:341-369`]
+[`js/internal/nodes/cryptoService.ts:218-250`]. A `ContentKeyPacket` needs nothing but the
+file's public key to be made, so a server that substituted its own would read every revision
+uploaded after. pdrive requires the signature to be valid under the file's own (authenticated)
+key, and no other key, before anything is sent ([Verification](#verification) says why); the copy
+returned by the verification data (U4) must decrypt to that same key, else the upload stops before
+any block and its draft is deleted.
+
 ### Optimistic control
 
 The guard is `CurrentRevisionID` at **draft creation**; the commit carries none. The schema documents
@@ -480,6 +490,17 @@ Seeking needs `BlockSizes`: position → block index and offset by accumulation;
 checks neither block hashes nor the manifest [V]
 [`js/internal/download/fileDownloader.ts:63-158`].
 
+pdrive differs: before any block is fetched, the file's key chain, its `ContentKeyPacketSignature`
+(by the file's key or an own authenticated address key, as older clients signed it) and its
+manifest signature (by the account's own authenticated address keys only: never keys fetched for
+another address, never the node key standing in for a missing signer) must all be valid, and the
+content is written out only once the manifest verifies. The address key is accepted for the
+content key here only: the manifest signs the hashes of the encrypted blocks, so a content key
+the server substituted cannot decrypt them. A new revision, which encrypts under the key, takes
+the file's key alone: a manifest is signed by the address key, and for a one-block file without
+thumbnails it is 32 bytes the server holds, exactly an AES-256 session key; a signature carries
+no context, so an address-key signature would let such a manifest pass for a content key.
+
 ## Comparing without downloading
 
 | Data | Where | Nature |
@@ -562,6 +583,7 @@ clients: at most 5 file uploads (JS), 6 block transfers in total (C#), 4 file tr
 [`js/internal/download/cryptoService.ts:32-125`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/cryptoService.ts#L32-L125
 [`js/internal/download/fileDownloader.ts:63-158`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/fileDownloader.ts#L63-L158
 [`js/internal/download/fileDownloader.ts:73-78`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/download/fileDownloader.ts#L73-L78
+[`js/internal/nodes/cryptoService.ts:218-250`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/nodes/cryptoService.ts#L218-L250
 [`js/internal/nodes/cryptoService.ts:581-590`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/nodes/cryptoService.ts#L581-L590
 [`js/internal/upload/apiService.ts:101-110`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/apiService.ts#L101-L110
 [`js/internal/upload/apiService.ts:113-134`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/apiService.ts#L113-L134

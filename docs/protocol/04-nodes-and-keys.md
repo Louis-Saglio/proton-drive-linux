@@ -243,7 +243,9 @@ With the loaded link and its parent key [V]
    the user's own volume created before 2023 whose check fails, the JS SDK retries with every key of
    every address [`js/internal/nodes/cryptoService.ts:647-709`]. Revision `XAttr`
    = P7 with the node key, checked with the keys of the revision's `SignatureEmail` (else the node
-   key).
+   key). The session key decrypted here is the one a new revision reuses, whatever its signature
+   check said [V] [`js/internal/upload/manager.ts:341-369`]
+   ([New revision](06-upload-download.md#new-revision-of-an-existing-file)).
 
 A node whose parent key cannot be obtained comes out "degraded": name and authors in error [V]
 [`js/internal/nodes/nodesAccess.ts:335-403`].
@@ -256,6 +258,44 @@ verification for … failed") [V] [`js/internal/errors.ts:17-43`], and a
 `verificationError` metric is sent, so these cases exist in production [V]
 [`js/internal/nodes/cryptoReporter.ts:60-95`]. The C# SDK applies none of the date
 tolerances. [O] On a real account, every signature of every node read was valid.
+
+pdrive reports the same problems but, having no one to judge a warning, refuses writes under a
+node whose key chain is not authenticated by the account's own active keys, and downloads that do
+not verify (DEVELOPER_GUIDE § Talking to Proton). Signatures here carry no context, and the same
+address and user keys sign data the server holds in clear (manifests, other Proton
+applications' signed parts): pdrive counts a secret's signature only if the secret has the shape
+the clients generate (P1 for passphrases; P1 or 32 bytes for a hash key, the C# SDK's being raw
+bytes [V] [`cs/Cryptography/CryptoGenerator.cs:28-31`]) and, for a content key a new revision
+encrypts under or a hash key, only if the node's own key made it (the address key only for a
+root's hash key, which the C# SDK signs with it [V] [`cs/Volumes/VolumeOperations.cs:228-260`]; a
+download also accepts an own address key for the content key, the manifest vouching for the
+blocks). Older iOS and Android clients signed every folder's hash key with the address key
+[V] [`js/crypto/driveCrypto.ts:524-529`]; below the root, pdrive refuses those by decision, so
+nothing is created, renamed or moved in such folders (DEVELOPER_GUIDE § Known limits).
+
+## Password reset
+
+What a password reset does to Drive, read in the web client (Drive app, `useDefaultShare`,
+`useLockedVolume`; the account's key reactivation) [V], the server's side not observed [S]:
+
+1. The reset revokes every session and makes every user and address key inactive; new keys are
+   made. The volume and its shares become locked (volume `State` 3): their passphrases stay
+   encrypted to keys nobody can unlock any more [S].
+2. Opening Drive in the web app, with no active regular volume, calls `POST drive/volumes`
+   ([S-VOLCREATE](#s-volcreate-creating-the-volume)), which reactivates the locked volume with a
+   **new, empty root share and folder**; the old tree stays locked beside it [V].
+3. To get the files back, the user reactivates the previous keys (old password, recovery phrase or
+   file, trusted device). A reactivated user key comes back active, locked with the current key
+   passphrase; a reactivated address key gets a new token signed by the current user key [V].
+   Both then unlock and are authenticated through the normal chain.
+4. The web app restores the locked tree as a folder under the new root: its passphrase
+   re-encrypted and re-signed with the current address key, everything below it keeping the
+   signatures of the reactivated keys [V].
+
+Until stage 2, `my-files` answers 2501, or its share passphrase opens with no active key [S]. A
+key never reactivated stays inactive: what it signed verifies with no authenticated key.
+pdrive names each stage and stops where only the user can act: a locked Drive is a named stop, a
+new root stops the root guard, and pdrive never calls `POST drive/volumes`.
 
 ## Names
 
@@ -376,6 +416,7 @@ needs no device.
 [`cs/Cryptography/CryptoGenerator.cs:28-31`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Cryptography/CryptoGenerator.cs#L28-L31
 [`cs/Nodes/NodeOperations.cs:340-348`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Nodes/NodeOperations.cs#L340-L348
 [`cs/Serialization/Iso8601DateTimeOffsetResultJsonConverter.cs:36-46`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Serialization/Iso8601DateTimeOffsetResultJsonConverter.cs#L36-L46
+[`cs/Volumes/VolumeOperations.cs:228-260`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/cs/src/Proton.Drive.Sdk/Volumes/VolumeOperations.cs#L228-L260
 [`driveTypes.ts:3194-3203`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3194-L3203
 [`driveTypes.ts:3312-3325`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3312-L3325
 [`driveTypes.ts:3443-3457`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/apiService/driveTypes.ts#L3443-L3457
@@ -397,6 +438,7 @@ needs no device.
 [`js/crypto/driveCrypto.ts:418-440`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L418-L440
 [`js/crypto/driveCrypto.ts:418-590`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L418-L590
 [`js/crypto/driveCrypto.ts:442-447`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L442-L447
+[`js/crypto/driveCrypto.ts:524-529`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L524-L529
 [`js/crypto/driveCrypto.ts:67-147`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L67-L147
 [`js/integration-tests/nodesCrypto.test.ts:128`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/integration-tests/nodesCrypto.test.ts#L128
 [`js/integration-tests/nodesCrypto.test.ts:196`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/integration-tests/nodesCrypto.test.ts#L196
@@ -439,4 +481,5 @@ needs no device.
 [`js/internal/shares/manager.ts:76-80`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/shares/manager.ts#L76-L80
 [`js/internal/shares/manager.ts:96-114`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/shares/manager.ts#L96-L114
 [`js/internal/uids.ts:1-78`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/uids.ts#L1-L78
+[`js/internal/upload/manager.ts:341-369`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/internal/upload/manager.ts#L341-L369
 [`windows-drive/…/Proton.Drive.Sdk.Sync.Shared/MappingType.cs:3-40`]: https://github.com/ProtonDriveApps/windows-drive/blob/123f65d8aa2338ee2649e4e3d21b8beb8429eb2a/sync/cs/src/Proton.Drive.Sdk.Sync.Shared/MappingType.cs#L3-L40

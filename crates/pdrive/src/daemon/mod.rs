@@ -282,9 +282,11 @@ fn open_target(connected: &Connected) -> Opened<'_> {
                      in again"
                         .to_owned(),
                 ),
-                OpenRemoteError::MyFiles(OpenMyFilesError::NoDriveVolume) => {
-                    ConnectionEnd::Attention(error.to_string())
-                }
+                // Only the user can open Drive on the web or recover the keys after a password
+                // reset: never worked around (no volume is ever created).
+                OpenRemoteError::MyFiles(
+                    OpenMyFilesError::NoDriveVolume | OpenMyFilesError::DriveLocked,
+                ) => ConnectionEnd::Attention(error.to_string()),
                 _ => ConnectionEnd::Refused(error.to_string()),
             });
         }
@@ -947,7 +949,7 @@ impl Control {
         let now = self.clock.now();
         let recovery = sync::recover(&mut self.db, local, now, &mut |report| match report {
             Report::Done(effect) => Log::info(&effect.to_string()),
-            Report::Problem(problem) => Log::warn(&format!("Not synced: {problem}")),
+            Report::Problem(problem) => Log::warn(&format!("{}: {problem}", problem.label())),
             Report::Pending(_) => {}
         })
         .map_err(RecoverOnceError)?;
@@ -1061,7 +1063,7 @@ impl Control {
             }
             let line = problem.to_string();
             if !self.reported.contains(&line) {
-                Log::warn(&format!("Not synced: {line}"));
+                Log::warn(&format!("{}: {line}", problem.label()));
             }
             if shown.insert(line.clone()) {
                 let about = problem.about();

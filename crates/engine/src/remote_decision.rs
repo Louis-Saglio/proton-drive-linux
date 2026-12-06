@@ -54,6 +54,16 @@ pub enum MirrorName {
     Undecryptable,
 }
 
+/// What the node's own signatures say, checked against the account's own keys only. The node is
+/// read either way; what is not verified is reported, and the remote adapter writes nothing
+/// under a key whose chain is not authenticated (`DEVELOPER_GUIDE` § Talking to Proton).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authenticity {
+    Verified,
+    /// The first problem, as shown to the user.
+    Unverified(String),
+}
+
 /// Whether the node is in the synced folder, or the verdict that says why it is not anymore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorPresence {
@@ -95,6 +105,7 @@ pub struct MirrorNode {
     pub kind: MirrorKind,
     pub presence: MirrorPresence,
     pub seen_generation: Generation,
+    pub authenticity: Authenticity,
 }
 
 /// The completeness of a folder the mirror has just learnt of, until its children are listed.
@@ -314,7 +325,11 @@ pub struct Placement {
 /// What a read by ID says of an active node, decrypted as far as possible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadState {
-    Active { name: MirrorName, kind: MirrorKind },
+    Active {
+        name: MirrorName,
+        kind: MirrorKind,
+        authenticity: Authenticity,
+    },
     Trashed,
     Draft,
 }
@@ -539,7 +554,7 @@ pub fn decide(
             Decision::Drop
         };
     };
-    let (name, kind) = match &read.state {
+    let (name, kind, authenticity) = match &read.state {
         ReadState::Draft => {
             // An event exists only once a file is committed: a draft is a read that lags.
             return if line.reason.expects_presence() || tracked.is_some() {
@@ -555,7 +570,11 @@ pub fn decide(
                 Decision::Drop
             };
         }
-        ReadState::Active { name, kind } => (name, kind),
+        ReadState::Active {
+            name,
+            kind,
+            authenticity,
+        } => (name, kind, authenticity),
     };
     let parent = match (scope, &read.parent) {
         (Scope::Unsettled, _) => return retry(),
@@ -617,6 +636,7 @@ pub fn decide(
                 kind,
                 presence: MirrorPresence::Active,
                 seen_generation: generation,
+                authenticity: authenticity.clone(),
             },
             scan,
         };
@@ -659,10 +679,12 @@ pub fn decide(
         kind,
         presence: MirrorPresence::Active,
         seen_generation: generation,
+        authenticity: authenticity.clone(),
     };
     let same = node.parent == known.parent
         && node.name == known.name
         && node.kind == known.kind
+        && node.authenticity == known.authenticity
         && known.presence == MirrorPresence::Active;
     if same {
         // How the echo of pdrive's own writes is absorbed (invariant S8,

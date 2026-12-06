@@ -21,8 +21,8 @@ use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_acc
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     CheckSandboxError, DeclaredCheck, DownloadError, DownloadReport, DownloadSeenError,
-    DriveClient, ListedNode, MyFiles, NodeState, Sha1Digest, UnlockedFolder, list_folder,
-    open_my_files,
+    DriveClient, ListedNode, MyFiles, NodeState, Sha1Digest, SignatureFault, UnlockedFolder,
+    list_folder, open_my_files,
 };
 use pdrive_proton::ids::LinkId;
 use pdrive_proton::sandbox::{AncestryRefusal, PrecheckNodeRefusal, Sandbox};
@@ -191,7 +191,6 @@ fn every_size_and_both_formats_download_and_verify() {
             assert_eq!(report.blocks, expected.len().div_ceil(BLOCK_SIZE));
             assert_eq!(report.declared_size, DeclaredCheck::Matched);
             assert_eq!(report.declared_sha1, DeclaredCheck::Matched);
-            assert_eq!(report.content_key_signature, VerificationResult::Valid);
         }
     }
 }
@@ -384,13 +383,15 @@ fn a_manifest_that_does_not_verify_stops_everything_before_any_block() {
         .unwrap();
 
     for (link_id, expected) in ids.iter().zip([
-        VerificationResult::NoKey,
-        VerificationResult::NotSigned,
-        VerificationResult::Invalid,
+        SignatureFault::UnknownSigner {
+            claimed: Some("alice@proton.test".to_owned()),
+        },
+        SignatureFault::Missing,
+        SignatureFault::Invalid,
     ]) {
         match opened.download(link_id) {
-            Err(DownloadError::Seen(DownloadSeenError::Manifest(result))) => {
-                assert_eq!(result, expected);
+            Err(DownloadError::Seen(DownloadSeenError::Manifest(fault))) => {
+                assert_eq!(fault, expected);
             }
             other => panic!("{other:?}"),
         }
@@ -636,77 +637,62 @@ fn thumbnails_come_first_in_the_manifest_sorted_by_type() {
     assert_same(&written, &bytes);
 }
 
+/// In "My files", only the account's own addresses vouch for content: another user's keys could
+/// only come from the server, which would then choose who signs. Such a file, or one without a
+/// signer (whose manifest the file's own key, which the server can make, would sign), is not
+/// downloaded, and nobody is asked for keys.
 #[test]
-fn a_file_signed_by_another_user_verifies_with_their_public_keys_fetched_once() {
-    let (bob, bob_key) = other_user("bob@proton.test").unwrap();
-    let (carol, _) = other_user("carol@proton.test").unwrap();
-    let (mut compromised, dave_key) = other_user("dave@proton.test").unwrap();
-    compromised.public_keys[0].1 = 2;
-    let (_, erin_key) = other_user("erin@proton.test").unwrap();
+fn a_file_signed_by_another_user_or_by_nobody_named_is_not_downloaded() {
+    let bob_key = other_user("bob@proton.test").unwrap();
     let mut ids = Vec::new();
     let bytes = content(1_500, 8);
-    let (user, _) = alice_with_drive_and_key(|builder| {
+    let opened = open(|builder| {
         let root = builder.root();
-        for (name, key, email) in [
-            ("by-bob", &bob_key, "bob@proton.test"),
-            ("by-bob-too", &bob_key, "bob@proton.test"),
-            // Signed by Bob but claiming to be Carol, whose key Proton gives.
-            ("not-by-carol", &bob_key, "carol@proton.test"),
-            ("by-compromised-dave", &dave_key, "dave@proton.test"),
-            // Erin is unknown to Proton.
-            ("by-erin", &erin_key, "erin@proton.test"),
-        ] {
-            let options = ContentOptions {
-                signer: RevisionSigner::OtherUser {
-                    key: Box::new(key.clone()),
-                    email: email.to_owned(),
-                },
-                ..ContentOptions::current()
-            };
-            ids.push(
-                builder
-                    .file_with_content(&root, name, &bytes, &options)
-                    .unwrap(),
-            );
-        }
+        let options = ContentOptions {
+            signer: RevisionSigner::OtherUser {
+                key: Box::new(bob_key.clone()),
+                email: "bob@proton.test".to_owned(),
+            },
+            ..ContentOptions::current()
+        };
+        ids.push(
+            builder
+                .file_with_content(&root, "by-bob", &bytes, &options)
+                .unwrap(),
+        );
+        ids.push(
+            builder
+                .file_with_content(&root, "anonymous", &bytes, &ContentOptions::current())
+                .unwrap(),
+        );
     });
-    let opened = open_user(FakeUser {
-        other_users: vec![bob, carol, compromised],
-        ..user
-    });
-    let drive = opened.drive();
-    let is_key_lookup = |request: &RecordedRequest| request.path.starts_with("core/v4/keys/all");
+    let anonymous = ids[1].clone();
+    opened
+        .fake
+        .change_drive(|drive| revision_of(drive, &anonymous).signature_email = None)
+        .unwrap();
 
-    for link_id in &ids[..2] {
-        let (written, _) = opened
-            .download_with(&drive, opened.root(), link_id)
-            .unwrap();
-        assert_same(&written, &bytes);
-    }
-    assert_eq!(opened.count(is_key_lookup), 1);
-    for link_id in &ids[2..] {
-        match opened.download_with(&drive, opened.root(), link_id) {
-            Err(DownloadError::Seen(DownloadSeenError::Manifest(VerificationResult::NoKey))) => {}
+    for (link_id, claimed) in ids.iter().zip([Some("bob@proton.test".to_owned()), None]) {
+        match opened.download(link_id) {
+            Err(DownloadError::Seen(DownloadSeenError::Manifest(
+                SignatureFault::UnknownSigner { claimed: named },
+            ))) => assert_eq!(named, claimed),
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(opened.count(is_key_lookup), 4);
-    assert!(
-        opened
-            .fake
-            .requests()
-            .iter()
-            .any(|request| request.path
-                == "core/v4/keys/all?Email=erin%40proton.test&InternalOnly=1")
+    assert_eq!(opened.count(is_block_fetch), 0);
+    assert_eq!(
+        opened.count(|request| request.path.starts_with("core/v4/keys")),
+        0
     );
 }
 
-/// A file written before a password reset: its manifest and attributes are signed by an address
-/// key that is now inactive, and locked for good (its token is encrypted to the user key of that
-/// time, inactive too). Its public part still verifies them, as the web client does with every
-/// key of an own address (`drive/internal/useAccount.ts:82-105`).
+/// A file written before a password reset whose keys were never reactivated: its manifest is
+/// signed by an address key that is now inactive, and locked for good. Nothing vouches for an
+/// inactive key but the server: the file is named as signed by a retired key, and not
+/// downloaded. Once the user reactivates the old keys, they are active and verify again.
 #[test]
-fn a_file_signed_by_a_former_key_of_the_address_verifies_with_its_public_part() {
+fn a_file_signed_by_a_retired_key_of_the_address_is_named_and_not_downloaded() {
     let (old_user_key, old_material) = user_key(
         "fake-user-key-0",
         "alice@proton.test",
@@ -749,19 +735,24 @@ fn a_file_signed_by_a_former_key_of_the_address_verifies_with_its_public_part() 
     let listed = opened.child(opened.root(), &link_id);
     assert_eq!(
         listed.node().signatures.attributes,
-        Some(VerificationResult::Valid)
+        Some(VerificationResult::NoKey)
     );
-    let (written, _) = opened.download(&link_id).unwrap();
-    assert_same(&written, &bytes);
+    match opened.download(&link_id) {
+        Err(DownloadError::Seen(DownloadSeenError::Manifest(SignatureFault::RetiredKey))) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(opened.count(is_block_fetch), 0);
 }
 
+/// The content key vouches for the blocks the manifest lists: a packet whose signature does not
+/// verify (here, another file's) may be the server's, and the file is not downloaded.
 #[test]
-fn a_content_key_signature_problem_is_reported_not_blocking() {
+fn a_content_key_signature_that_does_not_verify_stops_the_download() {
     let mut ids = Vec::new();
     let bytes = content(700, 2);
     let opened = open(|builder| {
         let root = builder.root();
-        for name in ["a", "b"] {
+        for name in ["a", "b", "c"] {
             ids.push(
                 builder
                     .file_with_content(&root, name, &bytes, &ContentOptions::current())
@@ -769,7 +760,7 @@ fn a_content_key_signature_problem_is_reported_not_blocking() {
             );
         }
     });
-    let (first, second) = (ids[0].clone(), ids[1].clone());
+    let (first, second, third) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
     opened
         .fake
         .change_drive(|drive| {
@@ -780,20 +771,31 @@ fn a_content_key_signature_problem_is_reported_not_blocking() {
                 .and_then(|link| link.file.as_ref())
                 .map(|file| file.content_key_packet_signature.clone())
                 .unwrap();
-            let file = drive
-                .links
-                .iter_mut()
-                .find(|link| link.link_id == first)
-                .and_then(|link| link.file.as_mut())
-                .unwrap();
-            file.content_key_packet_signature = signature;
+            for (link_id, signature) in [(&first, signature), (&third, String::new())] {
+                drive
+                    .links
+                    .iter_mut()
+                    .find(|link| link.link_id == *link_id)
+                    .and_then(|link| link.file.as_mut())
+                    .unwrap()
+                    .content_key_packet_signature = signature;
+            }
         })
         .unwrap();
 
-    let (written, report) = opened.download(&first).unwrap();
-
-    assert_same(&written, &bytes);
-    assert_ne!(report.content_key_signature, VerificationResult::Valid);
+    for (link_id, expected) in [
+        (&first, SignatureFault::UnknownSigner { claimed: None }),
+        (&third, SignatureFault::Missing),
+    ] {
+        match opened.download(link_id) {
+            Err(DownloadError::Seen(DownloadSeenError::ContentKeySignature(fault))) => {
+                assert_eq!(fault, expected);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(opened.count(is_block_fetch), 0);
+    assert_eq!(opened.count(is_revision_listing), 0);
 }
 
 #[test]

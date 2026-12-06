@@ -32,6 +32,9 @@ pub struct FakeAddressKey {
     pub signature: Option<String>,
     pub primary: bool,
     pub active: bool,
+    /// [V] bit 1: not compromised (may verify), bit 2: not obsolete (may encrypt); 3 for a sound
+    /// key.
+    pub flags: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,42 +51,35 @@ pub struct FakeAddress {
 #[derive(Clone)]
 pub struct KeyMaterial(pub(crate) PrivateKey);
 
-/// Another Proton user, as `core/v4/keys/all` describes them: a collaborator who signs what they
-/// write in a shared folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FakeOtherUser {
-    pub email: String,
-    /// Armored public keys with their `Flags` (bit 1: not compromised, bit 2: not obsolete).
-    pub public_keys: Vec<(String, i64)>,
-}
-
-// `proton_rpgp::Error` is boxed in every error of this crate: at over a hundred bytes, it would
-// make each `Result` that may carry it as large.
 #[derive(Debug, thiserror::Error)]
-pub enum OtherUserError {
-    #[error("cannot make the other user's key")]
-    Key(#[from] GenerateKeyError),
-    #[error("cannot export the other user's public key")]
-    Export(#[source] Box<proton_rpgp::Error>),
-    #[error("the other user's armored public key is not UTF-8")]
+pub enum SignDetachedError {
+    #[error("cannot sign")]
+    Signature(#[source] Box<proton_rpgp::Error>),
+    #[error("an armored signature is not UTF-8")]
     NotUtf8(#[source] FromUtf8Error),
 }
 
-/// Another user with one key, not compromised, and that key, to sign with.
-pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), OtherUserError> {
-    let key = generate_key(email, email)?;
-    let armored = key
-        .as_public_key()
-        .export(DataEncoding::Armored)
-        .map_err(|error| OtherUserError::Export(Box::new(error)))?;
-    let armored = String::from_utf8(armored).map_err(OtherUserError::NotUtf8)?;
-    Ok((
-        FakeOtherUser {
-            email: email.to_owned(),
-            public_keys: vec![(armored, 3)],
-        },
-        KeyMaterial(key),
-    ))
+impl KeyMaterial {
+    /// An armored detached signature of `data`: what Proton applications other than Drive
+    /// store in clear beside the data the same keys signed (Calendar's signed parts by the
+    /// address key, Contacts' signed cards by the user key).
+    pub fn sign_detached(&self, data: &[u8]) -> Result<String, SignDetachedError> {
+        let signature = Signer::new(DEFAULT_PROFILE.clone())
+            .with_signing_key(&self.0)
+            .sign_detached(data, DataEncoding::Armored)
+            .map_err(|error| SignDetachedError::Signature(Box::new(error)))?;
+        String::from_utf8(signature).map_err(SignDetachedError::NotUtf8)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot make the other user's key")]
+pub struct OtherUserError(#[from] GenerateKeyError);
+
+/// The key of another Proton user (or of anyone posing as one): a key the server alone could
+/// vouch for.
+pub fn other_user(email: &str) -> Result<KeyMaterial, OtherUserError> {
+    Ok(KeyMaterial(generate_key(email, email)?))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +127,17 @@ pub(crate) fn lock(key: &PrivateKey, passphrase: &[u8]) -> Result<String, LockEr
 pub(crate) fn random_token() -> String {
     let [a, b, c, d] = [0_u8, 1, 2, 3].map(|part| RandomState::new().hash_one(part));
     format!("{a:016x}{b:016x}{c:016x}{d:016x}")
+}
+
+/// 32 random bytes in standard base64 with padding: the shape of the share and node
+/// passphrases and of the JS SDK's hash keys (P1 of docs/protocol/03-cryptography.md).
+pub(crate) fn random_passphrase() -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = [0_u8, 1, 2, 3]
+        .iter()
+        .flat_map(|part| RandomState::new().hash_one(part).to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -193,25 +200,42 @@ pub(crate) fn address_key_with_material(
     encrypt_to: &KeyMaterial,
     sign_with: &KeyMaterial,
 ) -> Result<(FakeAddressKey, KeyMaterial), AddressKeyWithMaterialError> {
-    let key = generate_key(email, email)?;
     let token = random_token();
-    let encrypted = Encryptor::new(DEFAULT_PROFILE.clone())
-        .with_encryption_key(encrypt_to.0.as_public_key())
-        .encrypt_raw(token.as_bytes(), DataEncoding::Armored)
-        .map_err(|error| AddressKeyWithMaterialError::TokenEncryption(Box::new(error)))?;
     let signature = Signer::new(DEFAULT_PROFILE.clone())
         .with_signing_key(&sign_with.0)
         .sign_detached(token.as_bytes(), DataEncoding::Armored)
         .map_err(|error| AddressKeyWithMaterialError::TokenSignature(Box::new(error)))?;
+    address_key_with_token(
+        id,
+        email,
+        encrypt_to,
+        &token,
+        &String::from_utf8(signature).map_err(AddressKeyWithMaterialError::NotUtf8)?,
+    )
+}
+
+/// An address key locked by `token`, which is encrypted to `encrypt_to` and served with
+/// `signature`: a key the server made, with a token signature it took from elsewhere.
+pub fn address_key_with_token(
+    id: &str,
+    email: &str,
+    encrypt_to: &KeyMaterial,
+    token: &str,
+    signature: &str,
+) -> Result<(FakeAddressKey, KeyMaterial), AddressKeyWithMaterialError> {
+    let key = generate_key(email, email)?;
+    let encrypted = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(encrypt_to.0.as_public_key())
+        .encrypt_raw(token.as_bytes(), DataEncoding::Armored)
+        .map_err(|error| AddressKeyWithMaterialError::TokenEncryption(Box::new(error)))?;
     let fake = FakeAddressKey {
         id: id.to_owned(),
         private_key: lock(&key, token.as_bytes())?,
         token: Some(String::from_utf8(encrypted).map_err(AddressKeyWithMaterialError::NotUtf8)?),
-        signature: Some(
-            String::from_utf8(signature).map_err(AddressKeyWithMaterialError::NotUtf8)?,
-        ),
+        signature: Some(signature.to_owned()),
         primary: true,
         active: true,
+        flags: 3,
     };
     Ok((fake, KeyMaterial(key)))
 }
@@ -262,5 +286,6 @@ pub fn legacy_address_key(
         signature: None,
         primary: true,
         active: true,
+        flags: 3,
     })
 }

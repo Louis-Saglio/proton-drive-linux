@@ -63,7 +63,7 @@ use crate::state::{
     Intent, IntentId, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
     RetrySubject, Settings, SharedIds, StateDb, UnixSeconds, VacantSide, remote_observation,
 };
-use pdrive_engine::remote_decision::{DirtyReason, descendants};
+use pdrive_engine::remote_decision::{Authenticity, DirtyReason, descendants};
 
 /// Cycles of one run at most: a run converges in a few (hashes asked, conflict copies sent,
 /// parked names resolved); one that does not settle stops and says so.
@@ -328,6 +328,12 @@ pub enum Problem {
         path: String,
         reason: String,
     },
+    /// In Proton Drive, a node whose signatures do not verify against the account's own keys:
+    /// synced as read, but pdrive writes nothing in or under a node whose key it cannot trust.
+    Unverified {
+        path: String,
+        problem: String,
+    },
 }
 
 fn reason_text(reason: UnsyncableReason) -> String {
@@ -370,6 +376,16 @@ fn reason_text(reason: UnsyncableReason) -> String {
 }
 
 impl Problem {
+    /// What the line says before the problem: an unverified node is synced as read, only
+    /// reported.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unverified { .. } => "Warning",
+            _ => "Not synced",
+        }
+    }
+
     /// The path a problem is about, as reported (relative to the synced folder), and why it is
     /// not synced, as `pdrive filestatus` shows it after `unsyncable`; `None` for a problem of the
     /// whole run.
@@ -397,6 +413,10 @@ impl Problem {
                 format!("written, but not confirmed on disk ({reason})"),
             )),
             Self::NotExcluded { path, reason } => Some((path.clone(), reason.clone())),
+            Self::Unverified { path, problem } => Some((
+                path.clone(),
+                format!("not verified in Proton Drive: {problem}"),
+            )),
             Self::StuckLeftover { .. }
             | Self::LocalKeptChanging(_)
             | Self::NotSettled
@@ -455,6 +475,12 @@ impl fmt::Display for Problem {
                 formatter,
                 "{path}: not excluded after all ({reason}); it stays synced"
             ),
+            Self::Unverified { path, problem } => {
+                write!(
+                    formatter,
+                    "{path}: not verified in Proton Drive ({problem})"
+                )
+            }
         }
     }
 }
@@ -697,6 +723,26 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         &self.settings.remote_root.link
     }
 
+    /// Every node of the synced folder whose signatures do not verify, once per run.
+    fn report_unverified(&mut self) {
+        let mut unverified: Vec<Problem> = self
+            .mirror
+            .values()
+            .filter(|node| node.presence == MirrorPresence::Active)
+            .filter_map(|node| match &node.authenticity {
+                Authenticity::Verified => None,
+                Authenticity::Unverified(problem) => Some(Problem::Unverified {
+                    path: self.subject_path_remote(&node.link),
+                    problem: problem.clone(),
+                }),
+            })
+            .collect();
+        unverified.sort_by_key(ToString::to_string);
+        for problem in unverified {
+            self.problem(problem);
+        }
+    }
+
     /// Whether the mirror has a remote node in an excluded folder (or as one).
     fn in_exclusion(&self, link: &LinkId, exclusions: &Exclusions) -> bool {
         let mut current = link;
@@ -735,24 +781,26 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
         match subject {
             Subject::Local(entry) => shown(cycle.paths.get(entry.0).cloned().flatten()),
             Subject::Synced(id) => shown(row_path(&self.rows, *id)),
-            Subject::Remote(link) => {
-                let Some(node) = self.mirror.get(link) else {
-                    return format!("(remote node {})", link.0);
-                };
-                let name = match &node.name {
-                    MirrorName::Decrypted(name) => name.clone(),
-                    MirrorName::Undecryptable => "(name cannot be decrypted)".to_owned(),
-                };
-                match self.remote_folder_path(&node.parent) {
-                    Some(components) => components
-                        .iter()
-                        .map(NodeName::as_str)
-                        .chain(std::iter::once(name.as_str()))
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    None => format!("(in Proton Drive)/{name}"),
-                }
-            }
+            Subject::Remote(link) => self.subject_path_remote(link),
+        }
+    }
+
+    fn subject_path_remote(&self, link: &LinkId) -> String {
+        let Some(node) = self.mirror.get(link) else {
+            return format!("(remote node {})", link.0);
+        };
+        let name = match &node.name {
+            MirrorName::Decrypted(name) => name.clone(),
+            MirrorName::Undecryptable => "(name cannot be decrypted)".to_owned(),
+        };
+        match self.remote_folder_path(&node.parent) {
+            Some(components) => components
+                .iter()
+                .map(NodeName::as_str)
+                .chain(std::iter::once(name.as_str()))
+                .collect::<Vec<_>>()
+                .join("/"),
+            None => format!("(in Proton Drive)/{name}"),
         }
     }
 
@@ -1074,6 +1122,8 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
             kind,
             presence: MirrorPresence::Active,
             seen_generation: generation,
+            // Written by pdrive itself, which writes only where the key chain is the account's.
+            authenticity: Authenticity::Verified,
         }
     }
 
@@ -2325,6 +2375,13 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                     &exclusions,
                     &label,
                 );
+            }
+            self.report_unverified();
+            if let Authenticity::Unverified(problem) = self.remote.root_authenticity() {
+                self.problem(Problem::Unverified {
+                    path: format!("{} (the synced folder)", self.settings.remote_display_path),
+                    problem,
+                });
             }
             let paths = entry_paths(&observed.observation);
             for (entry, reason) in &observed.unreadable {

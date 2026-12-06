@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 
 use pdrive_engine::remote_decision::{
-    ABSENCE_INTERVAL_SECONDS, Ancestry, Attribution, Decision, DelaySeconds, DirtyLine,
-    DirtyReason, EventKind, Generation, LISTING_PENDING, MirrorFile, MirrorKind, MirrorName,
-    MirrorNode, MirrorPresence, PATIENCE_SECONDS, Placement, PlacementState, ReadNode, ReadState,
-    RemoteEvent, ScanDepth, Scope, Trust, UnixSeconds, ancestry, decide, descendants, examine,
-    ingest, mark,
+    ABSENCE_INTERVAL_SECONDS, Ancestry, Attribution, Authenticity, Decision, DelaySeconds,
+    DirtyLine, DirtyReason, EventKind, Generation, LISTING_PENDING, MirrorFile, MirrorKind,
+    MirrorName, MirrorNode, MirrorPresence, PATIENCE_SECONDS, Placement, PlacementState, ReadNode,
+    ReadState, RemoteEvent, ScanDepth, Scope, Trust, UnixSeconds, ancestry, decide, descendants,
+    examine, ingest, mark,
 };
 use pdrive_engine::{Completeness, LinkId, RemoteGone, RevisionId, Sha1Digest, UnknownReason};
 
@@ -47,6 +47,7 @@ fn known(name: &str, parent: &str, kind: MirrorKind, presence: MirrorPresence) -
         kind,
         presence,
         seen_generation: Generation(1),
+        authenticity: Authenticity::Verified,
     }
 }
 
@@ -56,6 +57,7 @@ fn active(parent: &str, name: &str, kind: MirrorKind) -> ReadNode {
         state: ReadState::Active {
             name: MirrorName::Decrypted(name.to_owned()),
             kind,
+            authenticity: Authenticity::Verified,
         },
     }
 }
@@ -301,6 +303,7 @@ fn a_new_or_restored_node_inside_is_inserted_a_folder_with_its_content_still_to_
         ))),
         presence: MirrorPresence::Active,
         seen_generation: GENERATION,
+        authenticity: Authenticity::Verified,
     };
     assert_eq!(
         run(
@@ -371,6 +374,7 @@ fn a_known_file_read_back_as_a_folder_is_a_new_folder_to_list() {
                 ))),
                 presence: MirrorPresence::Active,
                 seen_generation: GENERATION,
+                authenticity: Authenticity::Verified,
             },
             scan: Some(ScanDepth::Deep)
         }
@@ -486,6 +490,7 @@ fn an_undecryptable_name_is_kept_as_such_never_read_as_absent() {
         state: ReadState::Active {
             name: MirrorName::Undecryptable,
             kind: file_kind("r1", None),
+            authenticity: Authenticity::Verified,
         },
     };
     let Decision::Upsert { node: updated, .. } = run(

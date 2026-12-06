@@ -425,7 +425,7 @@ fn ls_on_an_account_without_drive_says_so_and_creates_nothing() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(
-        text(&output.stderr).contains("no Drive volume"),
+        text(&output.stderr).contains("no active Drive volume"),
         "{}",
         text(&output.stderr)
     );
@@ -744,7 +744,7 @@ fn get_publishes_nothing_when_anything_fails_to_verify() {
         ("truncated.bin", "block 4 is not the one listed"),
         (
             "forged.bin",
-            "manifest signature of the revision is by an unknown key",
+            "manifest signature of the revision is by none of the account's keys",
         ),
         ("wrong-size.bin", "but its author declared 3501 bytes"),
         ("wrong-sha1.bin", "but its author declared"),

@@ -21,11 +21,11 @@ use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     BatchOutcome, ChangeTrashStateError, CheckSandboxError, CreateFolderError, CreateFolderInError,
     CreateTestFolderError, DeclaredCheck, DisplayPath, DownloadError, DownloadSeenError,
-    DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime, MoveNodeError,
-    MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode,
-    RenameError, ResolvePathError, Resolved, RevisionPageError, SignedPart, TrashError,
-    UploadError, UploadRevisionError, UploadRevisionSeenError, create_test_folder, list_folder,
-    open_my_files, resolve_path,
+    DriveClient, KeyChain, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime,
+    MoveNodeError, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError,
+    RemoteNode, RenameError, ResolvePathError, Resolved, RevisionPageError, SignatureFault,
+    SignedPart, TrashError, UploadError, UploadRevisionError, UploadRevisionSeenError,
+    create_test_folder, list_folder, open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{
@@ -1468,18 +1468,6 @@ fn get(
                 )
                 .map_err(RunError::Output)?;
             }
-            if report.content_key_signature != VerificationResult::Valid {
-                let state = match report.content_key_signature {
-                    VerificationResult::Valid | VerificationResult::Invalid => "invalid",
-                    VerificationResult::NotSigned => "missing",
-                    VerificationResult::NoKey => "by an unknown key",
-                };
-                writeln!(
-                    stderr,
-                    "Warning: the signature of the file's content key is {state}"
-                )
-                .map_err(RunError::Output)?;
-            }
             Ok(Exit::Success)
         },
     )
@@ -2005,7 +1993,11 @@ fn root_problem(problem: RootProblem, settings: &Settings) -> String {
         | RootProblem::RemoteVolumeChanged
         | RootProblem::RemoteRootOutsideMyFiles
         | RootProblem::RemoteRootMissing => {
-            format!("was {remote} moved or renamed in Proton Drive?")
+            format!(
+                "was {remote} moved or renamed in Proton Drive? After a password reset, Proton \
+                 Drive starts again from a new, empty root: recover your previous keys in \
+                 Proton's web settings and restore your files, then run `pdrive reset`"
+            )
         }
         RootProblem::RemoteRootTrashed => format!("restore {remote} from Proton Drive's trash"),
     };
@@ -2299,7 +2291,7 @@ fn sync(
                     Report::Done(effect) => writeln!(stdout, "{effect}"),
                     Report::Problem(problem) => {
                         problems += 1;
-                        writeln!(stderr, "Not synced: {problem}")
+                        writeln!(stderr, "{}: {problem}", problem.label())
                     }
                     Report::Pending(_) => Ok(()),
                 };
@@ -2473,6 +2465,14 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
         if let Err(error) = &node.node_key {
             listing.warnings.push(format!("{}: {error}", shown()));
         }
+        if let KeyChain::Broken(link) = &node.chain
+            && link.node.as_ref() == Some(&node.link_id)
+        {
+            listing.warnings.push(format!(
+                "{}: not authenticated, pdrive writes nothing in or under it: {link}",
+                shown()
+            ));
+        }
         if let Err(error) = &node.attributes {
             listing.warnings.push(format!(
                 "{}: its attributes are unreadable: {error}",
@@ -2505,9 +2505,30 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
             .revision
             .as_ref()
             .map_or_else(|| "-".to_owned(), |revision| revision.as_str().to_owned());
-        let signature = match node.signatures.first_problem() {
-            None => "valid".to_owned(),
-            Some((part, result)) => {
+        let fault_text = |fault: &SignatureFault| match fault {
+            SignatureFault::Missing => "not signed",
+            SignatureFault::Invalid => "invalid",
+            SignatureFault::UnknownSigner { .. } => "unknown signer",
+            SignatureFault::RetiredKey => "retired key",
+            SignatureFault::CompromisedKey => "compromised key",
+            SignatureFault::NotByNodeKey => "not by node key",
+            SignatureFault::AddressKeyNotNodeKey => "address key, not node key",
+            SignatureFault::UnexpectedContent => "misplaced signature",
+            SignatureFault::NotChecked => "unchecked",
+        };
+        let signature = match (&node.chain, node.signatures.first_problem()) {
+            (KeyChain::Broken(link), _) if link.node.as_ref() == Some(&node.link_id) => {
+                format!("key {}", fault_text(&link.fault))
+            }
+            (KeyChain::Broken(_), _) => "chain broken above".to_owned(),
+            (KeyChain::Authenticated, Some((SignedPart::HashKey, _))) => {
+                node.hash_key_fault.as_ref().map_or_else(
+                    || "valid".to_owned(),
+                    |fault| format!("hash key {}", fault_text(fault)),
+                )
+            }
+            (KeyChain::Authenticated, None) => "valid".to_owned(),
+            (KeyChain::Authenticated, Some((part, result))) => {
                 let part = match part {
                     SignedPart::NodeKey => "key",
                     SignedPart::Name => "name",
@@ -2519,6 +2540,7 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     VerificationResult::Invalid => "invalid",
                     VerificationResult::NotSigned => "not signed",
                     VerificationResult::NoKey => "unknown signer",
+                    VerificationResult::UnexpectedContent => "misplaced signature",
                 };
                 format!("{part} {result}")
             }
@@ -2867,6 +2889,8 @@ mod tests {
                 hash_key: None,
                 attributes: None,
             },
+            chain: KeyChain::Authenticated,
+            hash_key_fault: None,
         }
     }
 
@@ -2932,6 +2956,24 @@ mod tests {
             ]
         );
         assert!(listing.warnings.is_empty());
+    }
+
+    /// A hash key the account's own address key signed where the folder's key is required (an
+    /// older mobile client's folder) is named as such, not as a foreign key's.
+    #[test]
+    fn a_hash_key_by_the_address_key_is_not_called_foreign() {
+        let mut mobile = node(Ok("Mobile"), NodeKind::Folder, "l1");
+        mobile.signatures.hash_key = Some(VerificationResult::NoKey);
+        mobile.hash_key_fault = Some(SignatureFault::AddressKeyNotNodeKey);
+
+        let listing = render_listing(vec![mobile], ListingFormat::Long);
+
+        assert!(
+            listing.lines[1].contains("hash key address key, not node key"),
+            "{:?}",
+            listing.lines
+        );
+        assert!(!listing.lines[1].contains("unknown signer"));
     }
 
     #[test]

@@ -6,7 +6,8 @@ use serde::Deserialize;
 use crate::api::{Route, ServerTime};
 use crate::crypto::{
     ArmoredMessage, DecryptMessageError, DetachedSignature, LockedPrivateKey, PublicKey,
-    UnlockKeyError, UnlockedPrivateKey, VerificationResult, decrypt_message, verify_detached,
+    SignerKeyId, UnlockKeyError, UnlockedPrivateKey, VerificationResult, decrypt_message,
+    verify_detached,
 };
 use crate::session::{AuthenticatedClient, KeyPassphrase, RequestError};
 
@@ -259,6 +260,27 @@ enum AddressKeyProtection {
     KeyPassphrase,
 }
 
+/// Whether a decrypted address-key token has the shape Proton generates: 64 hexadecimal
+/// characters (docs/protocol/02-authentication.md § Address keys). Checked before the token's
+/// signature counts: the user keys also sign data the server holds in clear (Proton Contacts'
+/// signed cards), and a signature carries no context, so a signature over such data must not
+/// let a key the server made unlock as the account's.
+fn is_generated_token(plaintext: &[u8]) -> bool {
+    plaintext.len() == 64 && plaintext.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Bit 1 of an address key's `Flags`: set while the key may verify signatures; Proton clears it
+/// when the key is compromised (docs/protocol/02-authentication.md § Address keys).
+const KEY_FLAG_NOT_COMPROMISED: i64 = 1;
+
+/// What an address key's `Flags` say about verifying with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compromise {
+    NotCompromised,
+    /// Flagged compromised, or no `Flags` at all: it may still decrypt, never verify.
+    Compromised,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LockedAddressKey {
     id: KeyId,
@@ -266,6 +288,7 @@ struct LockedAddressKey {
     protection: AddressKeyProtection,
     role: KeyRole,
     state: KeyState,
+    compromise: Compromise,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,6 +332,8 @@ struct RawAddressKey {
     #[serde(default)]
     primary: i64,
     active: i64,
+    #[serde(default)]
+    flags: Option<i64>,
 }
 
 /// Addresses in the order of preference: by `Order`, as go-proton-api sorts them
@@ -346,6 +371,12 @@ fn locked_addresses(raw: Vec<RawAddress>) -> Vec<LockedAddress> {
                         },
                         role: key_role(key.primary),
                         state: key_state(key.active),
+                        compromise: match key.flags {
+                            Some(flags) if flags & KEY_FLAG_NOT_COMPROMISED != 0 => {
+                                Compromise::NotCompromised
+                            }
+                            _ => Compromise::Compromised,
+                        },
                     }
                 })
                 .collect(),
@@ -389,6 +420,20 @@ impl UnlockedAddressKey {
     }
 }
 
+/// The public part of an address key that chains to the key passphrase: unlocked by pdrive with
+/// a token a user key signed (or, for a legacy key, with the key passphrase itself), and not
+/// flagged compromised. Only this module makes one, so that no signature by an own address is
+/// ever checked against a key the server merely listed.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedPublicKey(PublicKey);
+
+impl AuthenticatedPublicKey {
+    #[must_use]
+    pub fn public_key(&self) -> &PublicKey {
+        &self.0
+    }
+}
+
 /// An address with those of its active keys that could be unlocked.
 #[derive(Debug)]
 pub struct UnlockedAddress {
@@ -396,9 +441,11 @@ pub struct UnlockedAddress {
     email: EmailAddress,
     status: AddressStatus,
     keys: Vec<UnlockedAddressKey>,
-    /// The public parts of its keys, inactive and locked ones included: see
-    /// [`UnlockedAddress::verification_keys`].
-    verification_keys: Vec<PublicKey>,
+    verification_keys: Vec<AuthenticatedPublicKey>,
+    /// The key IDs of its inactive keys: see [`UnlockedAddress::is_retired`].
+    retired_key_ids: Vec<SignerKeyId>,
+    /// The key IDs of its keys flagged compromised: see [`UnlockedAddress::is_compromised`].
+    compromised_key_ids: Vec<SignerKeyId>,
     /// The active key flagged primary (else the first active one), whether or not it could be
     /// unlocked: signing with another key than the one the official clients would choose is not
     /// an option.
@@ -426,15 +473,36 @@ impl UnlockedAddress {
         &self.keys
     }
 
-    /// What verifies a signature by this address: the public part of each of its keys, in the
-    /// API's order. Inactive ones included, never unlocked but still the signers of what was
-    /// written before they were retired (a password reset leaves the old keys inactive and
-    /// locked for good), as the web client verifies with every key of an own address
-    /// (`drive/internal/useAccount.ts:82-105`). Left out: a key whose public part cannot be
-    /// read, and an active key whose token signature does not verify (it may be planted).
+    /// What verifies a signature by this address: its keys that pdrive unlocked through the
+    /// key passphrase, in the API's order, less those flagged compromised. An inactive key, or
+    /// one that did not unlock, verifies nothing: the server alone vouches for it, and a key it
+    /// planted would otherwise sign as the user. What an old key signed reads again once the
+    /// user reactivates it (a reactivated key is active and unlocks like the others); until
+    /// then [`UnlockedAddress::is_retired`] names it.
     #[must_use]
-    pub fn verification_keys(&self) -> &[PublicKey] {
+    pub fn verification_keys(&self) -> &[AuthenticatedPublicKey] {
         &self.verification_keys
+    }
+
+    /// Whether `signer` is the key ID of one of the address's inactive keys: a key a password
+    /// reset retired and nobody reactivated. Names a signature, never makes it valid.
+    #[must_use]
+    pub fn is_retired(&self, signer: SignerKeyId) -> bool {
+        self.retired_key_ids.contains(&signer)
+    }
+
+    /// Whether the address has inactive keys at all: what a password reset leaves.
+    #[must_use]
+    pub fn has_retired_keys(&self) -> bool {
+        !self.retired_key_ids.is_empty()
+    }
+
+    /// Whether `signer` is the key ID of one of the address's keys flagged compromised. Like
+    /// [`UnlockedAddress::is_retired`], a name for a signature, never a verdict: the key ID in a
+    /// signature is the signer's (or the server's) to write.
+    #[must_use]
+    pub fn is_compromised(&self, signer: SignerKeyId) -> bool {
+        self.compromised_key_ids.contains(&signer)
     }
 
     /// The key that signs for this address, if it could be unlocked.
@@ -453,6 +521,11 @@ pub enum UnlockAddressKeyError {
     TokenSignature(VerificationResult),
     #[error("its token is not signed (organization keys are not supported)")]
     UnsignedToken,
+    #[error(
+        "its token is not the 64 hexadecimal characters Proton generates: its signature may have \
+         been taken from other data the account signed"
+    )]
+    TokenShape,
     #[error(transparent)]
     Key(UnlockKeyError),
 }
@@ -503,6 +576,24 @@ impl AccountKeys {
             .iter()
             .map(|address| address.keys.len())
             .sum()
+    }
+
+    /// Whether `signer` is a key of the account's own addresses that a password reset retired
+    /// ([`UnlockedAddress::is_retired`]).
+    #[must_use]
+    pub fn is_retired_key(&self, signer: SignerKeyId) -> bool {
+        self.addresses
+            .iter()
+            .any(|address| address.is_retired(signer))
+    }
+
+    /// Whether `signer` is a key of the account's own addresses flagged compromised
+    /// ([`UnlockedAddress::is_compromised`]).
+    #[must_use]
+    pub fn is_compromised_key(&self, signer: SignerKeyId) -> bool {
+        self.addresses
+            .iter()
+            .any(|address| address.is_compromised(signer))
     }
 
     /// The first enabled address: the one that creates the Drive volume and signs by default.
@@ -582,15 +673,15 @@ fn unlock_key_chain(
             let primary_key_id =
                 primary_among(&address.keys, |key| (key.role, key.state)).map(|key| key.id.clone());
             let mut verification_keys = Vec::new();
+            let mut retired_key_ids = Vec::new();
+            let mut compromised_key_ids = Vec::new();
             let keys = address
                 .keys
                 .iter()
                 .filter_map(|key| {
                     if key.state == KeyState::Inactive {
-                        // Never unlocked, but its public part verifies what it signed. One
-                        // that cannot be read verifies nothing: a signature only it made reads
-                        // `NoKey`, which is reported where that signature matters.
-                        verification_keys.extend(key.private_key.public_part().ok());
+                        // Never unlocked: what it signed reads `NoKey`, named as retired.
+                        retired_key_ids.extend(key.private_key.key_ids().unwrap_or_default());
                         return None;
                     }
                     let unlocked = match &key.protection {
@@ -598,6 +689,9 @@ fn unlock_key_chain(
                             decrypt_message(token, &decryption_keys)
                                 .map_err(UnlockAddressKeyError::TokenUndecryptable)
                                 .and_then(|passphrase| {
+                                    if !is_generated_token(passphrase.expose()) {
+                                        return Err(UnlockAddressKeyError::TokenShape);
+                                    }
                                     // A token whose signature does not verify may have been
                                     // planted by the server: the key is rejected
                                     // (`proton-crypto-account/src/crypto/key_import.rs:20-45`).
@@ -625,19 +719,18 @@ fn unlock_key_chain(
                     };
                     match unlocked {
                         Ok(unlocked) => {
-                            verification_keys.push(unlocked.public_key().clone());
+                            match key.compromise {
+                                Compromise::NotCompromised => verification_keys
+                                    .push(AuthenticatedPublicKey(unlocked.public_key().clone())),
+                                Compromise::Compromised => compromised_key_ids
+                                    .extend(key.private_key.key_ids().unwrap_or_default()),
+                            }
                             Some(UnlockedAddressKey {
                                 id: key.id.clone(),
                                 key: unlocked,
                             })
                         }
                         Err(error) => {
-                            // A token whose signature does not verify may have been planted
-                            // with its key: trusted for nothing. Any other failure leaves the
-                            // key what the server says it is, its public part included.
-                            if !matches!(error, UnlockAddressKeyError::TokenSignature(_)) {
-                                verification_keys.extend(key.private_key.public_part().ok());
-                            }
                             failures.push(KeyUnlockFailure::AddressKey {
                                 address_id: address.id.clone(),
                                 key_id: key.id.clone(),
@@ -654,6 +747,8 @@ fn unlock_key_chain(
                 status: address.status,
                 keys,
                 verification_keys,
+                retired_key_ids,
+                compromised_key_ids,
                 primary_key_id,
             }
         })
@@ -724,6 +819,18 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn a_token_is_64_hexadecimal_characters_and_nothing_else() {
+        assert!(is_generated_token(&[b'a'; 64]));
+        assert!(is_generated_token(
+            &"0123456789abcdefABCDEF".repeat(3).as_bytes()[..64]
+        ));
+        assert!(!is_generated_token(&[b'a'; 63]));
+        assert!(!is_generated_token(&[b'a'; 65]));
+        assert!(!is_generated_token(&[b'g'; 64]));
+        assert!(!is_generated_token(b"BEGIN:VCARD\r\nEND:VCARD"));
+    }
     use crate::crypto::{KeyPassword, KeySalt, derive_key_passphrase};
 
     fn vectors() -> Value {
@@ -780,6 +887,7 @@ mod tests {
             },
             role: KeyRole::Primary,
             state: KeyState::Active,
+            compromise: Compromise::NotCompromised,
         }
     }
 
@@ -794,6 +902,7 @@ mod tests {
             protection: AddressKeyProtection::KeyPassphrase,
             role: KeyRole::Primary,
             state: KeyState::Active,
+            compromise: Compromise::NotCompromised,
         }
     }
 
@@ -933,6 +1042,118 @@ mod tests {
         ));
         // The legacy key unlocked, but it is not the address's primary key: no signing key.
         assert!(keys.primary_address().unwrap().primary_key().is_none());
+    }
+
+    /// The key IDs of the vector's address key, as a signature by it names them.
+    fn address_key_ids() -> Vec<SignerKeyId> {
+        LockedPrivateKey::from_armored(text(&vectors(), "/address_key/private_key"))
+            .key_ids()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_inactive_address_key_verifies_nothing_and_is_named_retired() {
+        let mut inactive = token_address_key();
+        inactive.state = KeyState::Inactive;
+
+        let keys = unlock_key_chain(
+            &[token_user_key()],
+            &[address(vec![inactive])],
+            &passphrase("password"),
+            now(),
+        )
+        .unwrap();
+
+        let address = keys.addresses().first().unwrap();
+        assert!(address.verification_keys().is_empty());
+        assert!(address.keys().is_empty());
+        let ids = address_key_ids();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| keys.is_retired_key(*id)));
+    }
+
+    #[test]
+    fn an_address_key_whose_token_does_not_decrypt_verifies_nothing() {
+        let vectors = vectors();
+        // The token is encrypted to the vector's other user key, not to this one.
+        let user = user_key(
+            "salted",
+            text(&vectors, "/salted_user_key/private_key"),
+            KeyRole::Primary,
+            KeyState::Active,
+        );
+        let salt = KeySalt::from_base64(&text(&vectors, "/salted_user_key/key_salt")).unwrap();
+        let derived = derive_key_passphrase(
+            &KeyPassword::new(text(&vectors, "/salted_user_key/password")),
+            &salt,
+        )
+        .unwrap();
+
+        let keys = unlock_key_chain(
+            &[user],
+            &[address(vec![token_address_key()])],
+            &derived,
+            now(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            keys.failures(),
+            [KeyUnlockFailure::AddressKey {
+                error: UnlockAddressKeyError::TokenUndecryptable(_),
+                ..
+            }]
+        ));
+        let address = keys.addresses().first().unwrap();
+        assert!(address.verification_keys().is_empty());
+        // Active, merely locked: not a key a password reset retired.
+        assert!(!address_key_ids().iter().any(|id| keys.is_retired_key(*id)));
+    }
+
+    #[test]
+    fn a_compromised_address_key_still_decrypts_but_verifies_nothing() {
+        let mut compromised = token_address_key();
+        compromised.compromise = Compromise::Compromised;
+
+        let keys = unlock_key_chain(
+            &[token_user_key()],
+            &[address(vec![compromised, legacy_address_key()])],
+            &passphrase("password"),
+            now(),
+        )
+        .unwrap();
+
+        let address = keys.addresses().first().unwrap();
+        assert_eq!(address.keys().len(), 2);
+        assert_eq!(address.verification_keys().len(), 1);
+    }
+
+    #[test]
+    fn flags_without_the_not_compromised_bit_or_absent_mean_compromised() {
+        let raw: Vec<RawAddress> = serde_json::from_value(serde_json::json!([
+            { "ID": "a", "Email": "a@x", "Status": 1, "Keys": [
+                { "ID": "ok", "PrivateKey": "k", "Active": 1, "Flags": 3 },
+                { "ID": "bad", "PrivateKey": "k", "Active": 1, "Flags": 2 },
+                { "ID": "none", "PrivateKey": "k", "Active": 1 },
+            ] },
+        ]))
+        .unwrap();
+
+        let compromise: Vec<Compromise> = locked_addresses(raw)
+            .remove(0)
+            .keys
+            .iter()
+            .map(|key| key.compromise)
+            .collect();
+
+        assert_eq!(
+            compromise,
+            [
+                Compromise::NotCompromised,
+                Compromise::Compromised,
+                Compromise::Compromised
+            ]
+        );
     }
 
     #[test]

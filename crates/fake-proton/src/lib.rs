@@ -33,9 +33,10 @@ pub use drive::{
     DriveBuilder, EncryptSignedError, EncryptWithDetachedSignatureError, FakeBlock, FakeDraft,
     FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail, FileError,
     FileNodeError, FileOfZerosError, FileSpec, FileWithContentError, FileWithoutAttributesError,
-    FolderError, InspectFileError, InspectNodeError, InspectedFile, InspectedNode, NameHashError,
-    NewDriveBuilderError, NodeError, RequestedBlock, RevisionSigner, SessionKeyError,
-    SignatureCheck, inspect_file, inspect_node, realistic_id,
+    FolderError, ForgeContentKeyError, ForgeError, Forgery, InspectFileError, InspectNodeError,
+    InspectedFile, InspectedNode, NameHashError, NewDriveBuilderError, NodeError, RequestedBlock,
+    RevisionSigner, SessionKeyError, SignatureCheck, Transplant, content_key_packet_for,
+    forged_content_key_packet, inspect_file, inspect_node, realistic_id,
 };
 mod upload;
 pub use upload::packet_version;
@@ -44,10 +45,10 @@ mod keys;
 mod writes;
 pub use events::{DEFAULT_EVENTS_PAGE_SIZE, FakeEvent};
 pub use keys::{
-    AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeOtherUser,
-    FakeUserKey, GenerateKeyError, InactiveAddressKeyError, KeyMaterial, LegacyAddressKeyError,
-    LockError, OtherUserError, UserKeyError, address_key, inactive_address_key, legacy_address_key,
-    other_user, user_key,
+    AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeUserKey,
+    GenerateKeyError, InactiveAddressKeyError, KeyMaterial, LegacyAddressKeyError, LockError,
+    OtherUserError, SignDetachedError, UserKeyError, address_key, address_key_with_token,
+    inactive_address_key, legacy_address_key, other_user, user_key,
 };
 
 /// The account served by the fake.
@@ -62,10 +63,9 @@ pub struct FakeUser {
     /// In the order `core/v4/addresses` lists them, which need not follow `order`: sorting is
     /// the client's job (go-proton-api `address.go:23-25`).
     pub addresses: Vec<FakeAddress>,
-    /// `None`: the account never opened Drive (`my-files` answers 2501).
+    /// `None`: the account never opened Drive, or its volume is locked after a password reset
+    /// (`my-files` answers 2501).
     pub drive: Option<FakeDrive>,
-    /// Other Proton users whose public keys `core/v4/keys/all` gives.
-    pub other_users: Vec<FakeOtherUser>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +117,6 @@ impl FakeUser {
                 keys: vec![address_key],
             }],
             drive: None,
-            other_users: Vec::new(),
         };
         Ok((user, address_material))
     }
@@ -233,6 +232,8 @@ struct State {
     /// `volumes/{id}/links` answers from this older Drive for so many more batches: a read that
     /// lags behind the writes ([R] docs/protocol/07-events.md § Pitfalls of the service, I6).
     stale_links: Option<(u32, FakeDrive)>,
+    /// What `…/verification` serves as `ContentKeyPacket` instead of the file's own.
+    verification_content_key_packet: Option<String>,
 }
 
 type DriveChange = Box<dyn FnOnce(&mut FakeDrive) + Send>;
@@ -342,6 +343,7 @@ impl FakeProton {
                 log_paths_only: false,
                 journal,
                 stale_links: None,
+                verification_content_key_packet: None,
             }),
             hook: Mutex::new(None),
         });
@@ -723,6 +725,12 @@ impl FakeProton {
         Ok(())
     }
 
+    /// From now on, `…/verification` serves `packet` as the file's `ContentKeyPacket`: a
+    /// server that substitutes only the copy an upload checks its blocks against.
+    pub fn serve_verification_content_key_packet(&self, packet: String) {
+        self.shared.state().verification_content_key_packet = Some(packet);
+    }
+
     /// Events per page of `events/{id}` from now on.
     pub fn set_events_page_size(&self, size: usize) {
         self.shared.state().journal.page_size = size.max(1);
@@ -1088,15 +1096,6 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             Ok(()) => addresses(state),
             Err(reply) => reply,
         },
-        ("GET", path) if path.split('?').next() == Some("core/v4/keys/all") => {
-            match authenticate(state, request) {
-                Ok(()) => download::public_keys(
-                    &state.user.other_users,
-                    path.split_once('?').map_or("", |(_, query)| query),
-                ),
-                Err(reply) => reply,
-            }
-        }
         // [S] The storage is reached with the session's headers, as the Go clients do; the
         // token, not the session, is what opens the block.
         ("GET", download::STORAGE_PATH) => {
@@ -1205,6 +1204,32 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                     serial,
                     (link, revision),
                     query,
+                ),
+                _ => not_exists(),
+            };
+        }
+        if let (
+            "GET",
+            [
+                "drive",
+                "v2",
+                "volumes",
+                volume,
+                "links",
+                link,
+                "revisions",
+                revision,
+                "verification",
+            ],
+        ) = (method, segments.as_slice())
+            && query.is_empty()
+        {
+            return match &state.user.drive {
+                Some(drive) if drive.volume_id == *volume => upload::verification(
+                    drive,
+                    link,
+                    revision,
+                    state.verification_content_key_packet.as_deref(),
                 ),
                 _ => not_exists(),
             };
@@ -1401,25 +1426,6 @@ fn drive_route(state: &mut State, method: &str, target: &str, body: &[u8]) -> Re
                 body,
                 &missing_from_batches,
             )
-        }
-        (
-            "GET",
-            [
-                "drive",
-                "v2",
-                "volumes",
-                volume,
-                "links",
-                link,
-                "revisions",
-                revision,
-                "verification",
-            ],
-        ) if query.is_empty() => {
-            if *volume != drive.volume_id {
-                return not_exists();
-            }
-            upload::verification(drive, link, revision)
         }
         _ => Reply::error(404, 404, "Unknown route (fake-proton)"),
     }
@@ -1658,7 +1664,7 @@ fn addresses(state: &State) -> Reply {
                     "Signature": key.signature,
                     "Primary": i64::from(key.primary),
                     "Active": i64::from(key.active),
-                    "Flags": 3,
+                    "Flags": key.flags,
                 })).collect::<Vec<_>>(),
             })
         })

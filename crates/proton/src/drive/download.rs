@@ -8,6 +8,12 @@
 //! what the uploader declared. The caller still writes to a temporary file and publishes it only
 //! when [`DriveClient::download`] returns `Ok`: a failure halfway leaves a partial file behind.
 //!
+//! A download is verified only if everything that vouches for the content chains to the
+//! account's own keys: the file's key chain, its `ContentKeyPacketSignature` by that key, and a
+//! manifest signed by an authenticated key of one of the account's own addresses. Another user's
+//! keys (which only the server could give) and an anonymous upload are unverified: refused,
+//! before any block is fetched (`docs/DEVELOPER_GUIDE.md` § Talking to Proton).
+//!
 //! A file without extended attributes (one exists on real accounts) is downloaded on the signed
 //! manifest alone: the report says `NotDeclared` or `Unreadable`, and the SHA-1 computed during
 //! the download becomes the synced state's.
@@ -22,19 +28,19 @@ use serde::Deserialize;
 use sha1::Digest as _;
 
 use super::{
-    DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, SeenFile, UnexpectedLink,
-    UnlockedFolder, check_sandbox, classify_link, decode_node_keeping_file_key, own_public_keys,
-    present, read_links,
+    BrokenLink, ContentKeyUse, DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode,
+    SeenFile, SignatureFault, UnexpectedLink, UnlockedFolder, check_sandbox, classify_link,
+    content_key_fault, decode_node_keeping_file_key, own_public_keys, present, public_keys,
+    read_links, signature_fault,
 };
 use crate::account::ByteCount;
 use crate::api::{
-    ApiCode, BlockUrl, BlockUrlRefused, Method, QueryName, QueryRefused, Route, RouteRefused,
-    SendError, StorageToken, StorageTokenRefused,
+    BlockUrl, BlockUrlRefused, Method, QueryName, QueryRefused, Route, RouteRefused, SendError,
+    StorageToken, StorageTokenRefused,
 };
 use crate::crypto::{
-    DecryptBlockError, DecryptContentKeyError, DetachedSignature, ImportPublicKeyError, PublicKey,
-    SessionKey, UnlockedPrivateKey, VerificationResult, decrypt_block, decrypt_content_key,
-    verify_content_key, verify_detached,
+    DecryptBlockError, DecryptContentKeyError, DetachedSignature, SessionKey, UnlockedPrivateKey,
+    VerificationResult, decrypt_block, decrypt_content_key, verify_detached,
 };
 use crate::drive::{CheckSandboxError, ReadLinksError, Sha1Digest};
 use crate::ids::RevisionId;
@@ -73,36 +79,7 @@ pub struct DownloadReport {
     pub sha1: Sha1Digest,
     pub declared_size: DeclaredCheck,
     pub declared_sha1: DeclaredCheck,
-    /// `ContentKeyPacketSignature`; reported, not blocking, like the SDKs: the signed manifest
-    /// already ties the content to its uploader.
-    pub content_key_signature: VerificationResult,
 }
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct KeysResponse {
-    #[serde(default)]
-    address: Option<KeysAddress>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct KeysAddress {
-    #[serde(default)]
-    keys: Vec<RawPublicKey>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct RawPublicKey {
-    public_key: String,
-    #[serde(default)]
-    flags: i64,
-}
-
-/// `Flags` bit of a key that may still verify signatures: a key without it is compromised
-/// (`KEY_FLAG.FLAG_NOT_COMPROMISED` of the web client).
-const KEY_FLAG_NOT_COMPROMISED: i64 = 1;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -152,15 +129,6 @@ struct ListedBlock {
     token: StorageToken,
 }
 
-fn describe(result: VerificationResult) -> &'static str {
-    match result {
-        VerificationResult::Valid => "valid",
-        VerificationResult::Invalid => "invalid",
-        VerificationResult::NotSigned => "missing",
-        VerificationResult::NoKey => "by an unknown key",
-    }
-}
-
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
@@ -170,100 +138,6 @@ fn decode_sha256(encoded: &str) -> Option<[u8; 32]> {
         .decode(encoded)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum FetchPublicKeysError {
-    #[error(transparent)]
-    Route(RouteRefused),
-    #[error(transparent)]
-    Query(QueryRefused),
-    #[error(transparent)]
-    Request(RequestError),
-    // Deliberately without the parser's message: it may quote values of the response.
-    #[error("unexpected response from core/v4/keys/all (line {line}, column {column})")]
-    Unexpected { line: usize, column: usize },
-    #[error("a public key of {email} cannot be read: {error}")]
-    Key {
-        email: String,
-        error: ImportPublicKeyError,
-    },
-}
-
-impl DriveClient<'_> {
-    /// Public keys that verify what `email` signed: the account's own address keys, or another
-    /// Proton user's (`core/v4/keys/all`, cached). An address unknown to Proton has none.
-    fn signer_keys(&self, email: &str) -> Result<Vec<PublicKey>, FetchPublicKeysError> {
-        let own: Vec<PublicKey> = own_public_keys(self.account, Some(email))
-            .into_iter()
-            .cloned()
-            .collect();
-        let is_own = self
-            .account
-            .addresses()
-            .iter()
-            .any(|address| address.email().as_str().eq_ignore_ascii_case(email));
-        if is_own {
-            return Ok(own);
-        }
-        // The cache only holds plain values, each inserted whole: a panic elsewhere cannot have
-        // left it half-updated, so recovering from poisoning is sound.
-        if let Some(keys) = self
-            .other_users_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(email)
-        {
-            return Ok(keys.clone());
-        }
-        let route = Route::new(Method::Get, "core/v4/keys/all")
-            .map_err(FetchPublicKeysError::Route)?
-            .with_query(QueryName::Email, email)
-            .map_err(FetchPublicKeysError::Query)?
-            .with_query(QueryName::InternalOnly, "1")
-            .map_err(FetchPublicKeysError::Query)?;
-        let keys = match self.client.request(&route, None) {
-            Ok(body) => {
-                let response: KeysResponse = serde_json::from_slice(&body).map_err(|error| {
-                    FetchPublicKeysError::Unexpected {
-                        line: error.line(),
-                        column: error.column(),
-                    }
-                })?;
-                response
-                    .address
-                    .map(|address| address.keys)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|key| key.flags & KEY_FLAG_NOT_COMPROMISED != 0)
-                    .map(|key| {
-                        PublicKey::from_armored(&key.public_key).map_err(|error| {
-                            FetchPublicKeysError::Key {
-                                email: email.to_owned(),
-                                error,
-                            }
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            // An address that is not a Proton one: no keys, not an error (`accountApi.ts:7-8`,
-            // `addresses.ts:166-168`).
-            Err(RequestError::Send(SendError::Api { failure, .. }))
-                if matches!(
-                    failure.code,
-                    Some(ApiCode::AddressMissing | ApiCode::DomainExternal)
-                ) =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(FetchPublicKeysError::Request(error)),
-        };
-        self.other_users_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(email.to_owned(), keys.clone());
-        Ok(keys)
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -459,12 +333,19 @@ pub enum DownloadSeenError {
     Link(UnexpectedLink),
     #[error("the file's key cannot be unlocked: {0}")]
     FileKey(NodeKeyError),
+    #[error("the file's key chain is not authenticated, its content is not downloaded: {0}")]
+    Unauthenticated(BrokenLink),
     #[error("the file has no content key packet")]
     NoContentKey,
     #[error("the file's content key packet is not base64")]
     ContentKeyNotBase64,
     #[error(transparent)]
     ContentKey(DecryptContentKeyError),
+    #[error(
+        "the signature of the file's content key {0}: the content is not downloaded, it cannot \
+         be trusted"
+    )]
+    ContentKeySignature(SignatureFault),
     #[error(transparent)]
     Page(#[from] RevisionPageError),
     #[error(transparent)]
@@ -473,12 +354,11 @@ pub enum DownloadSeenError {
     TooManyBlocks,
     #[error("a thumbnail's listed hash is not a base64 SHA-256")]
     ThumbnailHashEncoding,
-    #[error("cannot get the public keys of the signer: {0}")]
-    SignerKeys(FetchPublicKeysError),
     #[error(
-        "the manifest signature of the revision is {}: the content cannot be trusted", describe(*.0)
+        "the manifest signature of the revision {0}: the content is not downloaded, it cannot be \
+         trusted"
     )]
-    Manifest(VerificationResult),
+    Manifest(SignatureFault),
     #[error("block {index} is not the one listed (its SHA-256 differs), twice")]
     BlockHash { index: u64 },
     #[error("block {index} cannot be decrypted: {error}")]
@@ -561,15 +441,20 @@ impl DriveClient<'_> {
             .server_time()
             .ok_or(DownloadSeenError::NoServerTime)?;
         let raw_file = current.file.clone();
-        let link_signer = present(current.link.signature_email.clone());
         let (listed, file_key) =
-            decode_node_keeping_file_key(current.clone(), &parent.key, self.account, now)
+            decode_node_keeping_file_key(current.clone(), parent.as_parent(), self.account, now)
                 .map_err(DownloadSeenError::Link)?;
         let file_key: UnlockedPrivateKey = match (file_key, listed.node.node_key.clone()) {
             (Some(key), _) => key,
             (None, Err(error)) => return Err(DownloadSeenError::FileKey(error)),
             (None, Ok(())) => return Err(DownloadSeenError::NotAFile),
         };
+        // The file's key vouches for the content key below: it must be the account's.
+        listed
+            .node
+            .chain
+            .check()
+            .map_err(DownloadSeenError::Unauthenticated)?;
 
         let key_packet = raw_file
             .as_ref()
@@ -580,30 +465,23 @@ impl DriveClient<'_> {
             .map_err(|_| DownloadSeenError::ContentKeyNotBase64)?;
         let session_key: SessionKey =
             decrypt_content_key(&key_packet, &file_key).map_err(DownloadSeenError::ContentKey)?;
-        // Signed by the file's key, or by the address key for older clients
-        // (`nodes/cryptoService.ts:657-664`).
-        let content_key_signature = match raw_file
+        let node_signer = present(current.link.signature_email.clone());
+        let active_signer = raw_file
             .as_ref()
-            .and_then(|raw| present(raw.content_key_packet_signature.clone()))
-        {
-            None => VerificationResult::NotSigned,
-            Some(armored) => {
-                let mut keys = vec![file_key.public_key().clone()];
-                if let Some(email) = &link_signer {
-                    keys.extend(
-                        self.signer_keys(email)
-                            .map_err(DownloadSeenError::SignerKeys)?,
-                    );
-                }
-                let keys: Vec<&PublicKey> = keys.iter().collect();
-                verify_content_key(
-                    &session_key,
-                    &DetachedSignature::from_armored(armored),
-                    &keys,
-                    now,
-                )
-            }
+            .and_then(|raw| raw.active_revision.as_ref())
+            .and_then(|raw| present(raw.signature_email.clone()));
+        // Unlike a new revision, which encrypts under this key, a download may accept an own
+        // address key here: the manifest, checked below before any block, vouches for the blocks
+        // (`ContentKeyUse`).
+        let usage = ContentKeyUse::Download {
+            account: self.account,
+            signers: [node_signer.as_deref(), active_signer.as_deref()],
         };
+        if let Some(fault) =
+            content_key_fault(&session_key, raw_file.as_ref(), &file_key, &usage, now)
+        {
+            return Err(DownloadSeenError::ContentKeySignature(fault));
+        }
 
         // The whole listing first: the manifest is checked before any block is fetched.
         let first = self.revision_page(file, &revision, 1)?;
@@ -637,17 +515,13 @@ impl DriveClient<'_> {
             blocks.extend(self.listed_blocks(page.blocks, from_index)?);
         }
 
-        let manifest_keys: Vec<PublicKey> = match &revision_signer {
-            Some(email) => self
-                .signer_keys(email)
-                .map_err(DownloadSeenError::SignerKeys)?,
-            // An anonymous upload (through a public link) is signed by the file's key.
-            None => vec![file_key.public_key().clone()],
-        };
-        let manifest_keys: Vec<&PublicKey> = manifest_keys.iter().collect();
+        // Only an own address vouches for content in "My files": another user's keys would come
+        // from the server, and an anonymous upload is signed by the file's key, which the server
+        // can make.
+        let manifest_keys = public_keys(&own_public_keys(self.account, revision_signer.as_deref()));
         let Some(manifest_signature) = manifest_signature.map(DetachedSignature::from_armored)
         else {
-            return Err(DownloadSeenError::Manifest(VerificationResult::NotSigned));
+            return Err(DownloadSeenError::Manifest(SignatureFault::Missing));
         };
         let manifest = |thumbnails: &[(i64, [u8; 32])]| -> Vec<u8> {
             thumbnails
@@ -668,8 +542,13 @@ impl DriveClient<'_> {
         if verification != VerificationResult::Valid && listed_order != sorted_order {
             verification = verify_detached(&listed_order, &manifest_signature, &manifest_keys, now);
         }
-        if verification != VerificationResult::Valid {
-            return Err(DownloadSeenError::Manifest(verification));
+        if let Some(fault) = signature_fault(
+            verification,
+            Some(&manifest_signature),
+            revision_signer.as_deref(),
+            self.account,
+        ) {
+            return Err(DownloadSeenError::Manifest(fault));
         }
 
         let mut sha1 = sha1::Sha1::new();
@@ -781,7 +660,6 @@ impl DriveClient<'_> {
             sha1,
             declared_size,
             declared_sha1,
-            content_key_signature,
         })
     }
 }

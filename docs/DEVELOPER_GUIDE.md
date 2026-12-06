@@ -410,8 +410,68 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
   servers; memory stays at about 20 MiB of heap per transfer whatever the file size.
 - **The server's clock** dates keys and signatures: a client a few seconds ahead sees its uploads
   rejected.
-- **Node signatures are checked and reported, never blocking**, like the official clients —
-  except the manifest of a download, which must be valid before any block is written.
+- **An authenticated key chain: reads report, writes and downloads fail closed.** The server
+  holds every key pdrive decrypts with; it could plant its own share key, node key, hash key or
+  content key and read what pdrive then encrypts under it. The official clients check node
+  signatures and only report them, because a person sees the warning; an unattended daemon has
+  no one to judge one, so pdrive refuses instead. The rules (`crates/proton/src/drive.rs`,
+  `account.rs`):
+  - **A signature proves the bytes, not what they are: check the decrypted secret's shape
+    before trusting its signature.** Proton signatures are detached or inline, binary, and carry
+    no context, and the same keys sign data the server holds in clear: the address keys sign
+    every manifest (for a one-block file, 32 bytes: exactly an AES-256 key) and other
+    applications' data (Calendar's signed event parts), the user keys sign Contacts' cards. A
+    signature taken from there and served beside a secret the server chose verifies. So a
+    secret's signature counts only if the secret has the exact shape a Proton client generates
+    there (a token: 64 hexadecimal characters; a share or node passphrase: 32 bytes in base64,
+    44 characters; a hash key: that, or 32 bytes; a name being renamed: the name the caller saw,
+    one Linux can hold), and only if made by the one key that signs it there: the file's own key
+    for a content key a new revision encrypts under, the folder's own key for a hash key (the
+    address key only at a share's root, where the C# SDK signs it). Otherwise the signature reads
+    `UnexpectedContent`, `NotByNodeKey`, or `AddressKeyNotNodeKey` when the account's own address
+    key made it. What remains is in § Known limits.
+  - **Verification keys** are the authenticated keys of the account's own addresses only: an
+    address key whose token (of the token shape) is signed by an unlocked user key, or a legacy
+    key unlocked by the key passphrase, active, and not flagged compromised (`Flags` bit 1). An
+    inactive key, or one that does not unlock, is the server's word alone and verifies nothing.
+    The OpenPGP key IDs (not fingerprints) of the inactive and of the compromised keys are kept
+    only to name a problem ("a key retired by a password reset and not recovered", "a key
+    flagged compromised"): the key ID in a signature is its writer's to choose, so it is a label,
+    never a verdict. Only `account.rs` can build such a key (`AuthenticatedPublicKey`), so nothing
+    else can be handed to a verification by mistake. No date tolerance either: `CreateTime` is
+    the server's to set.
+  - **A node is authenticated** if its parent is, and its `NodePassphraseSignature` is valid
+    under such a key of the address it names, over a passphrase of the generated shape; the
+    root's parent is the share, whose `PassphraseSignature` must be valid the same way. A
+    folder's hash key signature must also hold before a name is hashed with it.
+    `RemoteNode::chain` carries the result: authenticated, or the first broken link (which node,
+    which part, which fault).
+  - **Writes** — uploading a file, a new revision, creating a folder, renaming, moving into a
+    folder, moving a node — are refused before any request under a broken chain, with an error
+    naming the broken link. A rename or a move also needs the current name signed by the account
+    and equal to the name the caller saw: the new name reuses its session key. A new revision
+    needs the file's `ContentKeyPacketSignature` valid under the file's own key: a content key
+    packet needs nothing but a public key to be made. Trash and restore encrypt nothing and stay
+    allowed. A refused write is not parked: it fails before any write request, and the sync's
+    usual retry schedule (1 minute, doubling up to 1 hour) tries it again, reporting it each
+    run, until the chain is sound or the user acts.
+  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` and its manifest
+    signature (by the account's own keys), before any block is fetched: another user's keys
+    (from `keys/all`, the server's word too) and a revision without a signer are refused, by
+    `pdrive get` as by the daemon, which never replaces a local file with such content. Unlike a
+    new revision, a download also accepts a content key signed by an own authenticated address
+    key (older clients signed it so): a download only decrypts, and the manifest, which signs the
+    SHA-256 of the *encrypted* blocks, vouches for what is written out. A content key the server
+    substituted cannot decrypt the account's blocks, and blocks of its own would need a manifest
+    only the account signs. The address-key fallback is dangerous only where pdrive encrypts new
+    content under the key (`ContentKeyUse` in `crates/proton/src/drive.rs`).
+  - **Reads** never stop: a node that fails a check is listed, synced as read, and reported as a
+    warning (`pdrive status`, `ls --long`); a break at the synced folder or above it (the share,
+    an ancestor) is reported on the synced folder at every run.
+  - **A password reset** retires every key: Drive stays locked until the user recovers the
+    previous keys and restores the files on the web. pdrive names each stage and stops; it never
+    creates or reactivates a volume (`POST drive/volumes` is not a route, a test keeps it so).
+    Reactivated keys come back active and verify like any other.
 - **The session** (`crates/proton/src/session.rs`): one process owns it (an exclusive lock), the
   daemon in normal use; refresh tokens are single-use, so a new pair is saved before it is used.
   The key passphrase is stored rather than the unlocked keys: it unlocks all of them, survives the
@@ -455,8 +515,31 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
 - Remote nodes deeper than 64 folders under the synced root stay "being checked".
 - Nested exclusions stay as they are; an excluded folder whose ancestor is missing from the mirror
   without proof is treated as an orphan (frozen), and its local place is not reserved meanwhile.
-- Node signatures by collaborators in shared folders are `NoKey` (reported, not blocking): their
-  public keys are fetched only to verify a download's manifest.
+- **Content not signed by the account's current keys is read-only**: unsigned legacy nodes, and
+  content signed by a key a password reset retired and that was not recovered, are listed and
+  reported, but nothing is written under them and their files are not downloaded. Content signed
+  by collaborators (another user's keys) is refused the same way; pdrive does not sync shared
+  folders. A file whose content key an older client signed with the address key downloads, but
+  gets no new revision from pdrive (the local edit is reported, never uploaded over it).
+- **Folders created by older mobile clients are read-only for writes in them**, by decision.
+  Older iOS and Android clients signed every folder's hash key with the address key
+  (`driveCrypto.ts:524-529` in the JS SDK); below the root pdrive accepts only the folder's own
+  key, so nothing is created, renamed or moved directly in such a folder (its subfolders and
+  its files' new revisions are not affected), reported as `AddressKeyNotNodeKey`. Accepting the
+  address key there for a passphrase-shaped hash key would be safe from the manifest
+  transplant, but no current data needs it; it will be reconsidered if users hit it.
+- **Signatures without context** (§ Talking to Proton): the shape checks leave a few
+  transplants open, each needing a signature by the account over data of the very shape
+  expected. A name being renamed or moved: a short UTF-8 text (no `/`, at most 255 bytes) the
+  address key signed in clear elsewhere, wrapped by the server in a name message of its own,
+  would pass if it is the name in pdrive's mirror; no source of such a text is known. The
+  protocol makes a rename reuse the name's session key, so the server would read the new name
+  of that one node (never content, nor other names). The hash key at the root of a share: the address
+  key is accepted there, and a manifest's 32 bytes have the C# hash key's shape, so the server
+  could know the root's hash key and test guessed names against the root's name hashes. A
+  passphrase or token: only data the account signed with that exact shape, which no Proton
+  application is known to sign in clear. These are weaknesses of the protocol that the official
+  clients share (they check signatures without shape and only report them).
 - Not seen on the real server yet: a human verification (9001) at sign-in and a two-password
   account; the fake server follows the official code.
 

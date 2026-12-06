@@ -154,6 +154,35 @@ pub enum VerificationResult {
     NotSigned,
     /// Signed, but by none of the keys given.
     NoKey,
+    /// Signed by one of the keys given, over data of a shape no Proton client writes there.
+    /// Proton signatures carry no context, and the server holds data in clear that the same keys
+    /// signed elsewhere (Drive manifests, other Proton applications' signed parts): such a
+    /// signature may have been moved here, and proves nothing about this secret.
+    UnexpectedContent,
+}
+
+/// Whether `plaintext` has the shape of a passphrase the Proton clients generate (P1 of
+/// docs/protocol/03-cryptography.md): 32 bytes in standard base64 with padding, 44 characters.
+/// Checked before a passphrase's signature counts, so that a signature over other data the
+/// account signed cannot vouch for a key the server made.
+pub(crate) fn is_generated_passphrase(plaintext: &[u8]) -> bool {
+    plaintext.len() == 44
+        && STANDARD
+            .decode(plaintext)
+            .is_ok_and(|bytes| Zeroizing::new(bytes).len() == 32)
+}
+
+/// A verification of a secret whose generated shape `shape` tells: a valid signature over a
+/// `plaintext` of any other shape is [`VerificationResult::UnexpectedContent`].
+pub(crate) fn of_generated_secret(
+    verification: VerificationResult,
+    plaintext: &[u8],
+    shape: fn(&[u8]) -> bool,
+) -> VerificationResult {
+    match verification {
+        VerificationResult::Valid if !shape(plaintext) => VerificationResult::UnexpectedContent,
+        other => other,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -199,20 +228,37 @@ impl LockedPrivateKey {
     }
 }
 
+/// The `OpenPGP` key ID a signature names as its maker, or one of a key's. It names a signer,
+/// never vouches for one: anyone can write any key ID into a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignerKeyId([u8; 8]);
+
+impl SignerKeyId {
+    fn from_key_id(key_id: proton_rpgp::pgp::types::KeyId) -> Option<Self> {
+        <[u8; 8]>::try_from(key_id.as_ref()).ok().map(Self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not a readable OpenPGP private key")]
-pub struct ReadPublicPartError;
+pub struct ReadKeyIdsError;
 
 impl LockedPrivateKey {
-    /// The public part of the key, read without its passphrase: what verifies the signatures
-    /// the key made, even once it can no longer be unlocked.
-    pub(crate) fn public_part(&self) -> Result<PublicKey, ReadPublicPartError> {
+    /// The key IDs of the key and its subkeys, read without its passphrase: what names the
+    /// signatures a key that can no longer be unlocked made. Deliberately not its public part:
+    /// a key nothing authenticates must not be able to verify anything.
+    pub(crate) fn key_ids(&self) -> Result<Vec<SignerKeyId>, ReadKeyIdsError> {
+        use proton_rpgp::AccessKeyInfo as _;
         let locked = proton_rpgp::LockedPrivateKey::import_single_enforce(
             self.0.as_bytes(),
             DataEncoding::Armored,
         )
-        .map_err(|_| ReadPublicPartError)?;
-        Ok(PublicKey(locked.as_public_key().clone()))
+        .map_err(|_| ReadKeyIdsError)?;
+        Ok(locked
+            .key_ids()
+            .into_iter()
+            .filter_map(SignerKeyId::from_key_id)
+            .collect())
     }
 }
 
@@ -250,6 +296,23 @@ fn classify<T>(result: &Result<T, VerificationError>) -> VerificationResult {
             | VerificationError::BadContext(..)
             | VerificationError::RuntimeError(_),
         ) => VerificationResult::Invalid,
+    }
+}
+
+/// The key ID `signature` names as its maker, if it is a readable signature: to say whose a
+/// signature is when no key at hand verifies it.
+pub(crate) fn signature_issuer(signature: &DetachedSignature) -> Option<SignerKeyId> {
+    // Verified against no key at all, a readable signature can only fail for want of a key, and
+    // that failure carries the key ID it names.
+    match Verifier::new(DEFAULT_PROFILE.clone()).verify_detached(
+        [],
+        signature.0.as_bytes(),
+        DataEncoding::Armored,
+    ) {
+        Err(VerificationError::NoVerifier(information, _)) => {
+            SignerKeyId::from_key_id(information.key_id)
+        }
+        _ => None,
     }
 }
 
@@ -310,7 +373,8 @@ pub enum UnlockWithEncryptedPassphraseError {
 /// Unlocks a share or node key whose passphrase is a message encrypted to `decryption_keys` (the
 /// parent's key) with a detached signature (sequence S-KEY, docs/protocol/04-nodes-and-keys.md §
 /// S-KEY: unlocking a share or node key). The result of the signature check comes with the key; it
-/// never prevents the unlocking.
+/// never prevents the unlocking. A passphrase not of the generated shape makes a valid signature
+/// [`VerificationResult::UnexpectedContent`].
 pub(crate) fn unlock_with_encrypted_passphrase(
     key: &LockedPrivateKey,
     passphrase: &ArmoredMessage,
@@ -325,13 +389,23 @@ pub(crate) fn unlock_with_encrypted_passphrase(
         return Err(UnlockWithEncryptedPassphraseError::PassphraseNotText);
     }
     let verification = match signature {
-        Some(signature) => verify_detached(plaintext.expose(), signature, verification_keys, now),
+        Some(signature) => of_generated_secret(
+            verify_detached(plaintext.expose(), signature, verification_keys, now),
+            plaintext.expose(),
+            is_generated_passphrase,
+        ),
         None => VerificationResult::NotSigned,
     };
     let unlocked = key
         .unlock(plaintext.expose())
         .map_err(UnlockWithEncryptedPassphraseError::Key)?;
     Ok((unlocked, verification))
+}
+
+/// Whether a decrypted hash key has a shape the SDKs generate: a P1 passphrase (JS) or 32 raw
+/// bytes (C#, `CryptoGenerator.cs:28-31`).
+pub(crate) fn is_generated_hash_key(plaintext: &[u8]) -> bool {
+    plaintext.len() == 32 || is_generated_passphrase(plaintext)
 }
 
 /// The key of a folder's `NameHash`es: opaque bytes, used as they decrypt (the JS SDK makes 44
@@ -610,19 +684,6 @@ pub(crate) fn encrypt_with_detached_signature(
 }
 
 // ----- File content: the download primitives (06-upload-download.md § Download) -----
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not a readable OpenPGP public key: {0}")]
-pub struct ImportPublicKeyError(String);
-
-impl PublicKey {
-    /// A public key as `core/v4/keys/all` sends it (`PublicKey`, armored).
-    pub(crate) fn from_armored(armored: &str) -> Result<Self, ImportPublicKeyError> {
-        proton_rpgp::PublicKey::import(armored.as_bytes(), DataEncoding::Armored)
-            .map(Self)
-            .map_err(|error| ImportPublicKeyError(error.to_string()))
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the content key packet cannot be decrypted with the file's key: {0}")]
@@ -1004,6 +1065,33 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_the_shapes_the_clients_generate_count_as_passphrases_and_hash_keys() {
+        let passphrase = STANDARD.encode([7_u8; 32]);
+        assert!(is_generated_passphrase(passphrase.as_bytes()));
+        assert!(is_generated_hash_key(passphrase.as_bytes()));
+        assert!(is_generated_hash_key(&[7; 32]));
+        for other in [
+            b"BEGIN:VCALENDAR".as_slice(),
+            &[7; 32],
+            STANDARD.encode([7_u8; 31]).as_bytes(),
+            STANDARD.encode([7_u8; 33]).as_bytes(),
+            &[b'='; 44],
+        ] {
+            assert!(!is_generated_passphrase(other), "{other:?}");
+        }
+        assert!(!is_generated_hash_key(&[7; 33]));
+        assert!(!is_generated_hash_key(b"short"));
+        assert_eq!(
+            of_generated_secret(VerificationResult::Valid, b"x", is_generated_passphrase),
+            VerificationResult::UnexpectedContent
+        );
+        assert_eq!(
+            of_generated_secret(VerificationResult::NoKey, b"x", is_generated_passphrase),
+            VerificationResult::NoKey
+        );
+    }
+
     /// The modulus of go-srp's and proton-srp's tests (`srp_round_trip.rs`), really signed by
     /// Proton's modulus key.
     const SIGNED_MODULUS: &str = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\nComment: https://protonmail.com\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\nGO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N\nkvNM7qIK\n=q6vu\n-----END PGP SIGNATURE-----";
@@ -1206,6 +1294,31 @@ mod tests {
         let address_key =
             LockedPrivateKey::from_armored(text(&vectors, "/address_key/private_key"));
         assert!(address_key.unlock(plaintext.expose()).is_ok());
+    }
+
+    #[test]
+    fn a_signature_names_the_key_that_made_it_and_garbage_names_none() {
+        let vectors = fixture("account_keys");
+        let signature = DetachedSignature::from_armored(text(&vectors, "/address_key/signature"));
+        let signer = LockedPrivateKey::from_armored(text(&vectors, "/token_user_key/private_key"))
+            .key_ids()
+            .unwrap();
+        let other = LockedPrivateKey::from_armored(text(&vectors, "/address_key/private_key"))
+            .key_ids()
+            .unwrap();
+
+        let issuer = signature_issuer(&signature).unwrap();
+
+        assert!(signer.contains(&issuer));
+        assert!(!other.contains(&issuer));
+        assert_eq!(
+            signature_issuer(&DetachedSignature::from_armored("garbage".to_owned())),
+            None
+        );
+        assert_eq!(
+            LockedPrivateKey::from_armored("garbage".to_owned()).key_ids(),
+            Err(ReadKeyIdsError)
+        );
     }
 
     #[test]
@@ -1593,27 +1706,6 @@ mod tests {
                 verify_content_key(&session_key, &signature, &[key_v6().public_key()], now()),
                 VerificationResult::NoKey
             );
-        }
-
-        #[test]
-        fn an_imported_public_key_verifies_what_its_private_key_signed() {
-            let public = PublicKey::from_armored(include_str!(
-                "../tests/fixtures/dotnet-crypto/public_key_v4.asc"
-            ))
-            .unwrap();
-            let key = key_v4();
-            let signature = Signer::new(DEFAULT_PROFILE.clone())
-                .with_signing_key(&key.secret)
-                .at_date(CheckUnixTime::new(1_764_288_000))
-                .sign_detached(b"manifest", DataEncoding::Armored)
-                .unwrap();
-            let signature = DetachedSignature(String::from_utf8(signature).unwrap());
-
-            assert_eq!(
-                verify_detached(b"manifest", &signature, &[&public], now()),
-                VerificationResult::Valid
-            );
-            assert!(PublicKey::from_armored("not a key").is_err());
         }
     }
 

@@ -372,13 +372,21 @@ pub(crate) fn delete_revision(
 }
 
 /// [V] `GET …/links/{l}/revisions/{r}/verification` (`driveTypes.ts:5185-5194`, line 18).
-pub(crate) fn verification(drive: &FakeDrive, link_id: &str, revision_id: &str) -> Reply {
+/// `substitute`: a packet served instead of the file's own.
+pub(crate) fn verification(
+    drive: &FakeDrive,
+    link_id: &str,
+    revision_id: &str,
+    substitute: Option<&str>,
+) -> Reply {
     let Some(draft) = draft_of(drive, link_id, revision_id) else {
         return not_exists();
     };
-    let key_packet = find(drive, link_id)
-        .and_then(|link| link.file.as_ref())
-        .map(|file| file.content_key_packet.clone());
+    let key_packet = substitute.map(str::to_owned).or_else(|| {
+        find(drive, link_id)
+            .and_then(|link| link.file.as_ref())
+            .map(|file| file.content_key_packet.clone())
+    });
     Reply::ok(json!({
         "Code": 1000,
         "VerificationCode": BASE64.encode(&draft.verification_code),
@@ -857,7 +865,7 @@ mod tests {
         }
 
         fn code(&self, link: &str, revision: &str) -> Vec<u8> {
-            let reply = verification(&self.drive, link, revision);
+            let reply = verification(&self.drive, link, revision, None);
             BASE64
                 .decode(reply.body["VerificationCode"].as_str().unwrap())
                 .unwrap()

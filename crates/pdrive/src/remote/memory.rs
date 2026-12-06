@@ -20,8 +20,8 @@ use std::rc::Rc;
 
 use pdrive_engine::guards::{RemoteRootObservation, RemoteRootStatus};
 use pdrive_engine::remote_decision::{
-    DelaySeconds, EventKind, MirrorFile, MirrorKind, MirrorName, Placement, PlacementState,
-    ReadNode, ReadState, RemoteEvent,
+    Authenticity, DelaySeconds, EventKind, MirrorFile, MirrorKind, MirrorName, Placement,
+    PlacementState, ReadNode, ReadState, RemoteEvent,
 };
 use pdrive_engine::{
     Completeness, FileSize, LinkId, ModificationTime, RevisionId, Sha1Digest, VolumeId,
@@ -766,6 +766,10 @@ impl RemoteDrive for MemoryDrive {
         })
     }
 
+    fn root_authenticity(&self) -> Authenticity {
+        Authenticity::Verified
+    }
+
     fn latest_event(&mut self) -> Result<EventCursor, LatestEventError> {
         self.requests.events += 1;
         if self.stream_unavailable {
@@ -848,6 +852,7 @@ impl RemoteDrive for MemoryDrive {
                                     state: ReadState::Active {
                                         name: MirrorName::Undecryptable,
                                         kind: MirrorKind::Folder(Completeness::Complete),
+                                        authenticity: Authenticity::Verified,
                                     },
                                 },
                             ));
@@ -872,7 +877,11 @@ impl RemoteDrive for MemoryDrive {
                                 })
                             }
                         };
-                        ReadState::Active { name, kind }
+                        ReadState::Active {
+                            name,
+                            kind,
+                            authenticity: Authenticity::Verified,
+                        }
                     }
                 };
                 Some((
