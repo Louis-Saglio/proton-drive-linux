@@ -180,3 +180,119 @@ Live test (once, sandbox only): list the sandbox, every node authenticated; uplo
 create, rename, move and download still succeed. A password reset is never exercised live (it
 would lock the real account's Drive): the server's answers after a reset stay [S] in the protocol
 docs until observed.
+
+## Implementation notes
+
+Done in the ticket's order (#4, #2, #1, #3, password reset), each attack first written as a test
+against the fake server.
+
+### Authenticated key set (#4)
+
+- `account.rs`: `UnlockedAddress::verification_keys()` now returns `AuthenticatedPublicKey`s, a
+  type only `account.rs` builds: the public part of an address key pdrive unlocked itself (token
+  signed by an unlocked user key, or a legacy key unlocked by the key passphrase), active, with
+  `Flags` bit 1 set. `Flags` is read (`Compromise`); an absent `Flags` counts as compromised (the
+  conservative reading). Inactive keys and keys that fail to unlock contribute nothing.
+- Inactive keys of own addresses keep only their OpenPGP key IDs (`SignerKeyId`, read from the
+  locked key by `crypto.rs`), to name a `NoKey` signature "by a key retired by a password reset
+  and not recovered" (`SignatureFault::RetiredKey`). A key ID never verifies anything.
+- `tolerate_legacy` and the two date constants are gone; `CreateTime` is no longer read.
+
+### Authenticated chain (#2)
+
+- `RemoteNode::chain: KeyChain` (`Authenticated` or `Broken(BrokenLink { node, part, fault })`):
+  the share's `PassphraseSignature`, then each node's `NodePassphraseSignature`, must be `Valid`
+  under an authenticated key of the address the signature names; a folder's hash key signature
+  too. `UnlockedFolder::writable()` gives the first broken link.
+- Refused before any request, with a dedicated `Unauthenticated(BrokenLink)` variant: upload into,
+  create folder in, rename (in a broken folder, or of a node whose current name is not signed by
+  the account: the new name reuses its session key), move into, move of a broken node, new
+  revision of a broken file. Trash and restore stay allowed.
+- `pdrive`: the engine's `ReadState::Active` and `MirrorNode` carry an `Authenticity`, stored in
+  `remote_node.unverified` (`SCHEMA_VERSION` 9, no migration). Each run reports every active node
+  that is not verified as `Problem::Unverified` ("not verified in Proton Drive (…)"), shown by
+  `pdrive status`; a refused write becomes a `Failed` problem naming the broken link, under the
+  existing retry schedule. `ls --long` shows the node's own broken link and warns.
+
+### Content key of a new revision (#1)
+
+- `upload_revision_seen` decrypts the file's content key with its (authenticated) node key, then
+  requires `ContentKeyPacketSignature` to be `Valid` under that key (or an authenticated key of
+  the link's signer, for older clients); missing or anything else is
+  `ContentKeySignature(fault)`, before the draft is created.
+- The `/verification` copy: the packet the server returns there must decrypt to the very key just
+  verified, else the upload aborts (`ContentKeyMismatch`, existing check). That is stronger than a
+  signature check on that copy, which carries no signature of its own; no separate test was added
+  for it beyond the existing mismatch path.
+
+### Download verification (#3)
+
+- Before any block: the file's chain, its `ContentKeyPacketSignature` and the revision's manifest
+  signer must all be the account's own authenticated keys. A revision without a signer, or signed
+  by any other key, is `Manifest(UnknownSigner { claimed })`, never fetched. `pdrive get` refuses
+  with no override; the daemon reports it and never replaces the local file.
+- `keys/all` lost its last caller: removed with `fetch_public_keys`, `PublicKey::from_armored`,
+  the `Email`/`InternalOnly` query names, API codes 33102/33103, the fake route, `FakeOtherUser`
+  and their tests. `api.rs` now has a test that `GET core/v4/keys/all` and `POST drive/volumes`
+  cannot be built.
+
+### Password reset
+
+- `OpenMyFilesError::DriveLocked` when no active key decrypts the share passphrase;
+  `NoDriveVolume` (2501) now names both causes. The daemon treats both as "needs attention".
+  No volume is ever created.
+- Root guard messages for a changed or missing remote root now say what a reset needs.
+
+### Changed expectations (on purpose, per the ticket)
+
+- `a_file_signed_by_a_former_key_of_the_address_verifies_with_its_public_part` became
+  `a_file_signed_by_a_retired_key_of_the_address_is_named_and_not_downloaded`.
+- `a_file_signed_by_another_user_verifies_with_their_public_keys_fetched_once` became
+  `a_file_signed_by_another_user_or_by_nobody_named_is_not_downloaded`.
+- `a_content_key_signature_problem_is_reported_not_blocking` became
+  `a_content_key_signature_that_does_not_verify_stops_the_download`.
+- The manifest test's `NoKey` case now expects `UnknownSigner`; two CLI tests expect the new
+  messages ("no active Drive volume", "by none of the account's keys"). `DownloadReport` lost
+  `content_key_signature` (always valid now), so the success paths no longer assert it.
+
+### Tests added
+
+- `fake-proton`: `DriveBuilder::sign_with`, `forge_share`, `forge_node` (`Forgery`),
+  `Damage::UnsignedName`, `forged_content_key_packet`, `FakeAddressKey::flags`. Test-only crate,
+  never reachable from the binary.
+- #4: `keys_that_are_not_authenticated_vouch_for_nothing` (inactive, undecryptable token,
+  compromised: share passphrase, node passphrase and manifest), the retired-key test, and
+  `account.rs`/`crypto.rs` unit tests (inactive, undecryptable token, compromised, `Flags`
+  parsing, key IDs of a signature).
+- #2: forged share, forged folder, unsigned or stranger-signed name with a 2020 `CreateTime`
+  (`drive_writes.rs`); `nothing_is_uploaded_under_a_share_the_account_never_signed` and
+  `a_folder_with_a_forged_key_is_named_and_gets_nothing_uploaded` end to end (`sync_once.rs`).
+- #1: `a_content_key_the_file_never_signed_gets_no_revision` (server packet with the old
+  signature, unsigned, another file's signature).
+- #3: the two download refusals above, the content key refusal, and
+  `content_the_account_never_signed_is_not_downloaded_nor_replaces_a_local_file` end to end.
+- Reset: stage 1 `a_drive_locked_by_a_password_reset_is_a_named_stop_and_nothing_is_written`
+  (only GETs), stage 2
+  `a_synced_folder_gone_with_a_password_reset_stops_the_sync_and_names_the_reset`, stages 3–4
+  `a_tree_restored_after_a_reset_with_reactivated_keys_verifies_and_is_writable`, and
+  `a_node_signed_by_a_retired_key_is_named_and_nothing_is_written_under_it`.
+
+### Deviations and limits
+
+- Stages 3–4 are tested at the `pdrive-proton` level (read, download, create folder) rather than
+  as a full two-way sync of a restored tree.
+- Stage 2 in the end-to-end test keeps the test folder (the sandbox of an imported session must
+  exist), and changes the volume and share; a real reset would also remove the test folder.
+- An address key without `Flags` is treated as compromised; the real API always sends it.
+- A refused write is retried on the usual schedule rather than parked until the chain changes; the
+  problem is reported each run.
+
+### Live tests (once, sandbox only, sequential)
+
+- `live_keys`: passed.
+- `live_read`: passed. Share signature valid, root writable (chain authenticated); every node of
+  the root listing decrypted, verified and authenticated; no shape difference.
+- `live_metadata`: passed (create, rename, move, trash, restore; every node of ours authenticated).
+- `live_transfer`: passed (upload, new revisions, drafts, download; every node of ours
+  authenticated, downloads verified under the new rules).
+- A password reset was not exercised live: the server's answers after a reset stay [S].
