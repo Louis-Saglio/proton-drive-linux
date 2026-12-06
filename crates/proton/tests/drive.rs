@@ -1018,29 +1018,47 @@ fn a_passphrase_signature_moved_from_other_signed_text_authenticates_nothing() {
 
 /// A hash key is signed by the folder's own key, and is 32 bytes (C#) or a passphrase (JS).
 /// Under a folder: a hash key signed by the address key (a manifest's 32 bytes and signature
-/// would pass for one), or by the folder's key but of another shape, leaves the folder
-/// unwritable. At the root of the share, the address key is accepted, as the C# SDK signs it
-/// there (a limit: `DEVELOPER_GUIDE` § Known limits).
+/// would pass for one), by a key that is not the account's, or by the folder's key but of
+/// another shape, leaves the folder unwritable. The address key is refused there even over a
+/// passphrase-shaped hash key, as older mobile clients signed it: a decision, named as such
+/// (`DEVELOPER_GUIDE` § Known limits). At the root of the share, the address key is accepted,
+/// as the C# SDK signs it there (a limit, same section).
 #[test]
 fn a_hash_key_not_signed_by_its_folder_or_not_of_a_generated_shape_is_refused() {
     let mut ids = Vec::new();
+    let stranger = other_user(EMAIL).unwrap();
     let opened = open(alice_after_a_reset(|builder, keys| {
         let root = builder.root();
-        for name in ["by-address-key", "wrong-shape"] {
+        for name in [
+            "by-address-key",
+            "wrong-shape",
+            "by-older-mobile",
+            "by-stranger",
+        ] {
             ids.push(builder.folder(&root, name).unwrap());
         }
         builder
             .forge_hash_key(&ids[0], &[7; 32], Some(&keys.current))
             .unwrap();
         builder.forge_hash_key(&ids[1], b"short", None).unwrap();
+        // 32 bytes in base64, as the older mobile clients made it, by the address key.
+        let mobile = format!("{}=", "A".repeat(43));
+        builder
+            .forge_hash_key(&ids[2], mobile.as_bytes(), Some(&keys.current))
+            .unwrap();
+        builder
+            .forge_hash_key(&ids[3], mobile.as_bytes(), Some(&stranger))
+            .unwrap();
         builder
             .forge_hash_key(&root, &[9; 32], Some(&keys.current))
             .unwrap();
     }));
 
     for (path, fault) in [
-        ("/by-address-key", SignatureFault::NotByNodeKey),
+        ("/by-address-key", SignatureFault::AddressKeyNotNodeKey),
         ("/wrong-shape", SignatureFault::UnexpectedContent),
+        ("/by-older-mobile", SignatureFault::AddressKeyNotNodeKey),
+        ("/by-stranger", SignatureFault::NotByNodeKey),
     ] {
         let folder = opened.resolve(path).unwrap();
         assert_eq!(
@@ -1054,6 +1072,19 @@ fn a_hash_key_not_signed_by_its_folder_or_not_of_a_generated_shape_is_refused() 
         );
     }
     assert_eq!(opened.my_files.root().writable(), Ok(()));
+    // Named for what it is: the account's own key, not a foreign one.
+    let message = opened
+        .resolve("/by-older-mobile")
+        .unwrap()
+        .folder()
+        .unwrap()
+        .writable()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("is by the account's address key instead of the folder's own key"),
+        "{message}"
+    );
 }
 
 /// A share passphrase none of the address's keys opens is a reset's doing only if the address

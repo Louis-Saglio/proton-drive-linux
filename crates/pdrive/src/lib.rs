@@ -2514,6 +2514,7 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     SignatureFault::RetiredKey => "retired key",
                     SignatureFault::CompromisedKey => "compromised key",
                     SignatureFault::NotByNodeKey => "not by node key",
+                    SignatureFault::AddressKeyNotNodeKey => "address key, not node key",
                     SignatureFault::UnexpectedContent => "misplaced signature",
                     SignatureFault::NotChecked => "unchecked",
                 };
@@ -2532,6 +2533,9 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     VerificationResult::Valid => "valid",
                     VerificationResult::Invalid => "invalid",
                     VerificationResult::NotSigned => "not signed",
+                    // Only the folder's own key verifies a hash key below the root: the
+                    // account's address key may have made it.
+                    VerificationResult::NoKey if part == "hash key" => "not by folder key",
                     VerificationResult::NoKey => "unknown signer",
                     VerificationResult::UnexpectedContent => "misplaced signature",
                 };

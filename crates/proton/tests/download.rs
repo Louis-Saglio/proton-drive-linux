@@ -784,7 +784,7 @@ fn a_content_key_signature_that_does_not_verify_stops_the_download() {
         .unwrap();
 
     for (link_id, expected) in [
-        (&first, SignatureFault::NotByNodeKey),
+        (&first, SignatureFault::UnknownSigner { claimed: None }),
         (&third, SignatureFault::Missing),
     ] {
         match opened.download(link_id) {

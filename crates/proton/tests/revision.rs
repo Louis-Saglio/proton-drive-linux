@@ -15,7 +15,7 @@ use base64::Engine as _;
 use common::{CLIENT_UID, alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::{
     ContentFormat, ContentOptions, DriveBuilder, FakeDraft, FakeDrive, FakeProton, FakeRevision,
-    Fault, KeyMaterial, RecordedRequest, SignatureCheck, content_key_packet_for,
+    Fault, KeyMaterial, RecordedRequest, RevisionSigner, SignatureCheck, content_key_packet_for,
     forged_content_key_packet, inspect_file, realistic_id,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
@@ -391,8 +391,10 @@ fn a_content_key_the_file_never_signed_gets_no_revision() {
 /// A manifest is signed by the address key, carries no context, and for a one-block file
 /// without thumbnails is 32 bytes the server holds: exactly an AES-256 session key. Served as
 /// another file's content key with its `ManifestSignature` as `ContentKeyPacketSignature`, it
-/// must not pass: only the file's own key vouches for a content key. Nothing is sent, and the
-/// file is not downloaded either.
+/// must not pass for a new revision: only the file's own key vouches for a key pdrive encrypts
+/// under. Nothing is sent. A download accepts the address key there, and is still safe: the
+/// manifest vouches for the account's encrypted blocks, which the planted key cannot decrypt, so
+/// nothing is written.
 #[test]
 fn a_manifest_and_its_signature_moved_onto_a_content_key_are_refused() {
     let mut files = Vec::new();
@@ -447,15 +449,62 @@ fn a_manifest_and_its_signature_moved_onto_a_content_key_are_refused() {
     }
     let mut written = Vec::new();
     match opened.drive().download(&node, opened.root(), &mut written) {
-        Err(DownloadError::Seen(DownloadSeenError::ContentKeySignature(fault))) => {
-            assert_eq!(fault, SignatureFault::NotByNodeKey);
-        }
+        Err(DownloadError::Seen(DownloadSeenError::BlockDecryption { index: 1, .. })) => {}
         other => panic!("{other:?}"),
     }
     assert!(written.is_empty());
     assert_eq!(writes(&opened), writes_before);
     assert_eq!(opened.count(is_new_revision), 0);
     assert_eq!(opened.count(is_storage_upload), 0);
+}
+
+/// Older clients signed the content key with the address key. A download accepts it, since
+/// the manifest, by the account's own key, vouches for the blocks; a new revision does not, as
+/// it would encrypt new content under a key an address-key signature cannot vouch for. The
+/// manifest still has to be the account's: by a key of its own, the file is not downloaded.
+#[test]
+fn a_content_key_an_older_client_signed_downloads_but_gets_no_revision() {
+    let mut files = Vec::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            for (name, signer) in [
+                ("old", RevisionSigner::Owner),
+                ("old-by-stranger", RevisionSigner::Stranger),
+            ] {
+                let options = ContentOptions {
+                    signer,
+                    ..ContentOptions::current()
+                };
+                let file = builder
+                    .file_with_content(&root, name, FIRST, &options)
+                    .unwrap();
+                builder.sign_content_key_with_address_key(&file).unwrap();
+                files.push(file);
+            }
+        },
+        fast_policy(),
+    );
+    let (old, by_stranger) = (files[0].clone(), files[1].clone());
+
+    assert_eq!(opened.download(&old), FIRST);
+    let mut written = Vec::new();
+    match opened
+        .drive()
+        .download(&opened.node(&by_stranger), opened.root(), &mut written)
+    {
+        Err(DownloadError::Seen(DownloadSeenError::Manifest(_))) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(written.is_empty());
+    let writes_before = writes(&opened);
+    match opened.upload_revision(&opened.node(&old), b"new") {
+        Err(UploadRevisionError::Seen(UploadRevisionSeenError::ContentKeySignature(fault))) => {
+            assert_eq!(fault, SignatureFault::NotByNodeKey);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(writes(&opened), writes_before);
 }
 
 /// The copy of the content key `…/verification` serves is what the blocks are checked against

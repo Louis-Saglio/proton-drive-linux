@@ -426,9 +426,10 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
     there (a token: 64 hexadecimal characters; a share or node passphrase: 32 bytes in base64,
     44 characters; a hash key: that, or 32 bytes; a name being renamed: the name the caller saw,
     one Linux can hold), and only if made by the one key that signs it there: the file's own key
-    for a content key, the folder's own key for a hash key (the address key only at a share's
-    root, where the C# SDK signs it). Otherwise the signature reads `UnexpectedContent` or
-    `NotByNodeKey`. What remains is in § Known limits.
+    for a content key a new revision encrypts under, the folder's own key for a hash key (the
+    address key only at a share's root, where the C# SDK signs it). Otherwise the signature reads
+    `UnexpectedContent`, `NotByNodeKey`, or `AddressKeyNotNodeKey` when the account's own address
+    key made it. What remains is in § Known limits.
   - **Verification keys** are the authenticated keys of the account's own addresses only: an
     address key whose token (of the token shape) is signed by an unlocked user key, or a legacy
     key unlocked by the key passphrase, active, and not flagged compromised (`Flags` bit 1). An
@@ -454,11 +455,16 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
     allowed. A refused write is not parked: it fails before any write request, and the sync's
     usual retry schedule (1 minute, doubling up to 1 hour) tries it again, reporting it each
     run, until the chain is sound or the user acts.
-  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` (by the file's key) and
-    its manifest signature (by the account's own keys), before any block is fetched: another
-    user's keys (from `keys/all`, the server's word too) and a revision without a signer are
-    refused, by `pdrive get` as by the daemon, which never replaces a local file with such
-    content.
+  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` and its manifest
+    signature (by the account's own keys), before any block is fetched: another user's keys
+    (from `keys/all`, the server's word too) and a revision without a signer are refused, by
+    `pdrive get` as by the daemon, which never replaces a local file with such content. Unlike a
+    new revision, a download also accepts a content key signed by an own authenticated address
+    key (older clients signed it so): a download only decrypts, and the manifest, which signs the
+    SHA-256 of the *encrypted* blocks, vouches for what is written out. A content key the server
+    substituted cannot decrypt the account's blocks, and blocks of its own would need a manifest
+    only the account signs. The address-key fallback is dangerous only where pdrive encrypts new
+    content under the key (`ContentKeyUse` in `crates/proton/src/drive.rs`).
   - **Reads** never stop: a node that fails a check is listed, synced as read, and reported as a
     warning (`pdrive status`, `ls --long`); a break at the synced folder or above it (the share,
     an ancestor) is reported on the synced folder at every run.
@@ -513,13 +519,22 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
   content signed by a key a password reset retired and that was not recovered, are listed and
   reported, but nothing is written under them and their files are not downloaded. Content signed
   by collaborators (another user's keys) is refused the same way; pdrive does not sync shared
-  folders. Content keys signed by an address key (older clients) are refused too.
+  folders. A file whose content key an older client signed with the address key downloads, but
+  gets no new revision from pdrive (the local edit is reported, never uploaded over it).
+- **Folders created by older mobile clients are read-only for writes in them**, by decision.
+  Older iOS and Android clients signed every folder's hash key with the address key
+  (`driveCrypto.ts:524-529` in the JS SDK); below the root pdrive accepts only the folder's own
+  key, so nothing is created, renamed or moved directly in such a folder (its subfolders and
+  its files' new revisions are not affected), reported as `AddressKeyNotNodeKey`. Accepting the
+  address key there for a passphrase-shaped hash key would be safe from the manifest
+  transplant, but no current data needs it; it will be reconsidered if users hit it.
 - **Signatures without context** (§ Talking to Proton): the shape checks leave a few
   transplants open, each needing a signature by the account over data of the very shape
-  expected. A name being renamed or moved: any short UTF-8 text the address key signed elsewhere
-  (a Calendar part), wrapped by the server in a name message of its own, would pass if it is the
-  name the caller saw; the protocol makes a rename reuse the name's session key, so the server
-  would read the new name (never the content). The hash key at the root of a share: the address
+  expected. A name being renamed or moved: a short UTF-8 text (no `/`, at most 255 bytes) the
+  address key signed in clear elsewhere, wrapped by the server in a name message of its own,
+  would pass if it is the name in pdrive's mirror; no source of such a text is known. The
+  protocol makes a rename reuse the name's session key, so the server would read the new name
+  of that one node (never content, nor other names). The hash key at the root of a share: the address
   key is accepted there, and a manifest's 32 bytes have the C# hash key's shape, so the server
   could know the root's hash key and test guessed names against the root's name hashes. A
   passphrase or token: only data the account signed with that exact shape, which no Proton

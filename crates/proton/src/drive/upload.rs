@@ -38,10 +38,10 @@ use serde::Deserialize;
 use sha1::Digest as _;
 
 use super::{
-    BatchResponse, BrokenLink, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError,
-    NodeKind, NodeState, ReadLinksError, RemoteNode, SeenFile, Sha1Digest, SignatureFault,
-    UnexpectedLink, UnlockedFolder, api_failure, check_sandbox, classify_link, content_key_fault,
-    decode_node_keeping_file_key, present, read_links, share_signer,
+    BatchResponse, BrokenLink, CheckSandboxError, ContentKeyUse, DriveClient, HashKeyError,
+    NewName, NodeKeyError, NodeKind, NodeState, ReadLinksError, RemoteNode, SeenFile, Sha1Digest,
+    SignatureFault, UnexpectedLink, UnlockedFolder, api_failure, check_sandbox, classify_link,
+    content_key_fault, decode_node_keeping_file_key, present, read_links, share_signer,
 };
 use crate::account::ByteCount;
 use crate::api::{
@@ -1456,8 +1456,13 @@ impl DriveClient<'_> {
         // key signed this one, the server may know the key the new content would be encrypted
         // under. The JS SDK reuses it without that check (docs/protocol/06-upload-download.md §
         // New revision of an existing file).
-        if let Some(fault) = content_key_fault(&content_key, current.file.as_ref(), &file_key, now)
-        {
+        if let Some(fault) = content_key_fault(
+            &content_key,
+            current.file.as_ref(),
+            &file_key,
+            &ContentKeyUse::NewRevision,
+            now,
+        ) {
             return Err(UploadRevisionSeenError::ContentKeySignature(fault));
         }
 

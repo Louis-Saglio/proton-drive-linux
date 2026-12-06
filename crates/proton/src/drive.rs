@@ -482,6 +482,10 @@ pub enum SignatureFault {
     /// Not by the node's own key, the only key that signs this part (a content key, a folder's
     /// hash key).
     NotByNodeKey,
+    /// By one of the account's own address keys, where only the node's own key is accepted (a
+    /// folder's hash key below the root): what older mobile clients wrote, refused by choice
+    /// (`DEVELOPER_GUIDE` § Known limits).
+    AddressKeyNotNodeKey,
     /// A valid signature over data of a shape no Proton client writes there: likely moved from
     /// other data the account signed (`VerificationResult::UnexpectedContent`).
     UnexpectedContent,
@@ -511,6 +515,10 @@ impl fmt::Display for SignatureFault {
                 "is by a key of the account flagged compromised (in Proton's web settings)",
             ),
             Self::NotByNodeKey => formatter.write_str("is not by the node's own key"),
+            Self::AddressKeyNotNodeKey => formatter.write_str(
+                "is by the account's address key instead of the folder's own key (as older \
+                 mobile clients signed it; pdrive accepts only the folder's key there)",
+            ),
             Self::UnexpectedContent => formatter.write_str(
                 "covers data that is not what a Proton client writes there (a signature taken \
                  from elsewhere?)",
@@ -556,31 +564,60 @@ fn node_key_fault(result: VerificationResult) -> Option<SignatureFault> {
     }
 }
 
+/// What a file's content key is used for, which decides who may have signed it.
+///
+/// A new revision encrypts new content under that key, so the key must be one the server cannot
+/// know: only the file's own key vouches for it. An address key does not: it also signs every
+/// revision's manifest, which for a one-block file is 32 bytes the server holds, exactly an
+/// AES-256 session key, and a signature carries no context; the file key signs nothing the
+/// server sees in clear.
+///
+/// A download only decrypts, and what it writes out is vouched for by the manifest, checked
+/// before any block against the account's own keys: the manifest signs the SHA-256 of the
+/// *encrypted* blocks, so a content key the server substituted cannot decrypt the account's
+/// blocks, and blocks of its own would need a manifest only the account signs. There, the
+/// authenticated keys of the file's own addresses are accepted too, as older clients signed the
+/// content key with them (the SDKs' fallback, `nodes/cryptoService.ts:657-664`).
+pub(crate) enum ContentKeyUse<'a> {
+    NewRevision,
+    Download {
+        account: &'a AccountKeys,
+        /// The node's and the active revision's signers.
+        signers: [Option<&'a str>; 2],
+    },
+}
+
 /// What is wrong with the signature of a file's content key, if anything:
 /// `ContentKeyPacketSignature` over the raw session key, by the file's own key (whose chain the
-/// caller checks) and no other. The address keys are not accepted, unlike the SDKs' fallback for
-/// older clients (`nodes/cryptoService.ts:657-664`): they also sign every revision's manifest,
-/// which for a one-block file is 32 bytes the server holds, exactly an AES-256 session key, and a
-/// signature carries no context. The file key signs nothing the server sees in clear.
+/// caller checks), or for `ContentKeyUse::Download` also by an own address key.
 fn content_key_fault(
     content_key: &crate::crypto::SessionKey,
     raw_file: Option<&RawFile>,
     file_key: &UnlockedPrivateKey,
+    usage: &ContentKeyUse<'_>,
     now: ServerTime,
 ) -> Option<SignatureFault> {
-    let verification = match raw_file
+    let signature = raw_file
         .and_then(|raw| present(raw.content_key_packet_signature.clone()))
-        .map(DetachedSignature::from_armored)
-    {
+        .map(DetachedSignature::from_armored);
+    let mut keys = vec![file_key.public_key()];
+    if let ContentKeyUse::Download { account, signers } = usage {
+        for signer in signers {
+            keys.extend(public_keys(&own_public_keys(account, *signer)));
+        }
+    }
+    let verification = match &signature {
         None => VerificationResult::NotSigned,
-        Some(signature) => crate::crypto::verify_content_key(
-            content_key,
-            &signature,
-            &[file_key.public_key()],
-            now,
-        ),
+        Some(signature) => crate::crypto::verify_content_key(content_key, signature, &keys, now),
     };
-    node_key_fault(verification)
+    match usage {
+        ContentKeyUse::NewRevision => node_key_fault(verification),
+        // The server names no signer for a content key: the node's signer is only an
+        // assumption, and naming it would point at the wrong address.
+        ContentKeyUse::Download { account, .. } => {
+            signature_fault(verification, signature.as_ref(), None, account)
+        }
+    }
 }
 
 /// The signature a link of the key chain stands on.
@@ -1090,6 +1127,9 @@ fn decode_node_keeping_file_key(
         }
     };
 
+    // Whether a hash key the folder's key did not sign was signed by the account's own address
+    // key instead: only to name the refusal, never to accept it.
+    let mut hash_key_by_address_key = false;
     let hash_key = match (&folder, &node_key) {
         (None, _) => None,
         (Some(_), Err(_)) => Some(Err(HashKeyError::NodeKeyUnavailable)),
@@ -1099,19 +1139,31 @@ fn decode_node_keeping_file_key(
                 // The node key signs it (both SDKs); the address key only at the root of a
                 // volume the C# SDK created (`VolumeOperations.cs:228-260`). Nowhere else is an
                 // address key accepted: it also signs manifests, 32 bytes the server holds, the
-                // very shape of a C# hash key. The node key vouches for nothing unless its own
-                // chain holds, which `UnlockedFolder::writable` checks first.
+                // very shape of a C# hash key. Older mobile clients signed every folder's hash
+                // key with it (`driveCrypto.ts:524-529`): such folders get nothing created in
+                // them, a deliberate choice (DEVELOPER_GUIDE § Known limits). The node key vouches
+                // for nothing unless its own chain holds, which `UnlockedFolder::writable` checks
+                // first.
                 let mut verification_keys = vec![key.public_key()];
                 if parent.kind == ParentKind::Share {
                     verification_keys.extend(signer_keys.iter().copied());
                 }
                 match decrypt_and_verify(
-                    &ArmoredMessage::from_armored(armored),
+                    &ArmoredMessage::from_armored(armored.clone()),
                     &[key],
                     &verification_keys,
                     now,
                 ) {
                     Ok((plaintext, verification)) => {
+                        hash_key_by_address_key = parent.kind == ParentKind::Folder
+                            && verification == VerificationResult::NoKey
+                            && decrypt_and_verify(
+                                &ArmoredMessage::from_armored(armored),
+                                &[key],
+                                &signer_keys,
+                                now,
+                            )
+                            .is_ok_and(|(_, by_address)| by_address == VerificationResult::Valid);
                         signatures.hash_key = Some(of_generated_secret(
                             verification,
                             plaintext.expose(),
@@ -1127,6 +1179,9 @@ fn decode_node_keeping_file_key(
     let hash_key_fault = signatures
         .hash_key
         .and_then(|verification| match parent.kind {
+            ParentKind::Folder if hash_key_by_address_key => {
+                Some(SignatureFault::AddressKeyNotNodeKey)
+            }
             ParentKind::Folder => node_key_fault(verification),
             ParentKind::Share => {
                 signature_fault(verification, None, signature_email.as_deref(), account)

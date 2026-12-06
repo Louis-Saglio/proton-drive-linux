@@ -28,8 +28,8 @@ use serde::Deserialize;
 use sha1::Digest as _;
 
 use super::{
-    BrokenLink, DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode, SeenFile,
-    SignatureFault, UnexpectedLink, UnlockedFolder, check_sandbox, classify_link,
+    BrokenLink, ContentKeyUse, DriveClient, NodeKeyError, NodeKind, NodeState, RemoteNode,
+    SeenFile, SignatureFault, UnexpectedLink, UnlockedFolder, check_sandbox, classify_link,
     content_key_fault, decode_node_keeping_file_key, own_public_keys, present, public_keys,
     read_links, signature_fault,
 };
@@ -465,7 +465,21 @@ impl DriveClient<'_> {
             .map_err(|_| DownloadSeenError::ContentKeyNotBase64)?;
         let session_key: SessionKey =
             decrypt_content_key(&key_packet, &file_key).map_err(DownloadSeenError::ContentKey)?;
-        if let Some(fault) = content_key_fault(&session_key, raw_file.as_ref(), &file_key, now) {
+        let node_signer = present(current.link.signature_email.clone());
+        let active_signer = raw_file
+            .as_ref()
+            .and_then(|raw| raw.active_revision.as_ref())
+            .and_then(|raw| present(raw.signature_email.clone()));
+        // Unlike a new revision, which encrypts under this key, a download may accept an own
+        // address key here: the manifest, checked below before any block, vouches for the blocks
+        // (`ContentKeyUse`).
+        let usage = ContentKeyUse::Download {
+            account: self.account,
+            signers: [node_signer.as_deref(), active_signer.as_deref()],
+        };
+        if let Some(fault) =
+            content_key_fault(&session_key, raw_file.as_ref(), &file_key, &usage, now)
+        {
             return Err(DownloadSeenError::ContentKeySignature(fault));
         }
 

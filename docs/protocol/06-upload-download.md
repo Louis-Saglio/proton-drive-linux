@@ -491,13 +491,15 @@ checks neither block hashes nor the manifest [V]
 [`js/internal/download/fileDownloader.ts:63-158`].
 
 pdrive differs: before any block is fetched, the file's key chain, its `ContentKeyPacketSignature`
-(by the file's own key only) and its manifest signature (by the account's own authenticated
-address keys only: never keys fetched for another address, never the node key standing in for a
-missing signer) must all be valid, and the content is written out only once the manifest
-verifies. Why the file key alone for the content key: a manifest is signed by the address key,
-and for a one-block file without thumbnails it is 32 bytes the server holds, exactly an AES-256
-session key; a signature carries no context, so an address-key signature would let such a
-manifest pass for a content key.
+(by the file's key or an own authenticated address key, as older clients signed it) and its
+manifest signature (by the account's own authenticated address keys only: never keys fetched for
+another address, never the node key standing in for a missing signer) must all be valid, and the
+content is written out only once the manifest verifies. The address key is accepted for the
+content key here only: the manifest signs the hashes of the encrypted blocks, so a content key
+the server substituted cannot decrypt them. A new revision, which encrypts under the key, takes
+the file's key alone: a manifest is signed by the address key, and for a one-block file without
+thumbnails it is 32 bytes the server holds, exactly an AES-256 session key; a signature carries
+no context, so an address-key signature would let such a manifest pass for a content key.
 
 ## Comparing without downloading
 

@@ -320,6 +320,36 @@ Calendar's signed parts by the address key, Contacts' signed cards by the user k
   `NotByNodeKey`; at the root, a retired address key would mean the share passphrase is locked
   too, which `DriveLocked` already reports.
 
+### Second review (PR #47)
+
+All first-review fixes were confirmed, each by a mutation of its check. Decided and done:
+
+- Hash keys below the root signed by the address key, as older iOS/Android clients signed every
+  folder's: kept refused, by the owner's decision. No data was created with those clients, and
+  accepting a passphrase-shaped hash key from the address key, though safe from the manifest
+  transplant, is not needed by any current data; it will be reconsidered if users hit it. Such
+  folders get nothing created, renamed or moved directly in them; this is recorded in § Known
+  limits. The refusal is now named accurately: a new `SignatureFault::AddressKeyNotNodeKey` (a
+  second check against the signer's own keys, only to name it), shown as "is by the account's
+  address key instead of the folder's own key" by `pdrive status` and `ls --long`, instead of
+  "a key that is not the account's".
+- Content keys: a download also accepts the authenticated keys of the file's own signers (node
+  and active revision), as older clients signed with the address key. That is safe because the
+  manifest, checked before any block, signs the hashes of the encrypted blocks. A new revision
+  keeps the file-key-only rule, which is what blocks the manifest transplant
+  (`ContentKeyUse`). In the transplant regression test, the upload is still refused; the
+  download now passes the content key check and then fails on block 1, which the planted key
+  cannot decrypt, with nothing written (an expectation changed on purpose). New test
+  `a_content_key_an_older_client_signed_downloads_but_gets_no_revision`: such a file downloads,
+  gets no revision, and with a manifest by a key of its own is still not downloaded. A content
+  key signature by no own key now names no claimed signer on download.
+- Messages: a broken hash key says "pdrive creates, renames and moves nothing in it" rather than
+  "writes nothing in or under it" (`refused_writes`, unit-tested). The name limit in § Known
+  limits no longer cites Calendar (its signed parts contain `/`); no source of such a text is
+  known.
+- No live test this time: the earlier runs cover the download and hash-key paths, and the change
+  only adds accepted keys on download and a naming check on a refusal.
+
 ### Deviations and limits
 
 - Stages 3–4 are tested at the `pdrive-proton` level (read, download, create folder) rather than

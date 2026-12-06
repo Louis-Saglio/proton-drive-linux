@@ -1062,6 +1062,8 @@ pub enum ForgeError {
     NotUtf8(#[source] FromUtf8Error),
     #[error("cannot encrypt the forged part")]
     Encryption(#[source] EncryptSignedError),
+    #[error("the file's content key packet is not base64")]
+    ContentKeyNotBase64,
 }
 
 impl DriveBuilder {
@@ -1095,6 +1097,37 @@ impl DriveBuilder {
             .and_then(|link| link.folder.as_mut())
             .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
         folder.node_hash_key = armored;
+        Ok(())
+    }
+
+    /// File `link_id`'s content key signed by the address key (the current signer) instead of
+    /// the file's own key, as older clients signed it.
+    pub fn sign_content_key_with_address_key(&mut self, link_id: &str) -> Result<(), ForgeError> {
+        let key = self
+            .secrets
+            .get(link_id)
+            .map(|secrets| secrets.key.clone())
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        let file = self
+            .drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == link_id)
+            .and_then(|link| link.file.as_mut())
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        let key_packets = BASE64
+            .decode(&file.content_key_packet)
+            .map_err(|_| ForgeError::ContentKeyNotBase64)?;
+        let session_key = Decryptor::new(DEFAULT_PROFILE.clone())
+            .with_decryption_key(&key)
+            .decrypt_session_key(&key_packets)
+            .map_err(|error| ForgeError::Signature(Box::new(error)))?;
+        let signature = Signer::new(DEFAULT_PROFILE.clone())
+            .with_signing_key(&self.address_key)
+            .sign_detached(session_key.export_bytes().as_ref(), DataEncoding::Armored)
+            .map_err(|error| ForgeError::Signature(Box::new(error)))?;
+        file.content_key_packet_signature =
+            String::from_utf8(signature).map_err(ForgeError::NotUtf8)?;
         Ok(())
     }
 

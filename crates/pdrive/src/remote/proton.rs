@@ -27,8 +27,8 @@ use pdrive_proton::account::{AccountKeys, ByteCount};
 use pdrive_proton::api::{ApiCode, FailureKind, SendError, Target};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    self as proton_drive, AbortCause, BatchOutcome, DriveClient, KeyChain, ListedNode, MyFiles,
-    NewName, NodeKind, NodeRead, NodeState, RemoteNode, Resolved, SeenFile, SignedPart,
+    self as proton_drive, AbortCause, BatchOutcome, BrokenLink, ChainPart, DriveClient, KeyChain,
+    ListedNode, MyFiles, NewName, NodeKind, NodeRead, NodeState, Resolved, SeenFile, SignedPart,
     UnlockedFolder, read_link_states,
 };
 use pdrive_proton::events::{self as proton_events, EventsSinceError};
@@ -503,9 +503,7 @@ impl RemoteDrive for ProtonDrive<'_> {
         let writable = self.root.folder().map_or(Ok(()), UnlockedFolder::writable);
         match self.root.node().chain.check().and(writable) {
             Ok(()) => Authenticity::Verified,
-            Err(link) => {
-                Authenticity::Unverified(format!("{link}: pdrive writes nothing in or under it"))
-            }
+            Err(link) => Authenticity::Unverified(format!("{link}: {}", refused_writes(&link))),
         }
     }
 
@@ -1097,14 +1095,33 @@ fn placement_state(state: NodeState) -> PlacementState {
     }
 }
 
+/// What a broken link keeps pdrive from writing: a key below which nothing is authenticated, or
+/// a folder's hash key, which only names created, renamed or moved directly in the folder use
+/// (its subfolders have their own, its files' new revisions none).
+fn refused_writes(link: &BrokenLink) -> &'static str {
+    match link.part {
+        ChainPart::HashKey => "pdrive creates, renames and moves nothing in it",
+        ChainPart::Share | ChainPart::NodeKey | ChainPart::Name => {
+            "pdrive writes nothing in or under it"
+        }
+    }
+}
+
 /// What `pdrive status` says of the node's signatures: the first broken link of its own key
-/// chain (an ancestor's is the ancestor's problem, already said there), or else the first part
-/// whose signature does not verify.
-fn authenticity(node: &RemoteNode) -> Authenticity {
+/// chain or of its hash key (an ancestor's is the ancestor's problem, already said there), or
+/// else the first part whose signature does not verify.
+fn authenticity(listed: &ListedNode) -> Authenticity {
+    let node = listed.node();
+    let own = |link: &BrokenLink| link.node.as_ref() == Some(&node.link_id);
     if let KeyChain::Broken(link) = &node.chain
-        && link.node.as_ref() == Some(&node.link_id)
+        && own(link)
     {
-        return Authenticity::Unverified(format!("{link}: pdrive writes nothing in or under it"));
+        return Authenticity::Unverified(format!("{link}: {}", refused_writes(link)));
+    }
+    if let Some(Err(link)) = listed.folder().map(UnlockedFolder::writable)
+        && own(&link)
+    {
+        return Authenticity::Unverified(format!("{link}: {}", refused_writes(&link)));
     }
     match node.signatures.first_problem() {
         None => Authenticity::Verified,
@@ -1119,6 +1136,8 @@ fn authenticity(node: &RemoteNode) -> Authenticity {
                 VerificationResult::Valid => "verifies",
                 VerificationResult::Invalid => "does not verify",
                 VerificationResult::NotSigned => "is missing",
+                // Below the root, only the folder's own key verifies its hash key.
+                VerificationResult::NoKey if part == "hash key" => "is not by the folder's own key",
                 VerificationResult::NoKey => "is by a key that is not the account's",
                 VerificationResult::UnexpectedContent => {
                     "covers data that is not what a Proton client writes there"
@@ -1141,7 +1160,7 @@ fn engine_read(read: &NodeRead) -> ReadNode {
                     ReadState::Draft
                 }
                 (NodeState::Active, kind, revision) => ReadState::Active {
-                    authenticity: authenticity(node),
+                    authenticity: authenticity(listed),
                     name: match (&node.name, &node.node_key) {
                         (Ok(name), Ok(())) => MirrorName::Decrypted(name.as_str().to_owned()),
                         _ => MirrorName::Undecryptable,
@@ -1206,6 +1225,32 @@ fn engine_read(read: &NodeRead) -> ReadNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder's hash key names only what is created, renamed or moved directly in it; a key
+    /// below which nothing is authenticated keeps pdrive out of the whole subtree.
+    #[test]
+    fn a_broken_link_says_what_it_keeps_pdrive_from_writing() {
+        let link = |part| BrokenLink {
+            node: Some(ids::LinkId::new("a".to_owned()).unwrap()),
+            part,
+            fault: proton_drive::SignatureFault::AddressKeyNotNodeKey,
+        };
+        assert_eq!(
+            refused_writes(&link(ChainPart::HashKey)),
+            "pdrive creates, renames and moves nothing in it"
+        );
+        for part in [ChainPart::Share, ChainPart::NodeKey, ChainPart::Name] {
+            assert_eq!(
+                refused_writes(&link(part)),
+                "pdrive writes nothing in or under it"
+            );
+        }
+        assert!(
+            link(ChainPart::HashKey)
+                .to_string()
+                .contains("by the account's address key instead of the folder's own key")
+        );
+    }
 
     /// Left out, an invalid link would be absent from the answer, which says the node does not
     /// exist: a deletion seen where there is none.

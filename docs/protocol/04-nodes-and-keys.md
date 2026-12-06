@@ -265,9 +265,13 @@ not verify (DEVELOPER_GUIDE § Talking to Proton). Signatures here carry no cont
 address and user keys sign data the server holds in clear (manifests, other Proton
 applications' signed parts): pdrive counts a secret's signature only if the secret has the shape
 the clients generate (P1 for passphrases; P1 or 32 bytes for a hash key, the C# SDK's being raw
-bytes [V] [`cs/Cryptography/CryptoGenerator.cs:28-31`]) and, for a content key or a hash key, only
-if the node's own key made it (the address key only for a root's hash key, which the C# SDK signs
-with it [V] [`cs/Volumes/VolumeOperations.cs:228-260`]).
+bytes [V] [`cs/Cryptography/CryptoGenerator.cs:28-31`]) and, for a content key a new revision
+encrypts under or a hash key, only if the node's own key made it (the address key only for a
+root's hash key, which the C# SDK signs with it [V] [`cs/Volumes/VolumeOperations.cs:228-260`]; a
+download also accepts an own address key for the content key, the manifest vouching for the
+blocks). Older iOS and Android clients signed every folder's hash key with the address key
+[V] [`js/crypto/driveCrypto.ts:524-529`]; below the root, pdrive refuses those by decision, so
+nothing is created, renamed or moved in such folders (DEVELOPER_GUIDE § Known limits).
 
 ## Password reset
 
@@ -434,6 +438,7 @@ needs no device.
 [`js/crypto/driveCrypto.ts:418-440`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L418-L440
 [`js/crypto/driveCrypto.ts:418-590`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L418-L590
 [`js/crypto/driveCrypto.ts:442-447`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L442-L447
+[`js/crypto/driveCrypto.ts:524-529`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L524-L529
 [`js/crypto/driveCrypto.ts:67-147`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/crypto/driveCrypto.ts#L67-L147
 [`js/integration-tests/nodesCrypto.test.ts:128`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/integration-tests/nodesCrypto.test.ts#L128
 [`js/integration-tests/nodesCrypto.test.ts:196`]: https://github.com/ProtonDriveApps/sdk/blob/39933bb1ab7e4d08321c2ce43317c09ee5bac7d4/client/js/src/integration-tests/nodesCrypto.test.ts#L196
