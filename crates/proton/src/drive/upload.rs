@@ -38,10 +38,10 @@ use serde::Deserialize;
 use sha1::Digest as _;
 
 use super::{
-    BatchResponse, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError, NodeKind,
-    NodeState, ReadLinksError, RemoteNode, SeenFile, Sha1Digest, UnexpectedLink, UnlockedFolder,
-    api_failure, check_sandbox, classify_link, decode_node_keeping_file_key, present, read_links,
-    share_signer,
+    BatchResponse, BrokenLink, CheckSandboxError, DriveClient, HashKeyError, NewName, NodeKeyError,
+    NodeKind, NodeState, ReadLinksError, RemoteNode, SeenFile, Sha1Digest, SignatureFault,
+    UnexpectedLink, UnlockedFolder, api_failure, check_sandbox, classify_link, content_key_fault,
+    decode_node_keeping_file_key, present, read_links, share_signer,
 };
 use crate::account::ByteCount;
 use crate::api::{
@@ -428,6 +428,8 @@ fn read_block(source: &mut impl Read, block: &mut Vec<u8>) -> Result<(), std::io
 pub enum UploadError {
     #[error(transparent)]
     Sandbox(PrecheckDestinationRefusal),
+    #[error("nothing is uploaded into a folder whose key chain is not authenticated: {0}")]
+    Unauthenticated(BrokenLink),
     #[error(transparent)]
     Ancestry(CheckSandboxError),
     #[error("nothing can be created in this folder: {0}")]
@@ -510,6 +512,7 @@ impl DriveClient<'_> {
         let client_uid = self.client.client_uid();
         precheck_destination(&self.sandbox, &self.my_files.root.link_id, &parent.link_id)
             .map_err(UploadError::Sandbox)?;
+        parent.writable().map_err(UploadError::Unauthenticated)?;
         let parent_hash_key = parent
             .hash_key
             .as_ref()
@@ -1305,12 +1308,22 @@ pub enum UploadRevisionSeenError {
     Link(UnexpectedLink),
     #[error("the file's key cannot be unlocked: {0}")]
     FileKey(NodeKeyError),
+    #[error(
+        "no new version is uploaded under a key whose chain is not authenticated: {0}; nothing \
+         was sent"
+    )]
+    Unauthenticated(BrokenLink),
     #[error("the file has no content key packet")]
     NoContentKey,
     #[error("the file's content key packet is not base64")]
     ContentKeyNotBase64,
     #[error(transparent)]
     ContentKey(DecryptContentKeyError),
+    #[error(
+        "the signature of the file's content key {0}: no new version is encrypted under it; \
+         nothing was sent"
+    )]
+    ContentKeySignature(SignatureFault),
     #[error(transparent)]
     Route(RouteRefused),
     #[error(
@@ -1419,13 +1432,18 @@ impl DriveClient<'_> {
             .and_then(|raw| present(raw.content_key_packet.clone()))
             .ok_or(UploadRevisionSeenError::NoContentKey)?;
         let (listed, file_key) =
-            decode_node_keeping_file_key(current.clone(), &parent.key, self.account, now)
+            decode_node_keeping_file_key(current.clone(), parent.as_parent(), self.account, now)
                 .map_err(UploadRevisionSeenError::Link)?;
         let file_key = match (file_key, listed.node.node_key) {
             (Some(key), _) => key,
             (None, Err(error)) => return Err(UploadRevisionSeenError::FileKey(error)),
             (None, Ok(())) => return Err(UploadRevisionSeenError::NotAFile),
         };
+        listed
+            .node
+            .chain
+            .check()
+            .map_err(UploadRevisionSeenError::Unauthenticated)?;
         let key_packet = STANDARD
             .decode(key_packet.as_bytes())
             .map_err(|_| UploadRevisionSeenError::ContentKeyNotBase64)?;
@@ -1434,6 +1452,20 @@ impl DriveClient<'_> {
         // docs/protocol/08-server-behavior.md § Checks the real server makes, rule 26).
         let content_key = decrypt_content_key(&key_packet, &file_key)
             .map_err(UploadRevisionSeenError::ContentKey)?;
+        // A content key packet only needs the file's public key to be made: unless the file's
+        // key signed this one, the server may know the key the new content would be encrypted
+        // under. The JS SDK reuses it without that check (docs/protocol/06-upload-download.md §
+        // New revision of an existing file).
+        if let Some(fault) = content_key_fault(
+            &content_key,
+            current.file.as_ref(),
+            present(current.link.signature_email.clone()).as_deref(),
+            &file_key,
+            self.account,
+            now,
+        ) {
+            return Err(UploadRevisionSeenError::ContentKeySignature(fault));
+        }
 
         let client_uid = self.client.client_uid();
         let body = serde_json::json!({

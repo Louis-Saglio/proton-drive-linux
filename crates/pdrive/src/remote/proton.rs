@@ -16,8 +16,8 @@ use std::io::{Read, Write};
 
 use pdrive_engine::guards::{RemoteRootObservation, RemoteRootStatus};
 use pdrive_engine::remote_decision::{
-    DelaySeconds, EventKind, MirrorFile, MirrorKind, MirrorName, Placement, PlacementState,
-    ReadNode, ReadState, RemoteEvent,
+    Authenticity, DelaySeconds, EventKind, MirrorFile, MirrorKind, MirrorName, Placement,
+    PlacementState, ReadNode, ReadState, RemoteEvent,
 };
 use pdrive_engine::{
     Completeness, FileSize, LinkId, ModificationTime, RevisionId, Sha1Digest, UnknownReason,
@@ -25,9 +25,11 @@ use pdrive_engine::{
 };
 use pdrive_proton::account::{AccountKeys, ByteCount};
 use pdrive_proton::api::{ApiCode, FailureKind, SendError, Target};
+use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    self as proton_drive, AbortCause, BatchOutcome, DriveClient, ListedNode, MyFiles, NewName,
-    NodeKind, NodeRead, NodeState, Resolved, SeenFile, UnlockedFolder, read_link_states,
+    self as proton_drive, AbortCause, BatchOutcome, DriveClient, KeyChain, ListedNode, MyFiles,
+    NewName, NodeKind, NodeRead, NodeState, RemoteNode, Resolved, SeenFile, SignedPart,
+    UnlockedFolder, read_link_states,
 };
 use pdrive_proton::events::{self as proton_events, EventsSinceError};
 use pdrive_proton::ids;
@@ -156,9 +158,6 @@ fn download_failure(error: &proton_drive::DownloadSeenError) -> FailureKind {
         proton_drive::DownloadSeenError::Page(proton_drive::RevisionPageError::Request(
             request,
         ))
-        | proton_drive::DownloadSeenError::SignerKeys(
-            proton_drive::FetchPublicKeysError::Request(request),
-        )
         | proton_drive::DownloadSeenError::Storage { error: request, .. } => request.kind(),
         _ => FailureKind::Refused,
     }
@@ -1088,6 +1087,35 @@ fn placement_state(state: NodeState) -> PlacementState {
     }
 }
 
+/// What `pdrive status` says of the node's signatures: the first broken link of its own key
+/// chain (an ancestor's is the ancestor's problem, already said there), or else the first part
+/// whose signature does not verify.
+fn authenticity(node: &RemoteNode) -> Authenticity {
+    if let KeyChain::Broken(link) = &node.chain
+        && link.node.as_ref() == Some(&node.link_id)
+    {
+        return Authenticity::Unverified(format!("{link}: pdrive writes nothing in or under it"));
+    }
+    match node.signatures.first_problem() {
+        None => Authenticity::Verified,
+        Some((part, result)) => {
+            let part = match part {
+                SignedPart::NodeKey => "key",
+                SignedPart::Name => "name",
+                SignedPart::HashKey => "hash key",
+                SignedPart::Attributes => "attributes",
+            };
+            let result = match result {
+                VerificationResult::Valid => "verifies",
+                VerificationResult::Invalid => "does not verify",
+                VerificationResult::NotSigned => "is missing",
+                VerificationResult::NoKey => "is by a key that is not the account's",
+            };
+            Authenticity::Unverified(format!("the signature of its {part} {result}"))
+        }
+    }
+}
+
 /// What the engine needs of a node read by ID.
 fn engine_read(read: &NodeRead) -> ReadNode {
     match read {
@@ -1100,6 +1128,7 @@ fn engine_read(read: &NodeRead) -> ReadNode {
                     ReadState::Draft
                 }
                 (NodeState::Active, kind, revision) => ReadState::Active {
+                    authenticity: authenticity(node),
                     name: match (&node.name, &node.node_key) {
                         (Ok(name), Ok(())) => MirrorName::Decrypted(name.as_str().to_owned()),
                         _ => MirrorName::Undecryptable,
@@ -1138,13 +1167,16 @@ fn engine_read(read: &NodeRead) -> ReadNode {
                 (NodeState::Draft, ..) | (NodeState::Active, NodeKind::File, None) => {
                     ReadState::Draft
                 }
+                // Outside the synced folder, nothing is decrypted, so nothing is checked either.
                 (NodeState::Active, NodeKind::Folder, _) => ReadState::Active {
+                    authenticity: Authenticity::Verified,
                     name: MirrorName::Undecryptable,
                     kind: MirrorKind::Folder(Completeness::Unknown(UnknownReason(
                         "it is not below the synced folder".to_owned(),
                     ))),
                 },
                 (NodeState::Active, NodeKind::File, Some(revision)) => ReadState::Active {
+                    authenticity: Authenticity::Verified,
                     name: MirrorName::Undecryptable,
                     kind: MirrorKind::File(MirrorFile {
                         revision: engine_revision(revision),
@@ -1250,6 +1282,7 @@ mod tests {
                 ReadState::Active {
                     name: MirrorName::Decrypted(name),
                     kind: MirrorKind::File(_),
+                    authenticity: Authenticity::Verified,
                 } if name == "f.txt"
             ),
             "{:?}",

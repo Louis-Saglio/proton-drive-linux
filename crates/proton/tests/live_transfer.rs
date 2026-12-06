@@ -47,9 +47,8 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{
     ApiBase, ApiClient, ApiFailure, Method, NetworkPolicy, QueryName, Route, SendError,
 };
-use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    AbortCause, BatchOutcome, DeclaredCheck, DraftCleanup, DriveClient, ListFolderError,
+    AbortCause, BatchOutcome, DeclaredCheck, DraftCleanup, DriveClient, KeyChain, ListFolderError,
     ListedNode, ModificationTime, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError,
     RemoteNode, RevisionState, RevisionSummary, Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder,
     UploadError, UploadRevisionError, UploadRevisionSeenError, create_test_folder, list_folder,
@@ -328,6 +327,10 @@ impl Run<'_> {
                     None,
                     "STOP ({step}): a signature of ours does not verify"
                 );
+                assert!(
+                    found.node().chain == KeyChain::Authenticated,
+                    "STOP ({step}): a node of ours is not authenticated"
+                );
                 return found;
             }
             let Some(wait) = waits.next() else {
@@ -414,16 +417,8 @@ impl Run<'_> {
         );
         assert_eq!(report.sha1, sha1_of(expected), "STOP (download {what})");
         assert_eq!(
-            (
-                report.declared_size,
-                report.declared_sha1,
-                &report.content_key_signature
-            ),
-            (
-                DeclaredCheck::Matched,
-                DeclaredCheck::Matched,
-                &VerificationResult::Valid
-            ),
+            (report.declared_size, report.declared_sha1),
+            (DeclaredCheck::Matched, DeclaredCheck::Matched),
             "STOP (download {what})"
         );
         notes.note(&format!(

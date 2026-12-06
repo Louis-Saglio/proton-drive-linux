@@ -284,6 +284,8 @@ pub enum Damage {
     UndecryptableName,
     /// The name is signed by a key that is not the signer's.
     NameSignedByStranger,
+    /// The name is not signed at all (what the web client wrote before 2021).
+    UnsignedName,
     /// The node passphrase is encrypted to an unrelated key: the node key cannot be unlocked.
     UndecryptableNodeKey,
 }
@@ -338,15 +340,19 @@ fn hex(bytes: &[u8]) -> String {
 struct NodeSecrets {
     key: PrivateKey,
     hash_key: Option<Vec<u8>>,
+    passphrase: String,
 }
 
 /// Makes a [`FakeDrive`] node by node.
 pub struct DriveBuilder {
+    /// Signs every node, name, attribute and manifest made from now on: the share's address key
+    /// unless [`DriveBuilder::sign_with`] says otherwise.
     address_key: PrivateKey,
     email: String,
     /// Signs and encrypts the damaged parts.
     stranger: PrivateKey,
     share_key: PrivateKey,
+    share_passphrase: String,
     secrets: HashMap<String, NodeSecrets>,
     drive: FakeDrive,
     serial: u64,
@@ -414,6 +420,15 @@ fn encrypt_signed(
         Compression::Plain => encryptor,
     };
     let armored = encryptor
+        .encrypt_raw(data, DataEncoding::Armored)
+        .map_err(|error| EncryptSignedError::Encryption(Box::new(error)))?;
+    String::from_utf8(armored).map_err(EncryptSignedError::NotUtf8)
+}
+
+/// Encrypted to `to`, without any signature.
+fn encrypt_unsigned(data: &[u8], to: &PrivateKey) -> Result<String, EncryptSignedError> {
+    let armored = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(to.as_public_key())
         .encrypt_raw(data, DataEncoding::Armored)
         .map_err(|error| EncryptSignedError::Encryption(Box::new(error)))?;
     String::from_utf8(armored).map_err(EncryptSignedError::NotUtf8)
@@ -958,6 +973,7 @@ impl DriveBuilder {
             email: email.to_owned(),
             stranger,
             share_key,
+            share_passphrase,
             secrets: HashMap::new(),
             drive: FakeDrive {
                 volume_id: realistic_id("fake-volume-1"),
@@ -983,6 +999,99 @@ impl DriveBuilder {
     pub fn build(self) -> FakeDrive {
         self.drive
     }
+
+    /// From now on, every signature is `signer`'s, still under the address's e-mail: a key the
+    /// server planted, a compromised key, a key a password reset retired, or one reactivated.
+    pub fn sign_with(&mut self, signer: &KeyMaterial) {
+        self.address_key = signer.0.clone();
+    }
+}
+
+/// Who signs a passphrase a test forges.
+pub enum Forgery<'a> {
+    /// A key of the server's own.
+    Stranger,
+    Key(&'a KeyMaterial),
+    /// No signature at all.
+    Unsigned,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ForgeError {
+    #[error("the builder made no node {0}")]
+    UnknownNode(String),
+    #[error("cannot sign the passphrase")]
+    Signature(#[source] Box<proton_rpgp::Error>),
+    #[error("an armored signature is not UTF-8")]
+    NotUtf8(#[source] FromUtf8Error),
+}
+
+impl DriveBuilder {
+    fn forged_signature(&self, passphrase: &str, by: &Forgery<'_>) -> Result<String, ForgeError> {
+        let signer = match by {
+            Forgery::Unsigned => return Ok(String::new()),
+            Forgery::Stranger => &self.stranger,
+            Forgery::Key(key) => &key.0,
+        };
+        let signature = Signer::new(DEFAULT_PROFILE.clone())
+            .with_signing_key(signer)
+            .sign_detached(passphrase.as_bytes(), DataEncoding::Armored)
+            .map_err(|error| ForgeError::Signature(Box::new(error)))?;
+        String::from_utf8(signature).map_err(ForgeError::NotUtf8)
+    }
+
+    /// The share's passphrase signed by another key than the address's, as a server that made
+    /// the share key itself would have to sign it.
+    pub fn forge_share(&mut self, by: &Forgery<'_>) -> Result<(), ForgeError> {
+        self.drive.share.passphrase_signature =
+            self.forged_signature(&self.share_passphrase, by)?;
+        Ok(())
+    }
+
+    /// The passphrase of node `link_id` signed by another key than its signer's: the node key
+    /// may be the server's.
+    pub fn forge_node(&mut self, link_id: &str, by: &Forgery<'_>) -> Result<(), ForgeError> {
+        let passphrase = self
+            .secrets
+            .get(link_id)
+            .map(|secrets| secrets.passphrase.clone())
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        let signature = self.forged_signature(&passphrase, by)?;
+        let link = self
+            .drive
+            .links
+            .iter_mut()
+            .find(|link| link.link_id == link_id)
+            .ok_or_else(|| ForgeError::UnknownNode(link_id.to_owned()))?;
+        link.node_passphrase_signature = signature;
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ForgeContentKeyError {
+    #[error("the node key is not a readable OpenPGP key")]
+    NodeKey(#[source] Box<proton_rpgp::Error>),
+    #[error("cannot encrypt the session key")]
+    KeyPackets(#[source] Box<proton_rpgp::Error>),
+}
+
+/// A `ContentKeyPacket` a server can make with nothing but the file's public key (read from its
+/// armored, locked `NodeKey`): a session key of its own choosing, which it therefore knows. The
+/// packet only; its signature is the test's to choose.
+pub fn forged_content_key_packet(node_key: &str) -> Result<String, ForgeContentKeyError> {
+    let locked = proton_rpgp::LockedPrivateKey::import_single_enforce(
+        node_key.as_bytes(),
+        DataEncoding::Armored,
+    )
+    .map_err(|error| ForgeContentKeyError::NodeKey(Box::new(error)))?;
+    let session_key =
+        SessionKey::generate_for_seipdv2(SymmetricKeyAlgorithm::AES256, &DEFAULT_PROFILE);
+    let key_packets = Encryptor::new(DEFAULT_PROFILE.clone())
+        .with_encryption_key(locked.as_public_key())
+        .encrypt_session_key(&session_key)
+        .map_err(|error| ForgeContentKeyError::KeyPackets(Box::new(error)))?;
+    Ok(BASE64.encode(key_packets))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1450,12 +1559,16 @@ impl DriveBuilder {
         } else {
             &self.address_key
         };
-        let encrypted_name = encrypt_signed(
-            name.as_bytes(),
-            name_recipient,
-            name_signer,
-            Compression::Plain,
-        )
+        let encrypted_name = if damage == Damage::UnsignedName {
+            encrypt_unsigned(name.as_bytes(), name_recipient)
+        } else {
+            encrypt_signed(
+                name.as_bytes(),
+                name_recipient,
+                name_signer,
+                Compression::Plain,
+            )
+        }
         .map_err(NodeError::Name)?;
         let name_hash = parent_hash_key
             .as_deref()
@@ -1520,6 +1633,7 @@ impl DriveBuilder {
             NodeSecrets {
                 key: node_key,
                 hash_key,
+                passphrase: node_passphrase,
             },
         );
         Ok(link_id)

@@ -44,7 +44,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// The version of the schema below. Any change to the schema changes it: an older database is
 /// then refused (never migrated, never recreated in silence).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// `PRAGMA application_id` of a pdrive database ("pdrv"): a SQLite file of another application is
 /// never taken for an empty or older state.
@@ -112,6 +112,8 @@ CREATE TABLE remote_node (
     size INTEGER,
     sha1 BLOB CHECK (length(sha1) = 20),
     seen_generation INTEGER NOT NULL CHECK (seen_generation >= 0),
+    -- NULL: its signatures verify; otherwise the first problem, as shown.
+    unverified TEXT,
     CHECK (
         (kind = 'folder' AND listing IS NOT NULL
             AND (listing = 'unknown') = (listing_unknown_reason IS NOT NULL)
@@ -1541,7 +1543,8 @@ impl StateDb {
 // =============================================================================================
 
 pub use pdrive_engine::remote_decision::{
-    Generation, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence, UnixSeconds,
+    Authenticity, Generation, MirrorFile, MirrorKind, MirrorName, MirrorNode, MirrorPresence,
+    UnixSeconds,
 };
 
 fn stored_presence(presence: MirrorPresence) -> &'static str {
@@ -1586,8 +1589,8 @@ impl StateTransaction<'_> {
             .execute(
                 "INSERT OR REPLACE INTO remote_node (link_id, parent_link_id, kind, presence, name,
                      listing, listing_unknown_reason, revision_id, previous_revision_id, size,
-                     sha1, seen_generation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     sha1, seen_generation, unverified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     node.link.0,
                     node.parent.0,
@@ -1603,6 +1606,10 @@ impl StateTransaction<'_> {
                         .map(|size| stored_u64(size.0)),
                     file.and_then(|file| file.sha1).map(|sha1| sha1.0),
                     generation,
+                    match &node.authenticity {
+                        Authenticity::Verified => None,
+                        Authenticity::Unverified(problem) => Some(problem.as_str()),
+                    },
                 ],
             )
             .map(|_| ())
@@ -1686,6 +1693,7 @@ struct StoredMirror {
     size: Option<i64>,
     sha1: Option<Vec<u8>>,
     generation: i64,
+    unverified: Option<String>,
 }
 
 fn loaded_mirror(
@@ -1750,6 +1758,9 @@ fn loaded_mirror(
             u64::try_from(stored.generation)
                 .map_err(|_| InvalidMirrorRow::Generation(stored.generation))?,
         ),
+        authenticity: stored
+            .unverified
+            .map_or(Authenticity::Verified, Authenticity::Unverified),
     })
 }
 
@@ -1764,7 +1775,7 @@ impl StateDb {
             .prepare(
                 "SELECT link_id, parent_link_id, kind, presence, name, listing,
                      listing_unknown_reason, revision_id, previous_revision_id, size, sha1,
-                     seen_generation
+                     seen_generation, unverified
                  FROM remote_node ORDER BY link_id",
             )
             .map_err(LoadMirrorSharingError::Read)?;
@@ -1783,6 +1794,7 @@ impl StateDb {
                     size: row.get(9)?,
                     sha1: row.get(10)?,
                     generation: row.get(11)?,
+                    unverified: row.get(12)?,
                 })
             })
             .map_err(LoadMirrorSharingError::Read)?;

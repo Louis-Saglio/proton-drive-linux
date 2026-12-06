@@ -282,9 +282,11 @@ fn open_target(connected: &Connected) -> Opened<'_> {
                      in again"
                         .to_owned(),
                 ),
-                OpenRemoteError::MyFiles(OpenMyFilesError::NoDriveVolume) => {
-                    ConnectionEnd::Attention(error.to_string())
-                }
+                // Only the user can open Drive on the web or recover the keys after a password
+                // reset: never worked around (no volume is ever created).
+                OpenRemoteError::MyFiles(
+                    OpenMyFilesError::NoDriveVolume | OpenMyFilesError::DriveLocked,
+                ) => ConnectionEnd::Attention(error.to_string()),
                 _ => ConnectionEnd::Refused(error.to_string()),
             });
         }

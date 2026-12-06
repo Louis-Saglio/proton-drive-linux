@@ -11,7 +11,11 @@
 //!   node reads as a deleted one: bug B212 of the community client);
 //! - a listing is complete or it is an error: one failed page fails it all.
 //!
-//! Signatures are checked and reported, never blocking, like the official clients.
+//! Signatures are checked against the account's own authenticated keys only, and every node
+//! carries whether its key chain is authenticated, from the share down ([`KeyChain`]). Reads go
+//! on whatever the signatures say, and report them; a write that would encrypt to a key, or
+//! hash a name with a hash key, whose chain is not authenticated is refused before any request
+//! (`docs/DEVELOPER_GUIDE.md` § Talking to Proton).
 //!
 //! Writes. A move uses the single-node endpoint (`PUT links/{id}/move`) with the target name, so
 //! that a move and a rename are one request; `move-multiple`, the C# SDK's batch route, is not a
@@ -21,12 +25,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
 
 mod download;
 pub use download::{
-    DeclaredCheck, DownloadError, DownloadReport, DownloadSeenError, FetchPublicKeysError,
-    ListedBlocksError, RevisionPageError,
+    DeclaredCheck, DownloadError, DownloadReport, DownloadSeenError, ListedBlocksError,
+    RevisionPageError,
 };
 mod upload;
 pub use upload::{
@@ -37,7 +40,7 @@ pub use upload::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::account::{AccountKeys, AddressId, ByteCount};
+use crate::account::{AccountKeys, AddressId, AuthenticatedPublicKey, ByteCount};
 use crate::api::{
     ApiCode, ApiFailure, Method, QueryName, QueryRefused, Route, RouteRefused, SendError,
     ServerTime,
@@ -48,7 +51,7 @@ use crate::crypto::{
     LockedPrivateKey, NameHash, NameHashKey, PublicKey, RandomnessUnavailable, SessionKeyError,
     UnlockWithEncryptedPassphraseError, UnlockedPrivateKey, VerificationResult, decrypt_and_verify,
     decrypt_message, encrypt_signed, encrypt_with_detached_signature, generate_node_key, name_hash,
-    random_passphrase, session_key_of, unlock_with_encrypted_passphrase,
+    random_passphrase, session_key_of, signature_issuer, unlock_with_encrypted_passphrase,
 };
 use crate::ids::{LinkId, RevisionId, ShareId, VolumeId};
 use crate::sandbox::{
@@ -60,12 +63,6 @@ use crate::session::{AuthenticatedClient, RequestError};
 /// IDs per `POST volumes/{id}/links`: the JS SDK's batch (`nodes/apiService.ts:32`), the
 /// largest an official client sends.
 pub const MAX_LINKS_PER_BATCH: usize = 100;
-
-/// Before these dates, the web client did not sign names (2021-01-01) nor hash keys
-/// (2021-08-01); the JS SDK accepts a missing signature on nodes that old
-/// (`nodes/cryptoService.ts:347-395, 533-571`), so do we.
-const UNSIGNED_NAMES_BEFORE: i64 = 1_609_459_200;
-const UNSIGNED_HASH_KEYS_BEFORE: i64 = 1_627_776_000;
 
 /// A decrypted node name: valid, non-empty UTF-8, exactly the bytes the writer encrypted (no
 /// normalization). Whether Linux can use it (`/`, `.`, length) is the sync engine's decision.
@@ -465,6 +462,154 @@ impl Signatures {
     }
 }
 
+/// Why a signature does not vouch for what it signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureFault {
+    Missing,
+    /// Made by one of the keys given, but over other data, at an impossible time, or malformed.
+    Invalid,
+    /// By none of the account's authenticated keys. `claimed`: the e-mail the server names as
+    /// the signer, if any (none: an anonymous node).
+    UnknownSigner {
+        claimed: Option<String>,
+    },
+    /// By a key of one of the account's addresses that a password reset retired and nobody
+    /// reactivated.
+    RetiredKey,
+    /// The key that would be checked cannot be unlocked.
+    NotChecked,
+}
+
+impl fmt::Display for SignatureFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => formatter.write_str("is missing"),
+            Self::Invalid => formatter.write_str("does not verify"),
+            Self::UnknownSigner {
+                claimed: Some(claimed),
+            } => write!(
+                formatter,
+                "is by none of the account's keys (it names {claimed} as signer)"
+            ),
+            Self::UnknownSigner { claimed: None } => {
+                formatter.write_str("is by none of the account's keys (it names no signer)")
+            }
+            Self::RetiredKey => formatter.write_str(
+                "is by a key retired by a password reset and not recovered (reactivate the \
+                 previous keys in Proton's web settings)",
+            ),
+            Self::NotChecked => formatter.write_str("cannot be checked (the key does not unlock)"),
+        }
+    }
+}
+
+/// Names what is wrong with a signature `result` (`None`: valid). `signature` (detached) tells a
+/// key a password reset retired from an unknown one; `claimed` is the signer the server names.
+fn signature_fault(
+    result: VerificationResult,
+    signature: Option<&DetachedSignature>,
+    claimed: Option<&str>,
+    account: &AccountKeys,
+) -> Option<SignatureFault> {
+    match result {
+        VerificationResult::Valid => None,
+        VerificationResult::NotSigned => Some(SignatureFault::Missing),
+        VerificationResult::Invalid => Some(SignatureFault::Invalid),
+        VerificationResult::NoKey => Some(
+            if signature
+                .and_then(signature_issuer)
+                .is_some_and(|issuer| account.is_retired_key(issuer))
+            {
+                SignatureFault::RetiredKey
+            } else {
+                SignatureFault::UnknownSigner {
+                    claimed: claimed.map(str::to_owned),
+                }
+            },
+        ),
+    }
+}
+
+/// What is wrong with the signature of a file's content key, if anything: `ContentKeyPacketSignature`
+/// over the raw session key, by the file's key (whose own chain the caller checks), or by an
+/// authenticated key of the link's own signer for older clients (`nodes/cryptoService.ts:657-664`).
+fn content_key_fault(
+    content_key: &crate::crypto::SessionKey,
+    raw_file: Option<&RawFile>,
+    link_signer: Option<&str>,
+    file_key: &UnlockedPrivateKey,
+    account: &AccountKeys,
+    now: ServerTime,
+) -> Option<SignatureFault> {
+    let signature = raw_file
+        .and_then(|raw| present(raw.content_key_packet_signature.clone()))
+        .map(DetachedSignature::from_armored);
+    let mut keys: Vec<&PublicKey> = vec![file_key.public_key()];
+    keys.extend(public_keys(&own_public_keys(account, link_signer)));
+    let verification = match &signature {
+        None => VerificationResult::NotSigned,
+        Some(signature) => crate::crypto::verify_content_key(content_key, signature, &keys, now),
+    };
+    signature_fault(verification, signature.as_ref(), link_signer, account)
+}
+
+/// The signature a link of the key chain stands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainPart {
+    /// The share's `PassphraseSignature`.
+    Share,
+    /// A node's `NodePassphraseSignature`: it vouches for the node's key.
+    NodeKey,
+    /// A folder's hash key signature: names are hashed with that key, before anything is
+    /// created, renamed or moved in the folder.
+    HashKey,
+    /// A node's current name, whose session key a rename or a move reuses.
+    Name,
+}
+
+/// The first signature on the way down from the account's own keys to a node that does not
+/// vouch for the next key: why pdrive reports the node and writes nothing there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenLink {
+    /// The node it is about; `None` for the share.
+    pub node: Option<LinkId>,
+    pub part: ChainPart,
+    pub fault: SignatureFault,
+}
+
+impl fmt::Display for BrokenLink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let part = match self.part {
+            ChainPart::Share => "the passphrase signature",
+            ChainPart::NodeKey => "the key signature",
+            ChainPart::HashKey => "the hash key signature",
+            ChainPart::Name => "the name signature",
+        };
+        match &self.node {
+            None => write!(formatter, "{part} of the \"My files\" share {}", self.fault),
+            Some(node) => write!(formatter, "{part} of node {node} {}", self.fault),
+        }
+    }
+}
+
+/// Whether a key chains, signature by signature, to the account's own authenticated keys (the
+/// only keys the server cannot forge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyChain {
+    Authenticated,
+    Broken(BrokenLink),
+}
+
+impl KeyChain {
+    /// `Ok` if authenticated, otherwise the first broken link.
+    pub fn check(&self) -> Result<(), BrokenLink> {
+        match self {
+            Self::Authenticated => Ok(()),
+            Self::Broken(link) => Err(link.clone()),
+        }
+    }
+}
+
 /// A node as pdrive sees it: metadata, decrypted as far as possible, each failure explicit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteNode {
@@ -483,6 +628,8 @@ pub struct RemoteNode {
     /// Without its key, a folder cannot be listed and a file cannot be downloaded.
     pub node_key: Result<(), NodeKeyError>,
     pub signatures: Signatures,
+    /// Whether the node's key chains to the account's own keys, through its ancestors.
+    pub chain: KeyChain,
 }
 
 impl RemoteNode {
@@ -499,6 +646,9 @@ pub struct UnlockedFolder {
     link_id: LinkId,
     key: UnlockedPrivateKey,
     hash_key: Result<NameHashKey, HashKeyError>,
+    chain: KeyChain,
+    /// What is wrong with the hash key's signature, if anything.
+    hash_key_fault: Option<SignatureFault>,
 }
 
 impl UnlockedFolder {
@@ -511,6 +661,36 @@ impl UnlockedFolder {
     pub fn hash_key(&self) -> Result<&NameHashKey, &HashKeyError> {
         self.hash_key.as_ref()
     }
+
+    /// Whether pdrive may write in the folder: its key chain authenticated, so that nothing is
+    /// encrypted to a key the server made, and its hash key signed, so that the server cannot
+    /// test guessed names against the hashes. The first broken link otherwise.
+    pub fn writable(&self) -> Result<(), BrokenLink> {
+        self.chain.check()?;
+        match &self.hash_key_fault {
+            None => Ok(()),
+            Some(fault) => Err(BrokenLink {
+                node: Some(self.link_id.clone()),
+                part: ChainPart::HashKey,
+                fault: fault.clone(),
+            }),
+        }
+    }
+
+    fn as_parent(&self) -> ParentKey<'_> {
+        ParentKey {
+            key: &self.key,
+            chain: &self.chain,
+        }
+    }
+}
+
+/// The key a node is decrypted with (its parent folder's, or the share's for the root), and
+/// whether that key is authenticated.
+#[derive(Clone, Copy)]
+struct ParentKey<'a> {
+    key: &'a UnlockedPrivateKey,
+    chain: &'a KeyChain,
 }
 
 /// A file as a caller last saw it: where, and with which active revision. A download or a new
@@ -610,7 +790,6 @@ struct RawLink {
     #[serde(rename = "ParentLinkID", default)]
     parent_link_id: Option<LinkId>,
     state: i64,
-    create_time: i64,
     name: String,
     /// Absent (or empty) for the root of a share.
     #[serde(default)]
@@ -664,10 +843,14 @@ fn present(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.is_empty())
 }
 
-/// Public keys of one of the account's own addresses, its former (inactive) keys included: what
-/// they signed before a password reset still verifies. Another person's address (a collaborator
-/// writing in a shared folder) gives none: the signature is then reported as `NoKey`.
-fn own_public_keys<'a>(account: &'a AccountKeys, email: Option<&str>) -> Vec<&'a PublicKey> {
+/// The authenticated keys of one of the account's own addresses
+/// ([`crate::account::UnlockedAddress::verification_keys`]): the only keys a signature by an
+/// address is checked against. Another person's address, or none (an anonymous node), gives
+/// none: the signature then reads `NoKey`.
+fn own_public_keys<'a>(
+    account: &'a AccountKeys,
+    email: Option<&str>,
+) -> Vec<&'a AuthenticatedPublicKey> {
     let Some(email) = email else {
         return Vec::new();
     };
@@ -679,12 +862,8 @@ fn own_public_keys<'a>(account: &'a AccountKeys, email: Option<&str>) -> Vec<&'a
         .collect()
 }
 
-fn tolerate_legacy(result: VerificationResult, created: i64, cutoff: i64) -> VerificationResult {
-    if result == VerificationResult::NotSigned && created < cutoff {
-        VerificationResult::Valid
-    } else {
-        result
-    }
+fn public_keys<'a>(keys: &[&'a AuthenticatedPublicKey]) -> Vec<&'a PublicKey> {
+    keys.iter().map(|key| key.public_key()).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -696,11 +875,11 @@ pub struct DecodeNodeError(#[from] UnexpectedLink);
 /// impossible link is an error.
 fn decode_node(
     raw: RawLinkDetails,
-    parent_key: &UnlockedPrivateKey,
+    parent: ParentKey<'_>,
     account: &AccountKeys,
     now: ServerTime,
 ) -> Result<ListedNode, DecodeNodeError> {
-    let (listed, _) = decode_node_keeping_file_key(raw, parent_key, account, now)?;
+    let (listed, _) = decode_node_keeping_file_key(raw, parent, account, now)?;
     Ok(listed)
 }
 
@@ -761,10 +940,18 @@ fn classify_link(raw: &RawLinkDetails) -> Result<(NodeKind, NodeState), Classify
 pub struct UnexpectedLink(#[from] ClassifyLinkError);
 
 /// [`decode_node`], and for a file whose key unlocked, that key: what opens its content. Kept
-/// only by the download, which decodes the file afresh just before reading it.
+/// only by the download and the new revision, which decode the file afresh just before reading
+/// it.
+///
+/// Every signature by an address is checked against the authenticated keys of the account's
+/// own address it names, and only those (unlike the SDKs, which fall back to the parent's or the
+/// node's own key for an anonymous node, and tolerate unsigned names and hash keys on nodes the
+/// server dates from before 2021): an anonymous signer, another user, a planted or retired key
+/// all read `NoKey`. The node's key is authenticated if its parent's is and its passphrase
+/// signature is valid.
 fn decode_node_keeping_file_key(
     raw: RawLinkDetails,
-    parent_key: &UnlockedPrivateKey,
+    parent: ParentKey<'_>,
     account: &AccountKeys,
     now: ServerTime,
 ) -> Result<(ListedNode, Option<UnlockedPrivateKey>), UnexpectedLink> {
@@ -776,58 +963,56 @@ fn decode_node_keeping_file_key(
     };
     let signature_email = present(link.signature_email);
     let name_signature_email = present(link.name_signature_email);
-    // Verification keys as the JS SDK chooses them (`nodes/cryptoService.ts:96-117`): the
-    // signer's address keys, or for an anonymous node (no signer) the parent's key.
-    let parent_keys: Vec<&PublicKey> = if link.parent_link_id.is_some() {
-        vec![parent_key.public_key()]
-    } else {
-        Vec::new()
-    };
-    let signer_keys = own_public_keys(account, signature_email.as_deref());
-    let key_keys = if signature_email.is_some() {
-        signer_keys.clone()
-    } else {
-        parent_keys.clone()
-    };
-    let name_keys = if name_signature_email == signature_email {
-        key_keys.clone()
-    } else if name_signature_email.is_some() {
-        own_public_keys(account, name_signature_email.as_deref())
-    } else {
-        parent_keys
-    };
+    let signer_keys = public_keys(&own_public_keys(account, signature_email.as_deref()));
+    let name_keys = public_keys(&own_public_keys(account, name_signature_email.as_deref()));
     let mut signatures = Signatures::default();
 
+    let passphrase_signature =
+        present(link.node_passphrase_signature).map(DetachedSignature::from_armored);
     let unlocked = unlock_with_encrypted_passphrase(
         &LockedPrivateKey::from_armored(link.node_key),
         &ArmoredMessage::from_armored(link.node_passphrase),
-        present(link.node_passphrase_signature)
-            .map(DetachedSignature::from_armored)
-            .as_ref(),
-        &[parent_key],
-        &key_keys,
+        passphrase_signature.as_ref(),
+        &[parent.key],
+        &signer_keys,
         now,
     );
-    let node_key = match unlocked {
+    let (node_key, key_fault) = match unlocked {
         Ok((key, verification)) => {
             signatures.node_key = Some(verification);
-            Ok(key)
+            (
+                Ok(key),
+                signature_fault(
+                    verification,
+                    passphrase_signature.as_ref(),
+                    signature_email.as_deref(),
+                    account,
+                ),
+            )
         }
-        Err(error) => Err(NodeKeyError::Unlock(error)),
+        Err(error) => (
+            Err(NodeKeyError::Unlock(error)),
+            Some(SignatureFault::NotChecked),
+        ),
+    };
+    let chain = match (parent.chain, key_fault) {
+        (KeyChain::Broken(link), _) => KeyChain::Broken(link.clone()),
+        (KeyChain::Authenticated, None) => KeyChain::Authenticated,
+        (KeyChain::Authenticated, Some(fault)) => KeyChain::Broken(BrokenLink {
+            node: Some(link.link_id.clone()),
+            part: ChainPart::NodeKey,
+            fault,
+        }),
     };
 
     let name = match decrypt_and_verify(
         &ArmoredMessage::from_armored(link.name),
-        &[parent_key],
+        &[parent.key],
         &name_keys,
         now,
     ) {
         Ok((plaintext, verification)) => {
-            signatures.name = Some(tolerate_legacy(
-                verification,
-                link.create_time,
-                UNSIGNED_NAMES_BEFORE,
-            ));
+            signatures.name = Some(verification);
             NodeName::from_plaintext(plaintext.expose()).map_err(|error| match error {
                 PlaintextNameError::NotUtf8 => NameError::NotUtf8,
                 PlaintextNameError::Empty => NameError::Empty,
@@ -849,11 +1034,8 @@ fn decode_node_keeping_file_key(
         (None, _) => Ok(Attributes::default()),
         (Some(_), Err(_)) => Err(AttributesError::NodeKeyUnavailable),
         (Some(armored), Ok(key)) => {
-            // Without a declared signer (anonymous upload), the node key itself signs.
-            let verification_keys = match attributes_signer.as_deref() {
-                Some(signer) => own_public_keys(account, Some(signer)),
-                None => vec![key.public_key()],
-            };
+            let verification_keys =
+                public_keys(&own_public_keys(account, attributes_signer.as_deref()));
             match decrypt_and_verify(
                 &ArmoredMessage::from_armored(armored),
                 &[key],
@@ -876,7 +1058,9 @@ fn decode_node_keeping_file_key(
             None => Err(HashKeyError::Missing),
             Some(armored) => {
                 // Signed by the node key (recent SDKs) or by the address key (older clients, C#
-                // roots): both are accepted (docs/protocol/04-nodes-and-keys.md § Signing address).
+                // roots): both are accepted (docs/protocol/04-nodes-and-keys.md § Signing
+                // address). The node key vouches for nothing unless its own chain holds, which
+                // `UnlockedFolder::writable` checks first.
                 let mut verification_keys = vec![key.public_key()];
                 verification_keys.extend(signer_keys.iter().copied());
                 match decrypt_and_verify(
@@ -886,11 +1070,7 @@ fn decode_node_keeping_file_key(
                     now,
                 ) {
                     Ok((plaintext, verification)) => {
-                        signatures.hash_key = Some(tolerate_legacy(
-                            verification,
-                            link.create_time,
-                            UNSIGNED_HASH_KEYS_BEFORE,
-                        ));
+                        signatures.hash_key = Some(verification);
                         Ok(NameHashKey::from_plaintext(plaintext))
                     }
                     Err(error) => Err(HashKeyError::Undecryptable(error)),
@@ -898,6 +1078,9 @@ fn decode_node_keeping_file_key(
             }
         }),
     };
+    let hash_key_fault = signatures.hash_key.and_then(|verification| {
+        signature_fault(verification, None, signature_email.as_deref(), account)
+    });
 
     let (node_key_status, folder, file_key) = match (node_key, hash_key) {
         (Ok(key), Some(hash_key)) => (
@@ -906,6 +1089,8 @@ fn decode_node_keeping_file_key(
                 link_id: link.link_id.clone(),
                 key,
                 hash_key,
+                chain: chain.clone(),
+                hash_key_fault,
             }),
             None,
         ),
@@ -926,6 +1111,7 @@ fn decode_node_keeping_file_key(
                 attributes,
                 node_key: node_key_status,
                 signatures,
+                chain,
             },
             folder,
         },
@@ -966,13 +1152,22 @@ struct RawShare {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenMyFilesError {
-    // Creating a volume could re-activate a locked one (docs/protocol/04-nodes-and-keys.md §
-    // S-VOLCREATE: creating the volume): never done on our own.
+    // Creating a volume could re-activate a locked one with a new, empty root
+    // (docs/protocol/04-nodes-and-keys.md § Password reset): never done on our own. 2501 does
+    // not say which of the two cases it is.
     #[error(
-        "this Proton account has no Drive volume yet; open Proton Drive once on the web to \
-         create it"
+        "this Proton account has no active Drive volume: if Proton Drive was never opened, open \
+         it once on the web to create it; if the password was reset, Proton Drive is locked: \
+         recover your previous keys in Proton's web settings, then restore your files"
     )]
     NoDriveVolume,
+    /// No active key of the share's address decrypts the share's passphrase: what a password
+    /// reset leaves until the previous keys are reactivated.
+    #[error(
+        "Proton Drive is locked after a password reset: recover your previous keys in Proton's \
+         web settings, then restore your files"
+    )]
+    DriveLocked,
     #[error(transparent)]
     Request(RequestError),
     // Deliberately without the parser's message: it may quote values of the response.
@@ -1027,22 +1222,46 @@ pub fn open_my_files(
         .iter()
         .map(crate::account::UnlockedAddressKey::key)
         .collect();
+    let passphrase_signature =
+        present(share.passphrase_signature).map(DetachedSignature::from_armored);
     let (share_key, share_signature) = unlock_with_encrypted_passphrase(
         &LockedPrivateKey::from_armored(share.key),
         &ArmoredMessage::from_armored(share.passphrase),
-        present(share.passphrase_signature)
-            .map(DetachedSignature::from_armored)
-            .as_ref(),
+        passphrase_signature.as_ref(),
         &decryption_keys,
-        &own_public_keys(account, Some(&share.creator_email)),
+        &public_keys(&own_public_keys(account, Some(&share.creator_email))),
         now,
     )
-    .map_err(OpenMyFilesError::ShareKey)?;
+    .map_err(|error| match error {
+        UnlockWithEncryptedPassphraseError::Passphrase(_) => OpenMyFilesError::DriveLocked,
+        other => OpenMyFilesError::ShareKey(other),
+    })?;
+    let share_chain = match signature_fault(
+        share_signature,
+        passphrase_signature.as_ref(),
+        Some(&share.creator_email),
+        account,
+    ) {
+        None => KeyChain::Authenticated,
+        Some(fault) => KeyChain::Broken(BrokenLink {
+            node: None,
+            part: ChainPart::Share,
+            fault,
+        }),
+    };
     if response.link.link.parent_link_id.is_some() {
         return Err(OpenMyFilesError::RootNotAFolder);
     }
-    let root =
-        decode_node(response.link, &share_key, account, now).map_err(OpenMyFilesError::RootLink)?;
+    let root = decode_node(
+        response.link,
+        ParentKey {
+            key: &share_key,
+            chain: &share_chain,
+        },
+        account,
+        now,
+    )
+    .map_err(OpenMyFilesError::RootLink)?;
     if root.node.kind != NodeKind::Folder {
         return Err(OpenMyFilesError::RootNotAFolder);
     }
@@ -1275,7 +1494,10 @@ pub fn list_folder(
                     link_id: id.clone(),
                 });
             }
-            nodes.push(decode_node(raw, &folder.key, account, now).map_err(ListFolderError::Link)?);
+            nodes.push(
+                decode_node(raw, folder.as_parent(), account, now)
+                    .map_err(ListFolderError::Link)?,
+            );
         }
     }
     Ok(nodes)
@@ -1641,7 +1863,8 @@ pub fn read_nodes<'k>(
             let (kind, state) = classify_link(&raw).map_err(ReadNodesError::State)?;
             let read = match raw.link.parent_link_id.as_ref().and_then(parent_folder) {
                 Some(folder) => NodeRead::Decoded(Box::new(
-                    decode_node(raw, &folder.key, account, now).map_err(ReadNodesError::Link)?,
+                    decode_node(raw, folder.as_parent(), account, now)
+                        .map_err(ReadNodesError::Link)?,
                 )),
                 None => NodeRead::Locked(LockedNode {
                     parent: raw.link.parent_link_id,
@@ -1788,6 +2011,36 @@ fn is_as_expected(expected: &RemoteNode, raw: &RawLinkDetails, expectation: Expe
     }
 }
 
+/// Whether the current name of a node, as just read, is one an own key signed: a rename or a
+/// move encrypts the new name under the session key of this one, which a name the server made
+/// would let it read.
+fn authenticated_name(
+    current: &RawLinkDetails,
+    parent: &UnlockedFolder,
+    account: &AccountKeys,
+    now: ServerTime,
+) -> Result<(), BrokenLink> {
+    let claimed = present(current.link.name_signature_email.clone());
+    let keys = public_keys(&own_public_keys(account, claimed.as_deref()));
+    let fault = match decrypt_and_verify(
+        &ArmoredMessage::from_armored(current.link.name.clone()),
+        &[&parent.key],
+        &keys,
+        now,
+    ) {
+        Ok((_, verification)) => signature_fault(verification, None, claimed.as_deref(), account),
+        Err(_) => Some(SignatureFault::Invalid),
+    };
+    match fault {
+        None => Ok(()),
+        Some(fault) => Err(BrokenLink {
+            node: Some(current.link.link_id.clone()),
+            part: ChainPart::Name,
+            fault,
+        }),
+    }
+}
+
 /// The address key that signs what pdrive writes in "My files", and its e-mail.
 struct ShareSigner<'a> {
     email: &'a str,
@@ -1811,10 +2064,6 @@ fn api_failure(error: &RequestError) -> Option<&ApiFailure> {
         RequestError::Send(SendError::Api { failure, .. }) => Some(failure),
         _ => None,
     }
-}
-
-fn unix_seconds_i64(now: ServerTime) -> i64 {
-    i64::try_from(now.unix_seconds()).unwrap_or(i64::MAX)
 }
 
 #[derive(Deserialize)]
@@ -1880,6 +2129,8 @@ fn read_back(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CreateFolderInError {
+    #[error("nothing is created in a folder whose key chain is not authenticated: {0}")]
+    Unauthenticated(BrokenLink),
     #[error("nothing can be created in this folder: {0}")]
     ParentHashKey(HashKeyError),
     #[error("Proton's clock is unknown (no readable Date header): keys cannot be dated")]
@@ -1932,6 +2183,9 @@ fn create_folder_in(
     parent: &UnlockedFolder,
     name: &NewName,
 ) -> Result<ListedNode, CreateFolderInError> {
+    parent
+        .writable()
+        .map_err(CreateFolderInError::Unauthenticated)?;
     let parent_hash_key = parent
         .hash_key
         .as_ref()
@@ -2017,7 +2271,6 @@ fn create_folder_in(
             kind: 1,
             parent_link_id: Some(parent.link_id.clone()),
             state: 1,
-            create_time: unix_seconds_i64(now),
             name: encrypted_name.armored().to_owned(),
             name_hash: Some(hash.as_str().to_owned()),
             node_key: node_key.locked.armored().to_owned(),
@@ -2033,7 +2286,7 @@ fn create_folder_in(
         file: None,
     };
     read_back(
-        decode_node(sent, &parent.key, account, now),
+        decode_node(sent, parent.as_parent(), account, now),
         ReadBack::Folder,
     )
     .map_err(|cause| CreateFolderInError::CreatedButUnreadable { link_id, cause })
@@ -2153,9 +2406,6 @@ pub struct DriveClient<'a> {
     account: &'a AccountKeys,
     my_files: &'a MyFiles,
     sandbox: Sandbox,
-    /// Public keys of other Proton users (`core/v4/keys/all`), by e-mail as written in the
-    /// signature fields: the signers of files in shared folders, fetched once.
-    other_users_keys: Mutex<HashMap<String, Vec<PublicKey>>>,
 }
 
 impl<'a> DriveClient<'a> {
@@ -2171,7 +2421,6 @@ impl<'a> DriveClient<'a> {
             account,
             my_files,
             sandbox,
-            other_users_keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2200,6 +2449,9 @@ impl DriveClient<'_> {
     ) -> Result<ListedNode, CreateFolderError> {
         precheck_destination(&self.sandbox, &self.my_files.root.link_id, &parent.link_id)
             .map_err(CreateFolderError::Sandbox)?;
+        parent.writable().map_err(|link| {
+            CreateFolderError::Create(CreateFolderInError::Unauthenticated(link))
+        })?;
         check_sandbox(
             self.client,
             self.my_files,
@@ -2222,6 +2474,8 @@ impl DriveClient<'_> {
 pub enum RenameError {
     #[error(transparent)]
     Sandbox(PrecheckNodeRefusal),
+    #[error("nothing is renamed in a folder whose key chain is not authenticated: {0}")]
+    Unauthenticated(BrokenLink),
     #[error(transparent)]
     Ancestry(CheckSandboxError),
     #[error("the folder given is not the one the node was listed in")]
@@ -2286,6 +2540,7 @@ impl DriveClient<'_> {
         if node.parent.as_ref() != Some(&parent.link_id) {
             return Err(RenameError::WrongParent);
         }
+        parent.writable().map_err(RenameError::Unauthenticated)?;
         let parent_hash_key = parent
             .hash_key
             .as_ref()
@@ -2315,6 +2570,8 @@ impl DriveClient<'_> {
             .server_time()
             .ok_or(RenameError::NoServerTime)?;
         let signer = share_signer(self.account, self.my_files).ok_or(RenameError::NoSigningKey)?;
+        authenticated_name(current, parent, self.account, now)
+            .map_err(RenameError::Unauthenticated)?;
         let session_key = session_key_of(
             &ArmoredMessage::from_armored(current.link.name.clone()),
             &[&parent.key],
@@ -2363,7 +2620,7 @@ impl DriveClient<'_> {
         renamed.link.name_hash = Some(hash.as_str().to_owned());
         renamed.link.name_signature_email = Some(signer.email.to_owned());
         read_back(
-            decode_node(renamed, &parent.key, self.account, now),
+            decode_node(renamed, parent.as_parent(), self.account, now),
             ReadBack::Name,
         )
         .map_err(|cause| RenameError::RenamedButUnreadable {
@@ -2377,6 +2634,11 @@ impl DriveClient<'_> {
 pub enum MoveNodeError {
     #[error(transparent)]
     Sandbox(PrecheckNodeRefusal),
+    #[error(
+        "nothing is moved into a folder whose key chain is not authenticated, nor moved if its \
+         own is not: {0}"
+    )]
+    Unauthenticated(BrokenLink),
     #[error(transparent)]
     DestinationSandbox(PrecheckDestinationRefusal),
     #[error(transparent)]
@@ -2454,6 +2716,12 @@ impl DriveClient<'_> {
         if new_parent.link_id == node.link_id {
             return Err(MoveNodeError::IntoItself);
         }
+        // The move re-encrypts the node's passphrase to the destination's key: both ends must
+        // be the account's.
+        new_parent
+            .writable()
+            .map_err(MoveNodeError::Unauthenticated)?;
+        node.chain.check().map_err(MoveNodeError::Unauthenticated)?;
         let new_parent_hash_key = new_parent
             .hash_key
             .as_ref()
@@ -2487,6 +2755,8 @@ impl DriveClient<'_> {
             .ok_or(MoveNodeError::NoServerTime)?;
         let signer =
             share_signer(self.account, self.my_files).ok_or(MoveNodeError::NoSigningKey)?;
+        authenticated_name(current, parent, self.account, now)
+            .map_err(MoveNodeError::Unauthenticated)?;
         let name_session_key = session_key_of(
             &ArmoredMessage::from_armored(current.link.name.clone()),
             &[&parent.key],
@@ -2507,7 +2777,7 @@ impl DriveClient<'_> {
         )
         .map_err(MoveNodeError::Name)?;
         let hash = name_hash(new_parent_hash_key, name.as_str());
-        let (encrypted_passphrase, passphrase_signature) = encrypt_with_detached_signature(
+        let (encrypted_passphrase, _) = encrypt_with_detached_signature(
             passphrase.expose(),
             new_parent.key.public_key(),
             Some(&passphrase_session_key),
@@ -2515,11 +2785,10 @@ impl DriveClient<'_> {
             now,
         )
         .map_err(MoveNodeError::Passphrase)?;
-        // The server keeps the passphrase signature: still valid, the passphrase is the same.
-        // Only a node written anonymously (through a public link) has none, and then must get
-        // one with its signer (`nodesManagement.ts:160-170`).
-        let anonymous = present(current.link.signature_email.clone()).is_none();
-        let mut body = serde_json::json!({
+        // The server keeps the passphrase signature: still valid, the passphrase is the same. A
+        // node written anonymously, which would need a new one (`nodesManagement.ts:160-170`),
+        // never gets here: its chain is not authenticated.
+        let body = serde_json::json!({
             "ParentLinkID": new_parent.link_id.as_str(),
             "NodePassphrase": encrypted_passphrase.armored(),
             "Name": encrypted_name.armored(),
@@ -2528,13 +2797,6 @@ impl DriveClient<'_> {
             "OriginalHash": original_hash,
             "ContentHash": null,
         });
-        if anonymous && let Some(fields) = body.as_object_mut() {
-            fields.insert(
-                "NodePassphraseSignature".to_owned(),
-                passphrase_signature.armored().into(),
-            );
-            fields.insert("SignatureEmail".to_owned(), signer.email.into());
-        }
         let route = Route::new(
             Method::Put,
             &format!(
@@ -2565,12 +2827,8 @@ impl DriveClient<'_> {
             .armored()
             .clone_into(&mut moved.link.node_passphrase);
         moved.link.name_signature_email = Some(signer.email.to_owned());
-        if anonymous {
-            moved.link.node_passphrase_signature = Some(passphrase_signature.armored().to_owned());
-            moved.link.signature_email = Some(signer.email.to_owned());
-        }
         read_back(
-            decode_node(moved, &new_parent.key, self.account, now),
+            decode_node(moved, new_parent.as_parent(), self.account, now),
             ReadBack::NameAndKey,
         )
         .map_err(|cause| MoveNodeError::MovedButUnreadable {
@@ -3076,33 +3334,5 @@ mod tests {
             Some((SignedPart::Name, VerificationResult::Invalid))
         );
         assert_eq!(Signatures::default().first_problem(), None);
-    }
-
-    #[test]
-    fn old_unsigned_names_are_tolerated_like_the_js_sdk() {
-        assert_eq!(
-            tolerate_legacy(
-                VerificationResult::NotSigned,
-                1_500_000_000,
-                UNSIGNED_NAMES_BEFORE
-            ),
-            VerificationResult::Valid
-        );
-        assert_eq!(
-            tolerate_legacy(
-                VerificationResult::NotSigned,
-                1_700_000_000,
-                UNSIGNED_NAMES_BEFORE
-            ),
-            VerificationResult::NotSigned
-        );
-        assert_eq!(
-            tolerate_legacy(
-                VerificationResult::Invalid,
-                1_500_000_000,
-                UNSIGNED_NAMES_BEFORE
-            ),
-            VerificationResult::Invalid
-        );
     }
 }

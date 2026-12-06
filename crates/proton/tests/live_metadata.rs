@@ -36,8 +36,9 @@ use pdrive_proton::account::{
 };
 use pdrive_proton::api::{ApiBase, ApiClient, Method, NetworkPolicy, Route};
 use pdrive_proton::drive::{
-    BatchOutcome, DriveClient, ListFolderError, ListedNode, MyFiles, NewName, NodeKind, NodeState,
-    OpenMyFilesError, RemoteNode, UnlockedFolder, create_test_folder, list_folder, open_my_files,
+    BatchOutcome, DriveClient, KeyChain, ListFolderError, ListedNode, MyFiles, NewName, NodeKind,
+    NodeState, OpenMyFilesError, RemoteNode, UnlockedFolder, create_test_folder, list_folder,
+    open_my_files,
 };
 use pdrive_proton::ids::LinkId;
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
@@ -182,6 +183,10 @@ fn assert_signed(step: &str, node: &RemoteNode) {
         node.signatures.first_problem(),
         None,
         "STOP ({step}): a signature of ours does not verify"
+    );
+    assert!(
+        node.chain == KeyChain::Authenticated,
+        "STOP ({step}): a node of ours is not authenticated"
     );
 }
 

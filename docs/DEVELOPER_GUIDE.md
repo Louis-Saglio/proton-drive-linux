@@ -410,8 +410,41 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
   servers; memory stays at about 20 MiB of heap per transfer whatever the file size.
 - **The server's clock** dates keys and signatures: a client a few seconds ahead sees its uploads
   rejected.
-- **Node signatures are checked and reported, never blocking**, like the official clients —
-  except the manifest of a download, which must be valid before any block is written.
+- **An authenticated key chain: reads report, writes and downloads fail closed.** The server
+  holds every key pdrive decrypts with; it could plant its own share key, node key, hash key or
+  content key and read what pdrive then encrypts under it. The official clients check node
+  signatures and only report them, because a person sees the warning; an unattended daemon has
+  no one to judge one, so pdrive refuses instead. The rules (`crates/proton/src/drive.rs`,
+  `account.rs`):
+  - **Verification keys** are the authenticated keys of the account's own addresses only: an
+    address key whose token is signed by an unlocked user key (or a legacy key unlocked by the key
+    passphrase), active, and not flagged compromised (`Flags` bit 1). An inactive key, or one
+    that does not unlock, is the server's word alone and verifies nothing; the fingerprint of an
+    inactive one is kept only to name the problem ("a key retired by a password reset and not
+    recovered"). Only `account.rs` can build such a key (`AuthenticatedPublicKey`), so nothing
+    else can be handed to a verification by mistake. No date tolerance either: `CreateTime` is
+    the server's to set.
+  - **A node is authenticated** if its parent is, and its `NodePassphraseSignature` is valid
+    under such a key of the address it names; the root's parent is the share, whose
+    `PassphraseSignature` must be valid the same way. A folder's hash key signature must also be
+    valid before a name is hashed with it. `RemoteNode::chain` carries the result: authenticated,
+    or the first broken link (which node, which part, which fault).
+  - **Writes** — uploading a file, a new revision, creating a folder, renaming, moving into a
+    folder, moving a node — are refused before any request under a broken chain, with an error
+    naming the broken link. A rename or a move also needs the current name signed by the account:
+    the new name reuses its session key. A new revision needs the file's
+    `ContentKeyPacketSignature` valid under the file's key: a content key packet needs nothing
+    but a public key to be made. Trash and restore encrypt nothing and stay allowed.
+  - **Downloads** need the file's chain, its `ContentKeyPacketSignature` and its manifest
+    signature, all by the account's own keys, before any block is fetched: another user's keys
+    (from `keys/all`, the server's word too) and a revision without a signer are refused, by
+    `pdrive get` as by the daemon, which never replaces a local file with such content.
+  - **Reads** never stop: a node that fails a check is listed, synced as read, and reported
+    (`pdrive status`, `ls --long`).
+  - **A password reset** retires every key: Drive stays locked until the user recovers the
+    previous keys and restores the files on the web. pdrive names each stage and stops; it never
+    creates or reactivates a volume (`POST drive/volumes` is not a route, a test keeps it so).
+    Reactivated keys come back active and verify like any other.
 - **The session** (`crates/proton/src/session.rs`): one process owns it (an exclusive lock), the
   daemon in normal use; refresh tokens are single-use, so a new pair is saved before it is used.
   The key passphrase is stored rather than the unlocked keys: it unlocks all of them, survives the
@@ -455,8 +488,11 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
 - Remote nodes deeper than 64 folders under the synced root stay "being checked".
 - Nested exclusions stay as they are; an excluded folder whose ancestor is missing from the mirror
   without proof is treated as an orphan (frozen), and its local place is not reserved meanwhile.
-- Node signatures by collaborators in shared folders are `NoKey` (reported, not blocking): their
-  public keys are fetched only to verify a download's manifest.
+- **Content not signed by the account's current keys is read-only**: unsigned legacy nodes, and
+  content signed by a key a password reset retired and that was not recovered, are listed and
+  reported, but nothing is written under them and their files are not downloaded. Content signed
+  by collaborators (another user's keys) is refused the same way; pdrive does not sync shared
+  folders.
 - Not seen on the real server yet: a human verification (9001) at sign-in and a two-password
   account; the fake server follows the official code.
 

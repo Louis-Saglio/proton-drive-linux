@@ -21,11 +21,11 @@ use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     BatchOutcome, ChangeTrashStateError, CheckSandboxError, CreateFolderError, CreateFolderInError,
     CreateTestFolderError, DeclaredCheck, DisplayPath, DownloadError, DownloadSeenError,
-    DriveClient, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime, MoveNodeError,
-    MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError, RemoteNode,
-    RenameError, ResolvePathError, Resolved, RevisionPageError, SignedPart, TrashError,
-    UploadError, UploadRevisionError, UploadRevisionSeenError, create_test_folder, list_folder,
-    open_my_files, resolve_path,
+    DriveClient, KeyChain, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime,
+    MoveNodeError, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError,
+    RemoteNode, RenameError, ResolvePathError, Resolved, RevisionPageError, SignatureFault,
+    SignedPart, TrashError, UploadError, UploadRevisionError, UploadRevisionSeenError,
+    create_test_folder, list_folder, open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{
@@ -1468,18 +1468,6 @@ fn get(
                 )
                 .map_err(RunError::Output)?;
             }
-            if report.content_key_signature != VerificationResult::Valid {
-                let state = match report.content_key_signature {
-                    VerificationResult::Valid | VerificationResult::Invalid => "invalid",
-                    VerificationResult::NotSigned => "missing",
-                    VerificationResult::NoKey => "by an unknown key",
-                };
-                writeln!(
-                    stderr,
-                    "Warning: the signature of the file's content key is {state}"
-                )
-                .map_err(RunError::Output)?;
-            }
             Ok(Exit::Success)
         },
     )
@@ -2005,7 +1993,11 @@ fn root_problem(problem: RootProblem, settings: &Settings) -> String {
         | RootProblem::RemoteVolumeChanged
         | RootProblem::RemoteRootOutsideMyFiles
         | RootProblem::RemoteRootMissing => {
-            format!("was {remote} moved or renamed in Proton Drive?")
+            format!(
+                "was {remote} moved or renamed in Proton Drive? After a password reset, Proton \
+                 Drive starts again from a new, empty root: recover your previous keys in \
+                 Proton's web settings and restore your files, then run `pdrive reset`"
+            )
         }
         RootProblem::RemoteRootTrashed => format!("restore {remote} from Proton Drive's trash"),
     };
@@ -2473,6 +2465,14 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
         if let Err(error) = &node.node_key {
             listing.warnings.push(format!("{}: {error}", shown()));
         }
+        if let KeyChain::Broken(link) = &node.chain
+            && link.node.as_ref() == Some(&node.link_id)
+        {
+            listing.warnings.push(format!(
+                "{}: not authenticated, pdrive writes nothing in or under it: {link}",
+                shown()
+            ));
+        }
         if let Err(error) = &node.attributes {
             listing.warnings.push(format!(
                 "{}: its attributes are unreadable: {error}",
@@ -2505,9 +2505,20 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
             .revision
             .as_ref()
             .map_or_else(|| "-".to_owned(), |revision| revision.as_str().to_owned());
-        let signature = match node.signatures.first_problem() {
-            None => "valid".to_owned(),
-            Some((part, result)) => {
+        let signature = match (&node.chain, node.signatures.first_problem()) {
+            (KeyChain::Broken(link), _) if link.node.as_ref() == Some(&node.link_id) => {
+                let fault = match link.fault {
+                    SignatureFault::Missing => "not signed",
+                    SignatureFault::Invalid => "invalid",
+                    SignatureFault::UnknownSigner { .. } => "unknown signer",
+                    SignatureFault::RetiredKey => "retired key",
+                    SignatureFault::NotChecked => "unchecked",
+                };
+                format!("key {fault}")
+            }
+            (KeyChain::Broken(_), _) => "chain broken above".to_owned(),
+            (KeyChain::Authenticated, None) => "valid".to_owned(),
+            (KeyChain::Authenticated, Some((part, result))) => {
                 let part = match part {
                     SignedPart::NodeKey => "key",
                     SignedPart::Name => "name",
@@ -2867,6 +2878,7 @@ mod tests {
                 hash_key: None,
                 attributes: None,
             },
+            chain: KeyChain::Authenticated,
         }
     }
 

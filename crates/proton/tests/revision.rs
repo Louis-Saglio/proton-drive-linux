@@ -14,15 +14,15 @@ use std::time::Duration;
 use common::{CLIENT_UID, alice_with_drive_and_key, fast_policy, memory_client};
 use fake_proton::{
     ContentFormat, ContentOptions, DriveBuilder, FakeDraft, FakeDrive, FakeProton, FakeRevision,
-    Fault, KeyMaterial, RecordedRequest, SignatureCheck, inspect_file, realistic_id,
+    Fault, KeyMaterial, RecordedRequest, SignatureCheck, forged_content_key_packet, inspect_file,
+    realistic_id,
 };
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::api::NetworkPolicy;
-use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
     DriveClient, ListedNode, ModificationTime, MyFiles, NewName, RemoteNode, RevisionState,
-    Sha1Digest, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadBlockError, UploadError,
+    Sha1Digest, SignatureFault, UPLOAD_BLOCK_SIZE, UnlockedFolder, UploadBlockError, UploadError,
     UploadRevisionError, UploadRevisionSeenError, UploadedRevision, list_folder, open_my_files,
 };
 use pdrive_proton::ids::{LinkId, RevisionId};
@@ -219,7 +219,6 @@ impl Opened {
             .unwrap();
         assert_eq!(report.declared_size, DeclaredCheck::Matched);
         assert_eq!(report.declared_sha1, DeclaredCheck::Matched);
-        assert_eq!(report.content_key_signature, VerificationResult::Valid);
         written
     }
 
@@ -300,6 +299,88 @@ fn a_new_revision_replaces_the_content_and_reads_back_identical() {
     assert_eq!(body["CurrentRevisionID"], history[0].as_str());
     assert_eq!(body["ClientUID"], CLIENT_UID);
     assert_eq!(opened.count(is_revision_deletion), 0);
+}
+
+/// Issue #1: a new revision reuses the file's session key, which the server could have chosen —
+/// a `ContentKeyPacket` needs nothing but the file's public key — and then read everything
+/// uploaded with it. Only a packet whose signature verifies under the file's own key is used;
+/// otherwise nothing is sent, not even a draft. Each case: the server's packet with the
+/// former signature kept, the server's packet unsigned, the file's packet signed for another
+/// file.
+#[test]
+fn a_content_key_the_file_never_signed_gets_no_revision() {
+    let mut files = Vec::new();
+    let opened = open_with(
+        |builder| {
+            let root = builder.root();
+            for name in ["kept", "unsigned", "borrowed", "other"] {
+                files.push(
+                    builder
+                        .file_with_content(&root, name, FIRST, &ContentOptions::current())
+                        .unwrap(),
+                );
+            }
+        },
+        fast_policy(),
+    );
+    let other_signature = opened
+        .file_on_server(&files[3])
+        .content_key_packet_signature;
+    let (kept, unsigned, borrowed) = (files[0].clone(), files[1].clone(), files[2].clone());
+    opened
+        .fake
+        .change_drive(|drive| {
+            for link in &mut drive.links {
+                let forged = forged_content_key_packet(&link.node_key).unwrap();
+                let Some(file) = link.file.as_mut() else {
+                    continue;
+                };
+                if link.link_id == kept {
+                    file.content_key_packet = forged;
+                } else if link.link_id == unsigned {
+                    file.content_key_packet = forged;
+                    file.content_key_packet_signature = String::new();
+                } else if link.link_id == borrowed {
+                    file.content_key_packet_signature
+                        .clone_from(&other_signature);
+                }
+            }
+        })
+        .unwrap();
+    let writes_before = opened
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
+        .count();
+
+    for (link_id, expected) in [
+        (&kept, SignatureFault::Invalid),
+        (&unsigned, SignatureFault::Missing),
+        (
+            &borrowed,
+            SignatureFault::UnknownSigner {
+                claimed: Some("alice@proton.test".to_owned()),
+            },
+        ),
+    ] {
+        let node = opened.node(link_id);
+        match opened.upload_revision(&node, b"secret") {
+            Err(UploadRevisionError::Seen(UploadRevisionSeenError::ContentKeySignature(fault))) => {
+                assert_eq!(fault, expected, "{link_id}");
+            }
+            other => panic!("{link_id}: {other:?}"),
+        }
+    }
+    let writes_after = opened
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
+        .count();
+    assert_eq!(writes_after, writes_before);
+    assert_eq!(opened.count(is_new_revision), 0);
+    assert_eq!(opened.count(is_storage_upload), 0);
 }
 
 /// The community client's bug B249: an upload planned on a stale view became the current

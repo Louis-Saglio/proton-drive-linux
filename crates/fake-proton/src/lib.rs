@@ -33,9 +33,10 @@ pub use drive::{
     DriveBuilder, EncryptSignedError, EncryptWithDetachedSignatureError, FakeBlock, FakeDraft,
     FakeDrive, FakeFile, FakeFolder, FakeLink, FakeRevision, FakeShare, FakeThumbnail, FileError,
     FileNodeError, FileOfZerosError, FileSpec, FileWithContentError, FileWithoutAttributesError,
-    FolderError, InspectFileError, InspectNodeError, InspectedFile, InspectedNode, NameHashError,
-    NewDriveBuilderError, NodeError, RequestedBlock, RevisionSigner, SessionKeyError,
-    SignatureCheck, inspect_file, inspect_node, realistic_id,
+    FolderError, ForgeContentKeyError, ForgeError, Forgery, InspectFileError, InspectNodeError,
+    InspectedFile, InspectedNode, NameHashError, NewDriveBuilderError, NodeError, RequestedBlock,
+    RevisionSigner, SessionKeyError, SignatureCheck, forged_content_key_packet, inspect_file,
+    inspect_node, realistic_id,
 };
 mod upload;
 pub use upload::packet_version;
@@ -44,9 +45,9 @@ mod keys;
 mod writes;
 pub use events::{DEFAULT_EVENTS_PAGE_SIZE, FakeEvent};
 pub use keys::{
-    AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeOtherUser,
-    FakeUserKey, GenerateKeyError, InactiveAddressKeyError, KeyMaterial, LegacyAddressKeyError,
-    LockError, OtherUserError, UserKeyError, address_key, inactive_address_key, legacy_address_key,
+    AddressKeyError, AddressKeyWithMaterialError, FakeAddress, FakeAddressKey, FakeUserKey,
+    GenerateKeyError, InactiveAddressKeyError, KeyMaterial, LegacyAddressKeyError, LockError,
+    OtherUserError, UserKeyError, address_key, inactive_address_key, legacy_address_key,
     other_user, user_key,
 };
 
@@ -62,10 +63,9 @@ pub struct FakeUser {
     /// In the order `core/v4/addresses` lists them, which need not follow `order`: sorting is
     /// the client's job (go-proton-api `address.go:23-25`).
     pub addresses: Vec<FakeAddress>,
-    /// `None`: the account never opened Drive (`my-files` answers 2501).
+    /// `None`: the account never opened Drive, or its volume is locked after a password reset
+    /// (`my-files` answers 2501).
     pub drive: Option<FakeDrive>,
-    /// Other Proton users whose public keys `core/v4/keys/all` gives.
-    pub other_users: Vec<FakeOtherUser>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +117,6 @@ impl FakeUser {
                 keys: vec![address_key],
             }],
             drive: None,
-            other_users: Vec::new(),
         };
         Ok((user, address_material))
     }
@@ -1088,15 +1087,6 @@ fn route(state: &mut State, request: &RecordedRequest) -> Reply {
             Ok(()) => addresses(state),
             Err(reply) => reply,
         },
-        ("GET", path) if path.split('?').next() == Some("core/v4/keys/all") => {
-            match authenticate(state, request) {
-                Ok(()) => download::public_keys(
-                    &state.user.other_users,
-                    path.split_once('?').map_or("", |(_, query)| query),
-                ),
-                Err(reply) => reply,
-            }
-        }
         // [S] The storage is reached with the session's headers, as the Go clients do; the
         // token, not the session, is what opens the block.
         ("GET", download::STORAGE_PATH) => {
@@ -1658,7 +1648,7 @@ fn addresses(state: &State) -> Reply {
                     "Signature": key.signature,
                     "Primary": i64::from(key.primary),
                     "Active": i64::from(key.active),
-                    "Flags": 3,
+                    "Flags": key.flags,
                 })).collect::<Vec<_>>(),
             })
         })

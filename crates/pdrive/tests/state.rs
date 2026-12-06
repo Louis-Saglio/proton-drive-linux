@@ -11,10 +11,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use pdrive::state::{
-    AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, ConflictCopyIntent, DATABASE_FILE,
-    EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName, MirrorNode,
-    MirrorPresence, OpenStateError, RecordAuditError, RecordedLocal, RetrySubject, SCHEMA_VERSION,
-    Settings, StateDb, UnixSeconds, VacantSide, VolumeState, remote_observation,
+    AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, Authenticity, ConflictCopyIntent,
+    DATABASE_FILE, EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName,
+    MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, RecordedLocal, RetrySubject,
+    SCHEMA_VERSION, Settings, StateDb, UnixSeconds, VacantSide, VolumeState, remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
@@ -95,6 +95,7 @@ fn mirror() -> Vec<MirrorNode> {
         kind,
         presence,
         seen_generation: Generation(7),
+        authenticity: Authenticity::Verified,
     };
     vec![
         node(

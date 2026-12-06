@@ -916,3 +916,174 @@ fn events_elsewhere_on_the_volume_change_nothing() {
     assert_eq!(world.synced(), "Up to date\n");
     assert_eq!(world.local_tree(), tree(&[("a.txt", Some(b"a"))]));
 }
+
+/// Requests sent since the first `since` that change something on the account.
+fn writes_since(world: &World, since: usize) -> Vec<(String, String)> {
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .skip(since)
+        .filter(|request| request.method != "GET" && !request.path.ends_with("/links"))
+        .map(|request| (request.method, request.path))
+        .collect()
+}
+
+/// Issue #3: content none of the account's keys signed (here, revisions without a signer, the
+/// server's to make) is never downloaded: neither a new file, nor a new version over a synced
+/// one. Each is named, and stays so at the next run.
+#[test]
+fn content_the_account_never_signed_is_not_downloaded_nor_replaces_a_local_file() {
+    let world = World::new();
+    world.put("kept.txt", b"first", false);
+    world.init();
+    world.synced();
+    world.put("kept.txt", b"second", true);
+    world.put("new.txt", b"planted", false);
+    world
+        .fake
+        .change_drive(|drive| {
+            for link in &mut drive.links {
+                if let Some(revision) = link
+                    .file
+                    .as_mut()
+                    .and_then(|file| file.active_revision.as_mut())
+                {
+                    revision.signature_email = None;
+                }
+            }
+        })
+        .unwrap();
+    let since = world.fake.requests().len();
+
+    for _ in 0..2 {
+        let output = world.sync();
+
+        assert!(!output.status.success());
+        let stderr = text(&output.stderr);
+        for name in ["kept.txt", "new.txt"] {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains(name)
+                        && line.contains("is by none of the account's keys")),
+                "{stderr}"
+            );
+        }
+    }
+    assert_eq!(world.local_tree(), tree(&[("kept.txt", Some(b"first"))]));
+    assert_eq!(writes_since(&world, since), []);
+}
+
+/// Issue #2 before a first sync: a share key the server made (its passphrase not signed by the
+/// account) reads, but nothing local is sent under it: no folder, no file, no block.
+#[test]
+fn nothing_is_uploaded_under_a_share_the_account_never_signed() {
+    let world = World::new();
+    world
+        .fake
+        .change_drive(|drive| drive.share.passphrase_signature = String::new())
+        .unwrap();
+    world.write("secret.txt", b"not for the server");
+    world.write("folder/inside.txt", b"nor this");
+    world.init();
+    let since = world.fake.requests().len();
+
+    let output = world.sync();
+
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the passphrase signature of the \"My files\" share is missing"),
+        "{stderr}"
+    );
+    assert_eq!(writes_since(&world, since), []);
+    assert_eq!(
+        world.local_tree(),
+        tree(&[
+            ("folder", None),
+            ("folder/inside.txt", Some(b"nor this")),
+            ("secret.txt", Some(b"not for the server")),
+        ])
+    );
+}
+
+/// Issue #2 below the root, as `pdrive status` and the run report it: a folder whose key the
+/// account never signed is synced as read and named, and nothing local goes into it.
+#[test]
+fn a_folder_with_a_forged_key_is_named_and_gets_nothing_uploaded() {
+    let world = World::new();
+    let before: Vec<String> = world
+        .fake
+        .drive()
+        .unwrap()
+        .links
+        .into_iter()
+        .map(|link| link.link_id)
+        .collect();
+    world.remote_mkdir("docs");
+    world
+        .fake
+        .change_drive(|drive| {
+            for link in &mut drive.links {
+                if !before.contains(&link.link_id) {
+                    link.node_passphrase_signature = String::new();
+                }
+            }
+        })
+        .unwrap();
+    world.init();
+    world.write("docs/secret.txt", b"not for the server");
+    let since = world.fake.requests().len();
+
+    let output = world.sync();
+
+    assert!(!output.status.success());
+    let shown = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(
+        shown.lines().any(|line| line.contains(
+            "docs: not verified in Proton Drive (the key \
+             signature of node "
+        ) && line
+            .ends_with("is missing: pdrive writes nothing in or under it)")),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("docs/secret.txt") && line.contains("is missing")),
+        "{shown}"
+    );
+    assert_eq!(writes_since(&world, since), []);
+}
+
+/// Password reset, stage 2: Drive starts again from a new, empty root, and the synced folder is
+/// not found any more. The root guard stops with nothing done, and says what a reset needs.
+#[test]
+fn a_synced_folder_gone_with_a_password_reset_stops_the_sync_and_names_the_reset() {
+    let world = World::new();
+    world.write("kept.txt", b"local");
+    world.init();
+    world.synced();
+    world
+        .fake
+        .change_drive(|drive| {
+            // The locked volume, reactivated by the web client: a new share and an empty root.
+            drive.volume_id = fake_proton::realistic_id("fake-volume-2");
+            drive.share.share_id = fake_proton::realistic_id("fake-share-2");
+            // The test folder stays, for the sandbox of the imported session to be found.
+            let kept = [drive.root_link_id.clone(), drive.links[1].link_id.clone()];
+            drive.links.retain(|link| kept.contains(&link.link_id));
+        })
+        .unwrap();
+    let since = world.fake.requests().len();
+
+    let output = world.sync();
+
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("nothing was done"), "{stderr}");
+    assert!(stderr.contains("After a password reset"), "{stderr}");
+    assert_eq!(writes_since(&world, since), []);
+    assert_eq!(world.local_tree(), tree(&[("kept.txt", Some(b"local"))]));
+}

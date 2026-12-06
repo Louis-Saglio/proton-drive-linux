@@ -341,15 +341,7 @@ pub enum QueryName {
     PageSize,
     /// Pagination of a revision's blocks: index of the first block of the page, from 1.
     FromBlockIndex,
-    /// `core/v4/keys/all`: whose public keys.
-    Email,
-    /// `core/v4/keys/all`: only Proton addresses, never keys published by others (always `1`,
-    /// like the SDK, `accountApi.ts:248-267`).
-    InternalOnly,
 }
-
-/// Longest e-mail address accepted as a query value (RFC 5321 § 4.5.3.1.3).
-const MAX_EMAIL_LENGTH: usize = 254;
 
 impl QueryName {
     fn as_str(self) -> &'static str {
@@ -357,8 +349,6 @@ impl QueryName {
             Self::AnchorId => "AnchorID",
             Self::PageSize => "PageSize",
             Self::FromBlockIndex => "FromBlockIndex",
-            Self::Email => "Email",
-            Self::InternalOnly => "InternalOnly",
         }
     }
 
@@ -372,15 +362,6 @@ impl QueryName {
         match self {
             Self::AnchorId => crate::ids::is_opaque_id(value),
             Self::PageSize | Self::FromBlockIndex => is_count(value),
-            Self::Email => {
-                !value.is_empty()
-                    && value.len() <= MAX_EMAIL_LENGTH
-                    && value.contains('@')
-                    && !value
-                        .chars()
-                        .any(|character| character.is_control() || character.is_whitespace())
-            }
-            Self::InternalOnly => value == "1",
         }
     }
 }
@@ -440,14 +421,6 @@ const ALLOWED_ROUTES: &[AllowedRoute] = &[
     allowed(Method::Get, "core/v4/users", Effect::ReadOnly, &[]),
     allowed(Method::Get, "core/v4/addresses", Effect::ReadOnly, &[]),
     allowed(Method::Get, "core/v4/keys/salts", Effect::ReadOnly, &[]),
-    // Public keys of another Proton user, to check what they signed (a collaborator's file in a
-    // shared folder).
-    allowed(
-        Method::Get,
-        "core/v4/keys/all",
-        Effect::ReadOnly,
-        &[QueryName::Email, QueryName::InternalOnly],
-    ),
     // Bootstrap: volume, root share and root folder of "My files"
     // (docs/protocol/04-nodes-and-keys.md § S-BOOT: "My files").
     allowed(
@@ -863,11 +836,6 @@ pub enum ApiCode {
     AccountDeleted,
     AccountDisabled,
     InvalidRefreshToken,
-    /// 33102: `core/v4/keys/all` for an address Proton does not know (`accountApi.ts:7-8`).
-    AddressMissing,
-    /// 33103: `core/v4/keys/all` for an address of a domain outside Proton
-    /// (`addresses.ts:166-168`).
-    DomainExternal,
     InsufficientSpace,
     TooManyChildren,
     NestingTooDeep,
@@ -900,8 +868,6 @@ impl ApiCode {
             10002 => Self::AccountDeleted,
             10003 => Self::AccountDisabled,
             10013 => Self::InvalidRefreshToken,
-            33_102 => Self::AddressMissing,
-            33_103 => Self::DomainExternal,
             200_002 => Self::InsufficientSpace,
             200_300 => Self::TooManyChildren,
             200_301 => Self::NestingTooDeep,
@@ -933,8 +899,6 @@ impl ApiCode {
             Self::AccountDeleted => 10002,
             Self::AccountDisabled => 10003,
             Self::InvalidRefreshToken => 10013,
-            Self::AddressMissing => 33_102,
-            Self::DomainExternal => 33_103,
             Self::InsufficientSpace => 200_002,
             Self::TooManyChildren => 200_300,
             Self::NestingTooDeep => 200_301,
@@ -1955,42 +1919,14 @@ mod tests {
                 .with_query(QueryName::AnchorId, "x")
                 .is_err()
         );
-        assert!(revision.with_query(QueryName::Email, "a@b.c").is_err());
-
-        let keys = Route::new(Method::Get, "core/v4/keys/all")
+        // Reserved characters are encoded: an identifier's `=` would otherwise end the value.
+        let anchored = Route::new(Method::Get, "drive/v2/volumes/v==/folders/f==/children")
             .unwrap()
-            .with_query(QueryName::Email, "jo+drive@proton.me")
-            .unwrap()
-            .with_query(QueryName::InternalOnly, "1")
-            .unwrap();
-        // Every reserved character is encoded: `+` would otherwise read as a space.
-        assert_eq!(
-            keys.target(),
-            "core/v4/keys/all?Email=jo%2Bdrive%40proton.me&InternalOnly=1"
-        );
-        let keys = Route::new(Method::Get, "core/v4/keys/all").unwrap();
-        for (name, value) in [
-            (QueryName::Email, "no-at-sign"),
-            (QueryName::Email, "a b@c"),
-            (QueryName::Email, "a@c\r\nX-Header: 1"),
-            (QueryName::Email, ""),
-            (QueryName::InternalOnly, "0"),
-        ] {
-            assert!(
-                matches!(
-                    keys.clone().with_query(name, value),
-                    Err(QueryRefused::InvalidValue { .. })
-                ),
-                "{value:?}"
-            );
-        }
-        let encoded = Route::new(Method::Get, "core/v4/keys/all")
-            .unwrap()
-            .with_query(QueryName::Email, "a&InternalOnly=0@x")
+            .with_query(QueryName::AnchorId, "a==")
             .unwrap();
         assert_eq!(
-            encoded.target(),
-            "core/v4/keys/all?Email=a%26InternalOnly%3D0%40x"
+            anchored.target(),
+            "drive/v2/volumes/v==/folders/f==/children?AnchorID=a%3D%3D"
         );
     }
 
@@ -2082,6 +2018,12 @@ mod tests {
             (Method::Get, "auth/v4/refresh"),
             (Method::Get, "drive/photos/volumes"),
             (Method::Delete, "drive/volumes/abc/trash"),
+            // Other users' keys would come from the server alone: nothing pdrive verifies.
+            (Method::Get, "core/v4/keys/all"),
+            // Creating a volume reactivates a locked one with a new, empty root after a password
+            // reset: only the user decides that, in the web application.
+            (Method::Post, "drive/volumes"),
+            (Method::Post, "drive/v2/volumes"),
         ] {
             assert!(Route::new(method, path).is_err(), "{method} {path}");
         }

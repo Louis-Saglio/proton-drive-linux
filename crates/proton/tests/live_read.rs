@@ -37,8 +37,8 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{ApiBase, ApiClient, Method, NetworkPolicy, QueryName, Route, SendError};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    ListFolderError, ListedNode, MyFiles, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
-    list_folder, open_my_files,
+    KeyChain, ListFolderError, ListedNode, MyFiles, NodeKind, NodeState, OpenMyFilesError,
+    RemoteNode, list_folder, open_my_files,
 };
 use pdrive_proton::session::{AuthenticatedClient, FileSessionStore, RequestError};
 
@@ -244,6 +244,8 @@ struct ListingCounts {
     name_signatures: SignatureCounts,
     hash_key_signatures: SignatureCounts,
     attribute_signatures: SignatureCounts,
+    /// Nodes whose key chain the account's own keys authenticate, up to the share.
+    chains_authenticated: usize,
 }
 
 fn count(nodes: &[ListedNode]) -> ListingCounts {
@@ -284,6 +286,7 @@ fn count(nodes: &[ListedNode]) -> ListingCounts {
         counts.name_signatures.add(node.signatures.name);
         counts.hash_key_signatures.add(node.signatures.hash_key);
         counts.attribute_signatures.add(node.signatures.attributes);
+        counts.chains_authenticated += usize::from(node.chain == KeyChain::Authenticated);
     }
     counts
 }
@@ -389,7 +392,7 @@ fn read_report(client: &AuthenticatedClient) -> Report {
     writeln!(
         text,
         "my files: share signature {:?}; root: {:?} {:?}, name {}, key {}, hash key {}, \
-         signatures {:?}",
+         signatures {:?}, writable {}",
         my_files.share_signature(),
         root.kind,
         root.state,
@@ -400,6 +403,11 @@ fn read_report(client: &AuthenticatedClient) -> Report {
             Err(error) => error.to_string(),
         },
         root.signatures,
+        // The part and the fault only: a broken link names a node by its ID.
+        match my_files.root().writable() {
+            Ok(()) => "yes".to_owned(),
+            Err(link) => format!("no ({:?}, {:?})", link.part, link.fault),
+        },
     )
     .unwrap();
 
@@ -580,6 +588,7 @@ fn rehearsal_against_the_fake_server() {
     assert_eq!(counts.name_signatures.valid, 3);
     assert_eq!(counts.key_signatures.valid, 3);
     assert_eq!(counts.attribute_signatures.valid, 3);
+    assert_eq!(counts.chains_authenticated, 3);
     assert_eq!(report.sandbox, Sandbox::Absent);
     assert_eq!(report.probe.codes, [Some(1000), Some(1000), Some(1000)]);
     assert_eq!(report.probe.more, Some(false));

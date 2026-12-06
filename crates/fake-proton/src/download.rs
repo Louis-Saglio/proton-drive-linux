@@ -1,6 +1,6 @@
 //! Reading content from the fake: the revision listing with its blocks
-//! (docs/protocol/06-upload-download.md § Revision and blocks (E13)), the block storage (§ Block
-//! (E14) of the same file) and the public keys of other users (`core/v4/keys/all`).
+//! (docs/protocol/06-upload-download.md § Revision and blocks (E13)) and the block storage (§ Block
+//! (E14) of the same file).
 //!
 //! Rule sources as in `lib.rs`: `[V]` official code, `[R]` reported, `[O]` observed by pdrive's
 //! real-account tests, `[S]` assumed, and then stricter than the real server is known to be.
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::drive::FakeDrive;
-use crate::{FakeOtherUser, Reply, not_exists};
+use crate::{Reply, not_exists};
 
 /// A storage token handed out with a block URL, and the block it opens.
 pub(crate) struct IssuedToken {
@@ -341,47 +341,6 @@ pub(crate) fn storage(
     }
 }
 
-/// [V] `GET core/v4/keys/all?Email=…&InternalOnly=1` (`accountApi.ts:248-267`): the public keys
-/// of a Proton address; [V] 33102 for an address Proton does not know (`accountApi.ts:7-8`).
-pub(crate) fn public_keys(others: &[FakeOtherUser], query: &str) -> Reply {
-    let Some(parameters) = query_parameters(query, &["Email", "InternalOnly"]) else {
-        return Reply::error(
-            400,
-            2001,
-            "Unknown or repeated query parameter (fake-proton)",
-        );
-    };
-    // [S] stricter: pdrive, like the SDK, only ever asks for Proton addresses.
-    if parameters.get("InternalOnly").map(String::as_str) != Some("1") {
-        return Reply::error(400, 2001, "InternalOnly=1 expected (fake-proton)");
-    }
-    let Some(email) = parameters.get("Email") else {
-        return Reply::error(400, 2001, "Missing Email");
-    };
-    let Some(user) = others
-        .iter()
-        .find(|user| user.email.eq_ignore_ascii_case(email))
-    else {
-        return Reply::error(422, 33_102, "This address does not exist");
-    };
-    Reply::ok(json!({
-        "Code": 1000,
-        "Address": {
-            "Keys": user.public_keys.iter().map(|(armored, flags)| json!({
-                "Flags": flags,
-                "PublicKey": armored,
-                "Source": 0,
-            })).collect::<Vec<_>>(),
-            "SignedKeyList": null,
-        },
-        "CatchAll": null,
-        "Unverified": null,
-        "Warnings": [],
-        "ProtonMX": true,
-        "IsProton": 1,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,14 +348,14 @@ mod tests {
     #[test]
     fn query_values_are_percent_decoded_and_strict() {
         let parameters = query_parameters(
-            "Email=jo%2Bdrive%40proton.me&InternalOnly=1",
-            &["Email", "InternalOnly"],
+            "PageSize=1%30&FromBlockIndex=1",
+            &["PageSize", "FromBlockIndex"],
         )
         .unwrap();
-        assert_eq!(parameters.get("Email").unwrap(), "jo+drive@proton.me");
-        assert!(query_parameters("Email=a@b", &["Email"]).is_none());
-        assert!(query_parameters("Other=1", &["Email"]).is_none());
-        assert!(query_parameters("Email=a&Email=b", &["Email"]).is_none());
-        assert!(query_parameters("Email=%4", &["Email"]).is_none());
+        assert_eq!(parameters.get("PageSize").unwrap(), "10");
+        assert!(query_parameters("PageSize", &["PageSize"]).is_none());
+        assert!(query_parameters("Other=1", &["PageSize"]).is_none());
+        assert!(query_parameters("PageSize=1&PageSize=2", &["PageSize"]).is_none());
+        assert!(query_parameters("PageSize=%4", &["PageSize"]).is_none());
     }
 }

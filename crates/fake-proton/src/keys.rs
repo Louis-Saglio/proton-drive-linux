@@ -32,6 +32,9 @@ pub struct FakeAddressKey {
     pub signature: Option<String>,
     pub primary: bool,
     pub active: bool,
+    /// [V] bit 1: not compromised (may verify), bit 2: not obsolete (may encrypt); 3 for a sound
+    /// key.
+    pub flags: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,42 +51,14 @@ pub struct FakeAddress {
 #[derive(Clone)]
 pub struct KeyMaterial(pub(crate) PrivateKey);
 
-/// Another Proton user, as `core/v4/keys/all` describes them: a collaborator who signs what they
-/// write in a shared folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FakeOtherUser {
-    pub email: String,
-    /// Armored public keys with their `Flags` (bit 1: not compromised, bit 2: not obsolete).
-    pub public_keys: Vec<(String, i64)>,
-}
-
-// `proton_rpgp::Error` is boxed in every error of this crate: at over a hundred bytes, it would
-// make each `Result` that may carry it as large.
 #[derive(Debug, thiserror::Error)]
-pub enum OtherUserError {
-    #[error("cannot make the other user's key")]
-    Key(#[from] GenerateKeyError),
-    #[error("cannot export the other user's public key")]
-    Export(#[source] Box<proton_rpgp::Error>),
-    #[error("the other user's armored public key is not UTF-8")]
-    NotUtf8(#[source] FromUtf8Error),
-}
+#[error("cannot make the other user's key")]
+pub struct OtherUserError(#[from] GenerateKeyError);
 
-/// Another user with one key, not compromised, and that key, to sign with.
-pub fn other_user(email: &str) -> Result<(FakeOtherUser, KeyMaterial), OtherUserError> {
-    let key = generate_key(email, email)?;
-    let armored = key
-        .as_public_key()
-        .export(DataEncoding::Armored)
-        .map_err(|error| OtherUserError::Export(Box::new(error)))?;
-    let armored = String::from_utf8(armored).map_err(OtherUserError::NotUtf8)?;
-    Ok((
-        FakeOtherUser {
-            email: email.to_owned(),
-            public_keys: vec![(armored, 3)],
-        },
-        KeyMaterial(key),
-    ))
+/// The key of another Proton user (or of anyone posing as one): a key the server alone could
+/// vouch for.
+pub fn other_user(email: &str) -> Result<KeyMaterial, OtherUserError> {
+    Ok(KeyMaterial(generate_key(email, email)?))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +187,7 @@ pub(crate) fn address_key_with_material(
         ),
         primary: true,
         active: true,
+        flags: 3,
     };
     Ok((fake, KeyMaterial(key)))
 }
@@ -262,5 +238,6 @@ pub fn legacy_address_key(
         signature: None,
         primary: true,
         active: true,
+        flags: 3,
     })
 }

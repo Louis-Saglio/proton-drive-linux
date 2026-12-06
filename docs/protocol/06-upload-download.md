@@ -340,6 +340,15 @@ these differences [V] [`js/internal/upload/manager.ts:341-369`]: no key generate
 the existing `NodeKey` and content session key are reused, so the block format follows the file's
 first revision; no `Name`, `Hash` or `MIMEType`; on failure only the draft revision is deleted (E9).
 
+The reused session key is the one decrypted when the node was loaded, whose
+`ContentKeyPacketSignature` check only reports an author problem: the JS SDK uploads a new revision
+under it without blocking on that signature [V] [`js/internal/upload/manager.ts:341-369`]
+[`js/internal/nodes/cryptoService.ts:218-250`]. A `ContentKeyPacket` needs nothing but the
+file's public key to be made, so a server that substituted its own would read every revision
+uploaded after. pdrive requires the signature to be valid under the file's (authenticated) key
+before anything is sent; the copy returned by the verification data (U4) must decrypt to that same
+key.
+
 ### Optimistic control
 
 The guard is `CurrentRevisionID` at **draft creation**; the commit carries none. The schema documents
@@ -464,6 +473,11 @@ self-contained data packet; MDC (v1) or AEAD tags (v2) make a tampered block an 
 | Block signature (`EncSignature`) | no: "We plan to drop signatures of individual blocks" | no |
 | Manifest signature | yes, **at the end** | yes |
 | `ContentKeyPacketSignature`, `XAttr` signature | at node load, non-blocking | same |
+
+pdrive differs: before any block is fetched, the file's key chain, its `ContentKeyPacketSignature`
+and its manifest signature must all be valid under the account's own authenticated keys (never
+keys fetched for another address, never the node key standing in for a missing signer), and the
+content is written out only once the manifest verifies.
 | SHA-1 of the plaintext vs `XAttr` | no | no |
 
 [V] [`js/internal/download/cryptoService.ts:32-125`]

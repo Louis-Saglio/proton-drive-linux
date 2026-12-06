@@ -16,7 +16,6 @@ use fake_proton::{
 };
 use pdrive_proton::account::{AccountKeys, ByteCount, fetch_user_info, unlock_account_keys};
 use pdrive_proton::api::NetworkPolicy;
-use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
     AbortCause, CheckSandboxError, CommitConfirmation, CommitReadBack, DeclaredCheck, DraftCleanup,
     DriveClient, ListedNode, ModificationTime, MyFiles, NewName, NodeState, Sha1Digest,
@@ -204,7 +203,6 @@ fn every_size_uploads_and_comes_back_byte_for_byte() {
         );
         assert_eq!(report.declared_size, DeclaredCheck::Matched);
         assert_eq!(report.declared_sha1, DeclaredCheck::Matched);
-        assert_eq!(report.content_key_signature, VerificationResult::Valid);
     }
     assert_eq!(opened.count(is_draft_deletion), 0);
 }

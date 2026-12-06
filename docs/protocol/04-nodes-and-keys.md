@@ -243,7 +243,9 @@ With the loaded link and its parent key [V]
    the user's own volume created before 2023 whose check fails, the JS SDK retries with every key of
    every address [`js/internal/nodes/cryptoService.ts:647-709`]. Revision `XAttr`
    = P7 with the node key, checked with the keys of the revision's `SignatureEmail` (else the node
-   key).
+   key). The session key decrypted here is the one a new revision reuses, whatever its signature
+   check said [V] [`js/internal/upload/manager.ts:341-369`]
+   ([New revision](06-upload-download.md#new-revision-of-an-existing-file)).
 
 A node whose parent key cannot be obtained comes out "degraded": name and authors in error [V]
 [`js/internal/nodes/nodesAccess.ts:335-403`].
@@ -256,6 +258,34 @@ verification for … failed") [V] [`js/internal/errors.ts:17-43`], and a
 `verificationError` metric is sent, so these cases exist in production [V]
 [`js/internal/nodes/cryptoReporter.ts:60-95`]. The C# SDK applies none of the date
 tolerances. [O] On a real account, every signature of every node read was valid.
+
+pdrive reports the same problems but, having no one to judge a warning, refuses writes under a
+node whose key chain is not authenticated by the account's own active keys, and downloads that do
+not verify (DEVELOPER_GUIDE § Talking to Proton).
+
+## Password reset
+
+What a password reset does to Drive, read in the web client (Drive app, `useDefaultShare`,
+`useLockedVolume`; the account's key reactivation) [V], the server's side not observed [S]:
+
+1. The reset revokes every session and makes every user and address key inactive; new keys are
+   made. The volume and its shares become locked (volume `State` 3): their passphrases stay
+   encrypted to keys nobody can unlock any more [S].
+2. Opening Drive in the web app, with no active regular volume, calls `POST drive/volumes`
+   ([S-VOLCREATE](#s-volcreate-creating-the-volume)), which reactivates the locked volume with a
+   **new, empty root share and folder**; the old tree stays locked beside it [V].
+3. To get the files back, the user reactivates the previous keys (old password, recovery phrase or
+   file, trusted device). A reactivated user key comes back active, locked with the current key
+   passphrase; a reactivated address key gets a new token signed by the current user key [V].
+   Both then unlock and are authenticated through the normal chain.
+4. The web app restores the locked tree as a folder under the new root: its passphrase
+   re-encrypted and re-signed with the current address key, everything below it keeping the
+   signatures of the reactivated keys [V].
+
+Until stage 2, `my-files` answers 2501, or its share passphrase opens with no active key [S]. A
+key never reactivated stays inactive: what it signed verifies with no authenticated key.
+pdrive names each stage and stops where only the user can act: a locked Drive is a named stop, a
+new root stops the root guard, and pdrive never calls `POST drive/volumes`.
 
 ## Names
 

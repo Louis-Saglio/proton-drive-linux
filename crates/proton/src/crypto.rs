@@ -199,20 +199,37 @@ impl LockedPrivateKey {
     }
 }
 
+/// The `OpenPGP` key ID a signature names as its maker, or one of a key's. It names a signer,
+/// never vouches for one: anyone can write any key ID into a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignerKeyId([u8; 8]);
+
+impl SignerKeyId {
+    fn from_key_id(key_id: proton_rpgp::pgp::types::KeyId) -> Option<Self> {
+        <[u8; 8]>::try_from(key_id.as_ref()).ok().map(Self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not a readable OpenPGP private key")]
-pub struct ReadPublicPartError;
+pub struct ReadKeyIdsError;
 
 impl LockedPrivateKey {
-    /// The public part of the key, read without its passphrase: what verifies the signatures
-    /// the key made, even once it can no longer be unlocked.
-    pub(crate) fn public_part(&self) -> Result<PublicKey, ReadPublicPartError> {
+    /// The key IDs of the key and its subkeys, read without its passphrase: what names the
+    /// signatures a key that can no longer be unlocked made. Deliberately not its public part:
+    /// a key nothing authenticates must not be able to verify anything.
+    pub(crate) fn key_ids(&self) -> Result<Vec<SignerKeyId>, ReadKeyIdsError> {
+        use proton_rpgp::AccessKeyInfo as _;
         let locked = proton_rpgp::LockedPrivateKey::import_single_enforce(
             self.0.as_bytes(),
             DataEncoding::Armored,
         )
-        .map_err(|_| ReadPublicPartError)?;
-        Ok(PublicKey(locked.as_public_key().clone()))
+        .map_err(|_| ReadKeyIdsError)?;
+        Ok(locked
+            .key_ids()
+            .into_iter()
+            .filter_map(SignerKeyId::from_key_id)
+            .collect())
     }
 }
 
@@ -250,6 +267,23 @@ fn classify<T>(result: &Result<T, VerificationError>) -> VerificationResult {
             | VerificationError::BadContext(..)
             | VerificationError::RuntimeError(_),
         ) => VerificationResult::Invalid,
+    }
+}
+
+/// The key ID `signature` names as its maker, if it is a readable signature: to say whose a
+/// signature is when no key at hand verifies it.
+pub(crate) fn signature_issuer(signature: &DetachedSignature) -> Option<SignerKeyId> {
+    // Verified against no key at all, a readable signature can only fail for want of a key, and
+    // that failure carries the key ID it names.
+    match Verifier::new(DEFAULT_PROFILE.clone()).verify_detached(
+        [],
+        signature.0.as_bytes(),
+        DataEncoding::Armored,
+    ) {
+        Err(VerificationError::NoVerifier(information, _)) => {
+            SignerKeyId::from_key_id(information.key_id)
+        }
+        _ => None,
     }
 }
 
@@ -610,19 +644,6 @@ pub(crate) fn encrypt_with_detached_signature(
 }
 
 // ----- File content: the download primitives (06-upload-download.md § Download) -----
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not a readable OpenPGP public key: {0}")]
-pub struct ImportPublicKeyError(String);
-
-impl PublicKey {
-    /// A public key as `core/v4/keys/all` sends it (`PublicKey`, armored).
-    pub(crate) fn from_armored(armored: &str) -> Result<Self, ImportPublicKeyError> {
-        proton_rpgp::PublicKey::import(armored.as_bytes(), DataEncoding::Armored)
-            .map(Self)
-            .map_err(|error| ImportPublicKeyError(error.to_string()))
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the content key packet cannot be decrypted with the file's key: {0}")]
@@ -1209,6 +1230,31 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_names_the_key_that_made_it_and_garbage_names_none() {
+        let vectors = fixture("account_keys");
+        let signature = DetachedSignature::from_armored(text(&vectors, "/address_key/signature"));
+        let signer = LockedPrivateKey::from_armored(text(&vectors, "/token_user_key/private_key"))
+            .key_ids()
+            .unwrap();
+        let other = LockedPrivateKey::from_armored(text(&vectors, "/address_key/private_key"))
+            .key_ids()
+            .unwrap();
+
+        let issuer = signature_issuer(&signature).unwrap();
+
+        assert!(signer.contains(&issuer));
+        assert!(!other.contains(&issuer));
+        assert_eq!(
+            signature_issuer(&DetachedSignature::from_armored("garbage".to_owned())),
+            None
+        );
+        assert_eq!(
+            LockedPrivateKey::from_armored("garbage".to_owned()).key_ids(),
+            Err(ReadKeyIdsError)
+        );
+    }
+
+    #[test]
     fn signature_results_are_explicit() {
         let vectors = fixture("account_keys");
         let user_key =
@@ -1593,27 +1639,6 @@ mod tests {
                 verify_content_key(&session_key, &signature, &[key_v6().public_key()], now()),
                 VerificationResult::NoKey
             );
-        }
-
-        #[test]
-        fn an_imported_public_key_verifies_what_its_private_key_signed() {
-            let public = PublicKey::from_armored(include_str!(
-                "../tests/fixtures/dotnet-crypto/public_key_v4.asc"
-            ))
-            .unwrap();
-            let key = key_v4();
-            let signature = Signer::new(DEFAULT_PROFILE.clone())
-                .with_signing_key(&key.secret)
-                .at_date(CheckUnixTime::new(1_764_288_000))
-                .sign_detached(b"manifest", DataEncoding::Armored)
-                .unwrap();
-            let signature = DetachedSignature(String::from_utf8(signature).unwrap());
-
-            assert_eq!(
-                verify_detached(b"manifest", &signature, &[&public], now()),
-                VerificationResult::Valid
-            );
-            assert!(PublicKey::from_armored("not a key").is_err());
         }
     }
 
