@@ -330,9 +330,11 @@ All first-review fixes were confirmed, each by a mutation of its check. Decided 
   transplant, is not needed by any current data; it will be reconsidered if users hit it. Such
   folders get nothing created, renamed or moved directly in them; this is recorded in § Known
   limits. The refusal is now named accurately: a new `SignatureFault::AddressKeyNotNodeKey` (a
-  second check against the signer's own keys, only to name it), shown as "is by the account's
-  address key instead of the folder's own key" by `pdrive status` and `ls --long`, instead of
-  "a key that is not the account's".
+  second check against the signer's own keys, only to name it), carried on
+  `RemoteNode::hash_key_fault` and shown by `pdrive status` ("is by the account's address key
+  instead of the folder's own key") and `ls --long` ("hash key address key, not node key")
+  instead of "a key that is not the account's" and "unknown signer". Tests: the fault and the
+  message in `tests/drive.rs`, the `ls --long` column, the status wording.
 - Content keys: a download also accepts the authenticated keys of the file's own signers (node
   and active revision), as older clients signed with the address key. That is safe because the
   manifest, checked before any block, signs the hashes of the encrypted blocks. A new revision

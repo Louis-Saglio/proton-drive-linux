@@ -697,6 +697,10 @@ pub struct RemoteNode {
     pub signatures: Signatures,
     /// Whether the node's key chains to the account's own keys, through its ancestors.
     pub chain: KeyChain,
+    /// What is wrong with a folder's hash key signature, if anything: unlike
+    /// `signatures.hash_key`, it says which key was required (the folder's own, below the root)
+    /// and which the account's own key made it instead.
+    pub hash_key_fault: Option<SignatureFault>,
 }
 
 impl RemoteNode {
@@ -1196,7 +1200,7 @@ fn decode_node_keeping_file_key(
                 key,
                 hash_key,
                 chain: chain.clone(),
-                hash_key_fault,
+                hash_key_fault: hash_key_fault.clone(),
             }),
             None,
         ),
@@ -1218,6 +1222,7 @@ fn decode_node_keeping_file_key(
                 node_key: node_key_status,
                 signatures,
                 chain,
+                hash_key_fault,
             },
             folder,
         },

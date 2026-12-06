@@ -2505,22 +2505,28 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
             .revision
             .as_ref()
             .map_or_else(|| "-".to_owned(), |revision| revision.as_str().to_owned());
+        let fault_text = |fault: &SignatureFault| match fault {
+            SignatureFault::Missing => "not signed",
+            SignatureFault::Invalid => "invalid",
+            SignatureFault::UnknownSigner { .. } => "unknown signer",
+            SignatureFault::RetiredKey => "retired key",
+            SignatureFault::CompromisedKey => "compromised key",
+            SignatureFault::NotByNodeKey => "not by node key",
+            SignatureFault::AddressKeyNotNodeKey => "address key, not node key",
+            SignatureFault::UnexpectedContent => "misplaced signature",
+            SignatureFault::NotChecked => "unchecked",
+        };
         let signature = match (&node.chain, node.signatures.first_problem()) {
             (KeyChain::Broken(link), _) if link.node.as_ref() == Some(&node.link_id) => {
-                let fault = match link.fault {
-                    SignatureFault::Missing => "not signed",
-                    SignatureFault::Invalid => "invalid",
-                    SignatureFault::UnknownSigner { .. } => "unknown signer",
-                    SignatureFault::RetiredKey => "retired key",
-                    SignatureFault::CompromisedKey => "compromised key",
-                    SignatureFault::NotByNodeKey => "not by node key",
-                    SignatureFault::AddressKeyNotNodeKey => "address key, not node key",
-                    SignatureFault::UnexpectedContent => "misplaced signature",
-                    SignatureFault::NotChecked => "unchecked",
-                };
-                format!("key {fault}")
+                format!("key {}", fault_text(&link.fault))
             }
             (KeyChain::Broken(_), _) => "chain broken above".to_owned(),
+            (KeyChain::Authenticated, Some((SignedPart::HashKey, _))) => {
+                node.hash_key_fault.as_ref().map_or_else(
+                    || "valid".to_owned(),
+                    |fault| format!("hash key {}", fault_text(fault)),
+                )
+            }
             (KeyChain::Authenticated, None) => "valid".to_owned(),
             (KeyChain::Authenticated, Some((part, result))) => {
                 let part = match part {
@@ -2533,9 +2539,6 @@ fn render_listing(mut entries: Vec<RemoteNode>, format: ListingFormat) -> Listin
                     VerificationResult::Valid => "valid",
                     VerificationResult::Invalid => "invalid",
                     VerificationResult::NotSigned => "not signed",
-                    // Only the folder's own key verifies a hash key below the root: the
-                    // account's address key may have made it.
-                    VerificationResult::NoKey if part == "hash key" => "not by folder key",
                     VerificationResult::NoKey => "unknown signer",
                     VerificationResult::UnexpectedContent => "misplaced signature",
                 };
@@ -2887,6 +2890,7 @@ mod tests {
                 attributes: None,
             },
             chain: KeyChain::Authenticated,
+            hash_key_fault: None,
         }
     }
 
@@ -2952,6 +2956,24 @@ mod tests {
             ]
         );
         assert!(listing.warnings.is_empty());
+    }
+
+    /// A hash key the account's own address key signed where the folder's key is required (an
+    /// older mobile client's folder) is named as such, not as a foreign key's.
+    #[test]
+    fn a_hash_key_by_the_address_key_is_not_called_foreign() {
+        let mut mobile = node(Ok("Mobile"), NodeKind::Folder, "l1");
+        mobile.signatures.hash_key = Some(VerificationResult::NoKey);
+        mobile.hash_key_fault = Some(SignatureFault::AddressKeyNotNodeKey);
+
+        let listing = render_listing(vec![mobile], ListingFormat::Long);
+
+        assert!(
+            listing.lines[1].contains("hash key address key, not node key"),
+            "{:?}",
+            listing.lines
+        );
+        assert!(!listing.lines[1].contains("unknown signer"));
     }
 
     #[test]
