@@ -1126,22 +1126,24 @@ fn authenticity(listed: &ListedNode) -> Authenticity {
     match node.signatures.first_problem() {
         None => Authenticity::Verified,
         Some((part, result)) => {
+            let result = match (part, result) {
+                (_, VerificationResult::Valid) => "verifies",
+                (_, VerificationResult::Invalid) => "does not verify",
+                (_, VerificationResult::NotSigned) => "is missing",
+                // Below the root, only the folder's own key verifies its hash key.
+                (SignedPart::HashKey, VerificationResult::NoKey) => {
+                    "is not by the folder's own key"
+                }
+                (_, VerificationResult::NoKey) => "is by a key that is not the account's",
+                (_, VerificationResult::UnexpectedContent) => {
+                    "covers data that is not what a Proton client writes there"
+                }
+            };
             let part = match part {
                 SignedPart::NodeKey => "key",
                 SignedPart::Name => "name",
                 SignedPart::HashKey => "hash key",
                 SignedPart::Attributes => "attributes",
-            };
-            let result = match result {
-                VerificationResult::Valid => "verifies",
-                VerificationResult::Invalid => "does not verify",
-                VerificationResult::NotSigned => "is missing",
-                // Below the root, only the folder's own key verifies its hash key.
-                VerificationResult::NoKey if part == "hash key" => "is not by the folder's own key",
-                VerificationResult::NoKey => "is by a key that is not the account's",
-                VerificationResult::UnexpectedContent => {
-                    "covers data that is not what a Proton client writes there"
-                }
             };
             Authenticity::Unverified(format!("the signature of its {part} {result}"))
         }
