@@ -506,6 +506,9 @@ stale cache, no events). The protocol is in [`docs/protocol/`](protocol/); the d
 - **Very large files**: the extended attributes are limited to 65,535 bytes, and the list of block
   sizes grows in them; beyond roughly 30 GiB an upload could be refused at commit (draft deleted,
   error reported, nothing lost) instead of up front.
+- **A draft left by an interrupted upload** is deleted only by the next upload of the same name.
+  If the local file is gone by then, the draft stays in Proton Drive, invisible, until the server
+  removes it; whether and when the server does so is not known.
 - **Unreadable but writable folders** (`-wx`): a file the user moves into one disappears from the
   observation while its old folder is complete; it would go to Proton's trash (recoverable).
 - **The precondition-to-rename window** is not closed (a file replaced then is moved into place,

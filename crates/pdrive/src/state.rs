@@ -2335,8 +2335,7 @@ pub struct Intent {
     pub kind: IntentKind,
     /// Local places the effect touches (source and destination): rescanned.
     pub local: Vec<LocalPath>,
-    /// Remote nodes the effect touches: read again by ID. Grows with
-    /// [`StateTransaction::add_intent_link`] as soon as a new link is known (an upload's draft).
+    /// Remote nodes the effect touches: read again by ID.
     pub remote: Vec<LinkId>,
 }
 
@@ -2414,51 +2413,6 @@ impl StateTransaction<'_> {
                 .map_err(RecordIntentError::Write)?;
         }
         Ok(id)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum AddIntentLinkError {
-    #[error("cannot add link {} to an intent: {source}", .link.0)]
-    Write {
-        link: LinkId,
-        #[source]
-        source: rusqlite::Error,
-    },
-    #[error("the intent is not in the journal")]
-    Missing,
-}
-
-impl StateTransaction<'_> {
-    /// Records a link learned while the effect runs (the draft of an upload), so that a restart
-    /// reads it again — and the echo of the effect is recognized.
-    pub fn add_intent_link(&self, id: IntentId, link: &LinkId) -> Result<(), AddIntentLinkError> {
-        let write = |source| AddIntentLinkError::Write {
-            link: link.clone(),
-            source,
-        };
-        let exists: bool = self
-            .transaction
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM intent WHERE id = ?1)",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .map_err(write)?;
-        if !exists {
-            return Err(AddIntentLinkError::Missing);
-        }
-        self.transaction
-            .execute(
-                "INSERT INTO intent_remote (intent_id, position, link_id)
-                 VALUES (?1,
-                     (SELECT coalesce(max(position) + 1, 0) FROM intent_remote
-                      WHERE intent_id = ?1),
-                     ?2)",
-                params![id.0, link.0],
-            )
-            .map(|_| ())
-            .map_err(write)
     }
 }
 

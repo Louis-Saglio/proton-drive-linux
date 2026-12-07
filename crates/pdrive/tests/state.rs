@@ -752,7 +752,7 @@ fn a_transaction_that_is_not_committed_writes_nothing() {
 }
 
 #[test]
-fn intents_learn_links_and_are_closed_one_by_one() {
+fn intents_are_closed_one_by_one() {
     let home = tempfile::tempdir().unwrap();
     let mut state = StateDb::open(home.path()).unwrap();
     let transaction = state.begin().unwrap();
@@ -762,17 +762,12 @@ fn intents_learn_links_and_are_closed_one_by_one() {
         .collect();
     transaction.commit().unwrap();
 
-    // The upload's draft is created: its link is known before any event can echo it.
     let transaction = state.begin().unwrap();
-    transaction
-        .add_intent_link(ids[0], &link("new-draft"))
-        .unwrap();
     transaction.close_intent(ids[1]).unwrap();
     assert!(transaction.close_intent(ids[1]).is_err());
     transaction.commit().unwrap();
 
     let mut expected = intents();
-    expected[0].remote.push(link("new-draft"));
     expected.remove(1);
     let loaded = state.load_intents().unwrap();
     assert_eq!(
@@ -788,7 +783,6 @@ fn intents_learn_links_and_are_closed_one_by_one() {
     );
 
     let transaction = state.begin().unwrap();
-    assert!(transaction.add_intent_link(ids[1], &link("late")).is_err());
     for id in [ids[0], ids[2], ids[3]] {
         transaction.close_intent(id).unwrap();
     }
