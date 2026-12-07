@@ -29,6 +29,11 @@ SQLite databases in temporary folders, and the state database runs with `synchro
 every transaction is flushed to disk. This was not profiled; it is the likely cause given that
 a tmpfs, where a flush costs nothing, removes almost all of the time.
 
+So the gate's length depends on where `TMPDIR` points, which the gate does not control. On many
+distributions `/tmp` is already a tmpfs, and a gate run from a plain terminal is fast; an
+environment that sets `TMPDIR` to a folder on disk (as agent sandboxes commonly do) makes the
+same gate take several minutes.
+
 ## Decisions
 
 - The gate keeps every step, every test and every counter. Nothing is weakened, skipped or
@@ -37,25 +42,22 @@ a tmpfs, where a flush costs nothing, removes almost all of the time.
 - `conformity.sh` keeps its logic and its output; only the way it computes the indentation
   changes.
 - Running the test binaries in parallel (for example with `cargo-nextest`) is out of scope.
-
-## Open question (to settle with the owner before implementing)
-
-- **Where the tests run.** On a tmpfs, the gate no longer exercises a disk file system:
-  `tests/local_fs.rs`, `scan.rs` and the end-to-end tests would see tmpfs, not ext4 or btrfs.
-  Options: (a) the whole test step on a tmpfs, with disk behaviour left to the live tests, which
-  use the real synced folder; (b) a tmpfs for every test binary except the ones that exist to
-  check the local file system (`local_fs`, `scan`, `scan_large`); (c) a tmpfs only for
-  `sync_crash`.
+- **The whole test step runs on a tmpfs.** It is a file system of the Linux kernel, not a
+  simulation: the same VFS and system calls (`renameat2` with `RENAME_NOREPLACE` and
+  `RENAME_EXCHANGE`, `statx`, inotify, hard links), so pdrive's code runs unchanged. What differs
+  is specific to each file system and is not what the gate tests: a flush costs nothing (no test
+  can check durability without cutting the power anyway), and inode numbers are allocated
+  differently. Behaviour on a disk file system is left to the live tests, run by hand outside the
+  gate.
 
 ## What to do
 
 1. `conformity.sh`: compute `indent` from `trimmed` in the loop without a subshell, and remove
    `indentation_of` if nothing else uses it.
-2. `gate.sh`: run the test steps with `TMPDIR` pointing to a fresh folder on a tmpfs, scoped as
-   the open question decides. Pick the tmpfs portably (`$XDG_RUNTIME_DIR`, then `/dev/shm`), check
-   that it is a tmpfs, remove the folder when the gate ends, even when it fails, and if no tmpfs
-   is available, run on the default `TMPDIR` and print that the step runs on disk. The gate must
-   behave the same in CI.
+2. `gate.sh`: run the test steps with `TMPDIR` pointing to a fresh folder on a tmpfs. Pick the
+   tmpfs portably (`$XDG_RUNTIME_DIR`, then `/dev/shm`), check that it is a tmpfs, and remove
+   the folder when the gate ends, even when it fails. If no tmpfs is available, run on the
+   default `TMPDIR` and print that the step runs on disk. The gate must behave the same in CI.
 3. `docs/DEVELOPER_GUIDE.md` § Building and testing: say where the gate's tests run and why, in
    the same commit.
 
