@@ -266,14 +266,14 @@ test that failed.
   `Result<_, String>`, no `pub fn` with a `bool` parameter; `unwrap`/`expect` outside tests
   are rejected by clippy); the two delegated batches passed the full `./gate.sh` in their
   working copy.
-- **Live test (once, read-only)**: `live_read`, on 2026-12-01. Passed: 1 user key, 5 address
-  keys over 5 addresses read (`Primary` field, public parts), no failure; root of "My files": 6
-  nodes (5 files, 1 folder), all decrypted and verified, no draft, no classification error;
+- **Live test (once, read-only)**: `live_read`, on 2026-12-01. Passed: every user and
+  address key read (`Primary` field, public parts), no failure; root of "My files": every node
+  (files and one folder) decrypted and verified, no draft, no classification error;
   `ActiveFolder` sandbox; no token refresh (session file not rewritten); about ten metadata
   requests, no content requested, no 429/9001/2028. Shapes: the two already-known `XAttr`
   deviations (real `null`). No 401 from storage (point 11 unchanged).
-- The repository's `post-commit` hook pushes every commit to `origin/main` (set up by Hermes
-  with Louis's agreement, "agents never push themselves"): the two delegated batches committed
+- The repository's `post-commit` hook pushes every commit to `origin/main` (set up by the
+  owner: agents never push themselves): the two delegated batches committed
   in their working copies, where the hook failed for lack of a `.git/` path; their work was
   reported here without an intermediate commit, so that only the final commit of this ticket
   goes out through this hook. The `worktree-agent-…` branches remain local.

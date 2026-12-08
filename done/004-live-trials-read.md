@@ -10,7 +10,7 @@ harden the fake server with every discrepancy found.
 
 ## Rules (BRIEF.md, section "Tests on Louis's real account" — re-read before starting)
 
-- Session: `PDRIVE_LIVE_SESSION=$HOME/.config/hermes-proton-drive/live-session.json`. Never an SRP
+- Session: `PDRIVE_LIVE_SESSION=/path/to/live-session.json`. Never an SRP
   login, never a new session. The file is rewritten on every refresh.
 - **Read-only in this ticket.** Listing the names and metadata of the root is allowed; **do not
   download, decrypt or display the content of any file.** (Names are only shown in the local test
@@ -100,15 +100,15 @@ Done (28 Nov):
 
 Run once, on 28 Nov, with the command from `CLAUDE.md` with `--nocapture`: **passed**.
 
-- Keys: 1 user key, 5 address keys on 5 addresses, 0 failures.
+- Keys: every user key and address key unlocked, 0 failures.
 - "My files": share signature valid; root = active folder, name, key and hash key decrypted, valid
   signatures (key, name, hash key), no extended attributes.
-- Root: **5 nodes listed**, all active files, each with a revision; **0 decryption errors** (names,
-  keys, attributes); signatures: node keys 5/5 valid, names 5/5 valid, attributes 4 valid + 1
-  absent (the file without `XAttr`), 0 invalid, 0 unknown signer (`SignatureEmail` = an address of
-  the account, assumption confirmed). Size, SHA-1 and date known for 4 files out of 5.
+- Root: **every node listed**, all active files, each with a revision; **0 decryption errors**
+  (names, keys, attributes); signatures: every node key and name valid, every present attribute
+  valid (one file has no `XAttr`), 0 invalid, 0 unknown signer (`SignatureEmail` = an address of
+  the account, assumption confirmed). Size, SHA-1 and date known for every file with an `XAttr`.
 - `proton-drive-linux-tests/`: **absent**.
-- Raw `children` page: 5 identifiers of 88 characters, all ending in `=`, `More = false`, `AnchorID`
+- Raw `children` page: identifiers of 88 characters, all ending in `=`, `More = false`, `AnchorID`
   **present** nonetheless; `Code` 1000 on `my-files`, `children` and `links`.
 - `AnchorID` = first child, encoded `%3D`: accepted, page = the following children ("after this ID"
   semantics, the same as the fake server's).
@@ -124,7 +124,7 @@ Run once, on 28 Nov, with the command from `CLAUDE.md` with `--nocapture`: **pas
 Assumptions of ticket 003: confirmed — identifier format, `AnchorID` encoded `%3D`, shape of
 `my-files` (root in `Link`, null `ParentLinkID`), `NodeHashKey` on the root, only `Type` 1/2 and
 `State` 1 encountered, `SignatureEmail` of the account, limiter (9 requests, no visible wait).
-**Not verifiable on this account** (root of 5 files with no folder, no visible drafts or trash):
+**Not verifiable on this account** (a root holding only files, no visible drafts or trash):
 real page size of `children`, presence of trashed children and drafts, `NodeHashKey` of a child
 folder. The fake server keeps its (stricter) `[S]` rules for them; ticket 005 will see the shape of
 a real folder.

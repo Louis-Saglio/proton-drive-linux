@@ -21,9 +21,8 @@ type `bar-widget`, the equivalent of the Dropbox icon in the notification area.
   `manifest.json`, of a `Panel.qml`/`BarWidget.qml`, of the `qs.Ui` components (`KeyboardPanel`,
   `PopupCard`, `Button`), of `qs.Commons` (`Style`, `Translations`, `I18n`) and of the way a
   plugin launches a process (`Quickshell.Io`: `Process`, `SplitParser`).
-- Examples of third-party plugins installed on Louis's machine (read-only):
-  `~/.config/omarchy/plugins/josh2c.protonpass/` (with `tests/`),
-  `~/.config/omarchy/plugins/superwhisper-panel/`, `~/.config/omarchy/plugins/io.github.grichard99.omaproton-vpn/`.
+- Examples: third-party plugins installed under `~/.config/omarchy/plugins/` (read-only), in
+  particular one that ships its own `tests/`.
 - The Omarchy plugin guide, summarized here because it is authoritative:
   - **security**: a plugin runs inside the shell, with no sandbox. Any text coming from `pdrive`
     (file names, error messages) is untrusted: every `Text` that displays it has
@@ -68,7 +67,7 @@ type `bar-widget`, the equivalent of the Dropbox icon in the notification area.
      of strings, rejection of markup) isolated in a `.js` file or a testable component, and a
      test that exercises it without showing a window on Louis's screen (`QT_QPA_PLATFORM=offscreen`,
      `qs`/`quickshell` on a test harness in the repository, in the manner of
-     `josh2c.protonpass/tests/`). If no way of loading the QML off-screen works, note it
+     a third-party plugin's `tests/`). If no way of loading the QML off-screen works, note it
      in `missing_tools.md` and test at least the `.js` with `node`/`qs` if present;
    - a test checks that `manifest.json` can be read and that every translation key used exists
      in `en.json` and `fr.json`.

@@ -67,7 +67,7 @@ memory, no quadratic work, streamed transfers.
 ## Inherited from ticket 009
 
 - Throughputs measured on the real account (28 Nov, **unoptimized** test profile, one block at a
-  time, storage `zrh-storage.proton.me`): upload 1.9–4.3 MiB/s (20 MiB in 4.7 s), download
+  time): upload 1.9–4.3 MiB/s (20 MiB in 4.7 s), download
   3.6–8.8 MiB/s (20 MiB in 2.3 s); a small file costs ~1.1–1.6 s, mostly in requests
   (draft, verification, `drive/blocks`, storage, validation, then re-read). Measure in
   `--release` before concluding on parallelism; the expected gain is mostly on numerous small

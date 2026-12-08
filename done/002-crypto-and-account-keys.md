@@ -134,7 +134,6 @@ Share and node keys (003), SRP (020).
 
 `cargo --config 'env.PDRIVE_LIVE_SESSION="…/live-session.json"' test -p pdrive-proton --test
 live_keys -- --ignored --test-threads=1 --nocapture`, 3.2 s:
-`user keys: 1 unlocked (2 listed, 0 failed), address keys: 5 unlocked over 5 addresses (0 failed),
-signing key: yes, refreshes: 0`. The second listed user key is inactive, so deliberately not
-tried. Only routes called: `GET core/v4/users`,
+every active user key and every address key unlocked, no failure, a signing key found, no
+refresh. An inactive user key is deliberately not tried. Only routes called: `GET core/v4/users`,
 `GET core/v4/addresses`. No 9001, no 429, no refresh.
