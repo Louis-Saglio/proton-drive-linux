@@ -11,8 +11,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fake_proton::{DriveBuilder, FakeProton, FakeUser, IssuedTokens, KeyMaterial};
+use fake_proton::{
+    DriveBuilder, FakeDraft, FakeProton, FakeUser, Fault, IssuedTokens, KeyMaterial,
+    RecordedRequest,
+};
 
 /// Locks the fake account's user key.
 const KEY_PASSPHRASE: &[u8] = b"salted-key-pass-of-thirty-one-b";
@@ -1199,4 +1204,241 @@ fn a_synced_folder_gone_with_a_password_reset_stops_the_sync_and_names_the_reset
     assert!(stderr.contains("After a password reset"), "{stderr}");
     assert_eq!(writes_since(&world, since), []);
     assert_eq!(world.local_tree(), tree(&[("kept.txt", Some(b"local"))]));
+}
+
+/// What an upload of this installation that stopped halfway left on Proton, before `a.txt` is
+/// uploaded again.
+#[derive(Debug, Clone, Copy)]
+enum Leftover {
+    /// `a.txt` is new: a draft file holds its name.
+    NewFile,
+    /// `a.txt` was edited: a draft revision is open on the file.
+    NewRevision,
+}
+
+/// The request of the draft's cleanup that gets no answer, or a refusal.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// The draft read back, to check it is still a draft: the node by ID, or the revision.
+    ReadBack,
+    /// `delete_multiple` for a draft file, `DELETE …/revisions/{id}` for a draft revision.
+    Deletion,
+}
+
+/// The own draft left on the fake server.
+struct Draft {
+    link_id: String,
+    revision_id: String,
+}
+
+/// Whether a request is `step` of the cleanup of `draft`. A matcher holds state: give it the
+/// requests in the order they were sent.
+fn cleanup_step(
+    leftover: Leftover,
+    step: Step,
+    draft: &Draft,
+) -> impl Fn(&RecordedRequest) -> bool + Send + 'static {
+    let link_id = draft.link_id.clone();
+    // The ID as it appears in a path, where `=` is percent-encoded.
+    let revision_id = draft.revision_id.trim_end_matches('=').to_owned();
+    // The mirror may read the draft file by ID too: only the read that follows the creation it
+    // blocks is the cleanup's.
+    let conflicted = AtomicBool::new(false);
+    move |request| match (leftover, step) {
+        (Leftover::NewFile, Step::ReadBack) => {
+            if request.method == "POST" && request.path.ends_with("/files") {
+                conflicted.store(true, Ordering::SeqCst);
+            }
+            conflicted.load(Ordering::SeqCst)
+                && is_links_batch(request)
+                && String::from_utf8_lossy(&request.body).contains(&link_id)
+        }
+        (Leftover::NewFile, Step::Deletion) => {
+            request.method == "POST" && request.path.ends_with("/delete_multiple")
+        }
+        (Leftover::NewRevision, Step::ReadBack) => {
+            request.method == "GET" && request.path.contains(&revision_id)
+        }
+        (Leftover::NewRevision, Step::Deletion) => {
+            request.method == "DELETE" && request.path.contains(&revision_id)
+        }
+    }
+}
+
+/// The `ClientUID` pdrive puts on its drafts: the one it wrote in the session file the first time
+/// it opened it.
+fn draft_client_uid(world: &World) -> String {
+    let session: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&world.session).unwrap()).unwrap();
+    session["pdrive_client_uid"].as_str().unwrap().to_owned()
+}
+
+/// The link of the only node named `name` on the fake server.
+fn link_named(world: &World, name: &str) -> String {
+    let drive = world.fake.drive().unwrap();
+    let found: Vec<&str> = drive
+        .links
+        .iter()
+        .filter(|link| {
+            fake_proton::inspect_node(&drive, &world.address_key, &link.link_id)
+                .unwrap()
+                .name
+                == name
+        })
+        .map(|link| link.link_id.as_str())
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0].to_owned()
+}
+
+/// Whether some upload's draft is still on the fake server: a draft file or a draft revision.
+fn a_draft_is_left(world: &World) -> bool {
+    world
+        .fake
+        .drive()
+        .unwrap()
+        .links
+        .iter()
+        .any(|link| link.is_draft() || link.file.as_ref().is_some_and(|file| file.draft.is_some()))
+}
+
+/// A synced world where `a.txt` is about to be uploaded (`local` in the local folder) while a
+/// draft of this installation, left by an upload of it that stopped halfway, is on Proton.
+fn own_draft_left(leftover: Leftover, local: &[u8]) -> (World, Draft) {
+    let world = World::new();
+    world.init();
+    match leftover {
+        Leftover::NewFile => world.put("a.txt", b"unfinished", false),
+        Leftover::NewRevision => {
+            world.write("a.txt", b"first");
+            world.synced();
+        }
+    }
+    let draft = Draft {
+        link_id: link_named(&world, "a.txt"),
+        revision_id: fake_proton::realistic_id("fake-left-draft-revision"),
+    };
+    let client_uid = draft_client_uid(&world);
+    let (link_id, revision_id) = (draft.link_id.clone(), draft.revision_id.clone());
+    world
+        .fake
+        .change_drive(|drive| {
+            let link = drive
+                .links
+                .iter_mut()
+                .find(|link| link.link_id == link_id)
+                .unwrap();
+            if let Leftover::NewFile = leftover {
+                // What `DriveBuilder::draft` makes: the first revision never committed.
+                link.state = 0;
+                link.file.as_mut().unwrap().active_revision = None;
+            }
+            link.file.as_mut().unwrap().draft =
+                Some(FakeDraft::opened(revision_id, Some(client_uid)));
+        })
+        .unwrap();
+    world.write("a.txt", local);
+    assert!(a_draft_is_left(&world));
+    (world, draft)
+}
+
+/// An own draft that cannot be read back or deleted for lack of an answer (503) is an outage,
+/// as any request without an answer: the run stops as offline, with no problem of that file and
+/// no retry delay recorded, and the next run, once Proton answers, deletes the draft and uploads
+/// at once.
+#[test]
+fn an_own_draft_that_cannot_be_deleted_for_lack_of_an_answer_stops_the_run_offline() {
+    for (leftover, step, done) in [
+        (Leftover::NewFile, Step::Deletion, "Uploaded a.txt\n"),
+        (Leftover::NewFile, Step::ReadBack, "Uploaded a.txt\n"),
+        (
+            Leftover::NewRevision,
+            Step::Deletion,
+            "Uploaded a new version of a.txt\n",
+        ),
+        (
+            Leftover::NewRevision,
+            Step::ReadBack,
+            "Uploaded a new version of a.txt\n",
+        ),
+    ] {
+        let case = format!("{leftover:?}, {step:?}");
+        let (world, draft) = own_draft_left(leftover, b"second");
+        let outage = Arc::new(AtomicBool::new(true));
+        let gate = Arc::clone(&outage);
+        let matches = cleanup_step(leftover, step, &draft);
+        world
+            .fake
+            .fault_matching(
+                move |request| gate.load(Ordering::SeqCst) && matches(request),
+                // A read is tried again: at once, for the test to stay fast.
+                Fault::Status {
+                    status: 503,
+                    retry_after: Some("0".to_owned()),
+                },
+            )
+            .unwrap();
+        let since = world.fake.requests().len();
+
+        let output = world.sync();
+
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{case}: {stderr}");
+        assert_eq!(text(&output.stdout), "", "{case}");
+        assert_eq!(stderr.lines().count(), 1, "{case}: {stderr}");
+        assert!(
+            stderr.starts_with("Error: Proton Drive: "),
+            "{case}: {stderr}"
+        );
+        let reached = cleanup_step(leftover, step, &draft);
+        assert!(world.fake.requests()[since..].iter().any(reached), "{case}");
+        let db = pdrive::state::StateDb::open(&world.home.path().join("state/pdrive")).unwrap();
+        assert_eq!(db.load_failures().unwrap(), [], "{case}");
+        drop(db);
+        assert!(a_draft_is_left(&world), "{case}");
+
+        outage.store(false, Ordering::SeqCst);
+        let printed = world.synced();
+
+        assert_eq!(printed, format!("{done}Up to date\n"), "{case}");
+        let expected = tree(&[("a.txt", Some(b"second"))]);
+        assert_eq!(world.remote_tree(), expected, "{case}");
+        assert_eq!(world.local_tree(), expected, "{case}");
+        assert!(!a_draft_is_left(&world), "{case}");
+    }
+}
+
+/// An own draft whose deletion Proton refuses for good (a 4xx with a Proton code) stays a
+/// failure of that file: reported, tried again after its delay, while the run goes on.
+#[test]
+fn an_own_draft_whose_deletion_is_refused_is_a_failure_of_that_file() {
+    for leftover in [Leftover::NewFile, Leftover::NewRevision] {
+        let (world, draft) = own_draft_left(leftover, b"second");
+        world.write("b.txt", b"bravo");
+        world
+            .fake
+            .fail_matching(cleanup_step(leftover, Step::Deletion, &draft), 422);
+
+        let output = world.sync();
+
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{leftover:?}: {stderr}");
+        assert_eq!(text(&output.stdout), "Uploaded b.txt\n", "{leftover:?}");
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{leftover:?}: {stderr}");
+        assert!(
+            lines[0].starts_with("Not synced: a.txt: "),
+            "{leftover:?}: {stderr}"
+        );
+        assert_eq!(
+            lines[1], "Synced, except what is listed above (1 problem)",
+            "{leftover:?}"
+        );
+        let db = pdrive::state::StateDb::open(&world.home.path().join("state/pdrive")).unwrap();
+        let failures = db.load_failures().unwrap();
+        assert_eq!(failures.len(), 1, "{leftover:?}: {failures:?}");
+        assert_eq!(failures[0].path, "a.txt", "{leftover:?}");
+        assert_eq!(failures[0].attempts, 1, "{leftover:?}");
+        assert!(a_draft_is_left(&world), "{leftover:?}");
+    }
 }

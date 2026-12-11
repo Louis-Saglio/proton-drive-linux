@@ -27,9 +27,9 @@ use pdrive_proton::account::{AccountKeys, ByteCount};
 use pdrive_proton::api::{ApiCode, FailureKind, SendError, Target};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    self as proton_drive, AbortCause, BatchOutcome, BrokenLink, ChainPart, DriveClient, KeyChain,
-    ListedNode, MyFiles, NewName, NodeKind, NodeRead, NodeState, Resolved, SeenFile, SignedPart,
-    UnlockedFolder, read_link_states,
+    self as proton_drive, AbortCause, BatchOutcome, BrokenLink, ChainPart, DraftCleanup,
+    DriveClient, KeptReason, KeyChain, ListedNode, MyFiles, NewName, NodeKind, NodeRead, NodeState,
+    Resolved, SeenFile, SignedPart, UnlockedFolder, read_link_states,
 };
 use pdrive_proton::events::{self as proton_events, EventsSinceError};
 use pdrive_proton::ids;
@@ -168,12 +168,38 @@ fn abort_failure(cause: &AbortCause) -> FailureKind {
     }
 }
 
+/// An own draft left in place: reading it back or deleting it may have got no answer at all.
+/// `Deleted` and `AlreadyGone` never stop an upload, but the type allows them.
+fn draft_cleanup_failure(cleanup: &DraftCleanup) -> FailureKind {
+    match cleanup {
+        DraftCleanup::Kept(
+            KeptReason::Request(request) | KeptReason::RevisionUnreadable(request),
+        ) => request.kind(),
+        DraftCleanup::Kept(KeptReason::Unreadable(read)) => read_links_failure(read),
+        DraftCleanup::Deleted
+        | DraftCleanup::AlreadyGone
+        | DraftCleanup::Kept(
+            KeptReason::UnexpectedRevision
+            | KeptReason::NotADraft
+            | KeptReason::Route(_)
+            | KeptReason::Query(_)
+            | KeptReason::UnexpectedDeletion
+            | KeptReason::Refused(_)
+            | KeptReason::NotMentioned
+            | KeptReason::NodeNotNamed
+            | KeptReason::NameHeldAgain
+            | KeptReason::OpenAgain,
+        ) => FailureKind::Refused,
+    }
+}
+
 fn upload_failure(error: &proton_drive::UploadError) -> FailureKind {
     match error {
         proton_drive::UploadError::Ancestry(ancestry) => sandbox_failure(ancestry),
         proton_drive::UploadError::DraftRefused(request)
         | proton_drive::UploadError::DraftUnknown(request) => request.kind(),
         proton_drive::UploadError::Aborted { cause, .. } => abort_failure(cause),
+        proton_drive::UploadError::OwnDraftNotCleared { cleanup } => draft_cleanup_failure(cleanup),
         proton_drive::UploadError::Sandbox(_)
         | proton_drive::UploadError::Unauthenticated(_)
         | proton_drive::UploadError::ParentHashKey(_)
@@ -186,7 +212,6 @@ fn upload_failure(error: &proton_drive::UploadError) -> FailureKind {
         | proton_drive::UploadError::Route(_)
         | proton_drive::UploadError::AlreadyExists { .. }
         | proton_drive::UploadError::DraftByOtherClient { .. }
-        | proton_drive::UploadError::OwnDraftNotCleared { .. }
         | proton_drive::UploadError::ParentNotFound
         | proton_drive::UploadError::UnexpectedDraft { .. }
         | proton_drive::UploadError::CommitUnconfirmed { .. } => FailureKind::Refused,
@@ -200,6 +225,9 @@ fn upload_revision_failure(error: &proton_drive::UploadRevisionSeenError) -> Fai
         proton_drive::UploadRevisionSeenError::DraftRefused { error: request, .. }
         | proton_drive::UploadRevisionSeenError::DraftUnknown(request) => request.kind(),
         proton_drive::UploadRevisionSeenError::Aborted { cause, .. } => abort_failure(cause),
+        proton_drive::UploadRevisionSeenError::OwnDraftNotCleared { cleanup } => {
+            draft_cleanup_failure(cleanup)
+        }
         proton_drive::UploadRevisionSeenError::Sandbox(_)
         | proton_drive::UploadRevisionSeenError::NotAFile
         | proton_drive::UploadRevisionSeenError::WrongParent
@@ -217,7 +245,6 @@ fn upload_revision_failure(error: &proton_drive::UploadRevisionSeenError) -> Fai
         | proton_drive::UploadRevisionSeenError::ContentKeySignature(_)
         | proton_drive::UploadRevisionSeenError::Route(_)
         | proton_drive::UploadRevisionSeenError::DraftByOtherClient { .. }
-        | proton_drive::UploadRevisionSeenError::OwnDraftNotCleared { .. }
         | proton_drive::UploadRevisionSeenError::UnexpectedDraft { .. }
         | proton_drive::UploadRevisionSeenError::CommitUnconfirmed { .. } => FailureKind::Refused,
     }
