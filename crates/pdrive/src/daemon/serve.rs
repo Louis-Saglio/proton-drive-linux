@@ -113,7 +113,13 @@ impl Snapshot {
             Headline::Offline(reason)
             | Headline::NeedsAttention(reason)
             | Headline::Error(reason) => Some(reason.clone()),
-            _ => None,
+            Headline::NotRunning
+            | Headline::Starting
+            | Headline::UpToDate
+            | Headline::Syncing(_)
+            | Headline::Paused
+            | Headline::WaitingForConfirmation(_)
+            | Headline::Incomplete(_) => None,
         };
         StatusView {
             state: StatusState::of(&headline),
@@ -442,7 +448,12 @@ fn path_status(
         {
             Place::Excluded
         }
-        place => place,
+        place @ (Place::Outside
+        | Place::Root
+        | Place::Reserved
+        | Place::Excluded
+        | Place::Inside(_)
+        | Place::Unnameable(_)) => place,
     };
     let on_disk = if std::fs::symlink_metadata(path).is_ok() {
         OnDisk::Present
@@ -451,7 +462,9 @@ fn path_status(
     };
     let inside = match &place {
         Place::Inside(inside) => Some(inside),
-        _ => None,
+        Place::Outside | Place::Root | Place::Reserved | Place::Excluded | Place::Unnameable(_) => {
+            None
+        }
     };
     let (problem, pending) = context.shared.read(|snapshot| {
         let problem = inside.and_then(|inside| {
@@ -464,7 +477,7 @@ fn path_status(
         let pending = match &place {
             Place::Root => snapshot.is_pending(None),
             Place::Inside(inside) => snapshot.is_pending(Some(inside)),
-            _ => false,
+            Place::Outside | Place::Reserved | Place::Excluded | Place::Unnameable(_) => false,
         };
         (problem, pending)
     });

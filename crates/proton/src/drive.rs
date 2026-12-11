@@ -1349,7 +1349,9 @@ pub fn open_my_files(
         UnlockWithEncryptedPassphraseError::Passphrase(_) if address.has_retired_keys() => {
             OpenMyFilesError::DriveLocked
         }
-        other => OpenMyFilesError::ShareKey(other),
+        other @ (UnlockWithEncryptedPassphraseError::Passphrase(_)
+        | UnlockWithEncryptedPassphraseError::PassphraseNotText
+        | UnlockWithEncryptedPassphraseError::Key(_)) => OpenMyFilesError::ShareKey(other),
     })?;
     let share_chain = match signature_fault(
         share_signature,
@@ -2160,7 +2162,11 @@ fn authenticated_name(
                     VerificationResult::Valid if !is_seen_name(plaintext.expose()) => {
                         VerificationResult::UnexpectedContent
                     }
-                    other => other,
+                    other @ (VerificationResult::Valid
+                    | VerificationResult::Invalid
+                    | VerificationResult::NotSigned
+                    | VerificationResult::NoKey
+                    | VerificationResult::UnexpectedContent) => other,
                 },
                 None,
                 claimed.as_deref(),
@@ -2200,7 +2206,12 @@ fn share_signer<'a>(account: &'a AccountKeys, my_files: &MyFiles) -> Option<Shar
 fn api_failure(error: &RequestError) -> Option<&ApiFailure> {
     match error {
         RequestError::Send(SendError::Api { failure, .. }) => Some(failure),
-        _ => None,
+        RequestError::SessionExpired
+        | RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_) => None,
     }
 }
 

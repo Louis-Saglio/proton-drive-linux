@@ -636,7 +636,10 @@ fn unlock_key_chain(
             .unlock(passphrase.expose())
             .map_err(|error| match error {
                 UnlockKeyError::WrongPassphrase => UnlockKeyChainError::WrongKeyPassphrase,
-                other => UnlockKeyChainError::PrimaryUserKeyUnusable(other),
+                other @ (UnlockKeyError::Malformed
+                | UnlockKeyError::NotLocked
+                | UnlockKeyError::Inconsistent
+                | UnlockKeyError::Other(_)) => UnlockKeyChainError::PrimaryUserKeyUnusable(other),
             })?;
     let mut failures = Vec::new();
     // The primary first: it is the one the official clients use to encrypt and sign.
@@ -705,7 +708,12 @@ fn unlock_key_chain(
                                             .private_key
                                             .unlock(passphrase.expose())
                                             .map_err(UnlockAddressKeyError::Key),
-                                        other => Err(UnlockAddressKeyError::TokenSignature(other)),
+                                        other @ (VerificationResult::Invalid
+                                        | VerificationResult::NotSigned
+                                        | VerificationResult::NoKey
+                                        | VerificationResult::UnexpectedContent) => {
+                                            Err(UnlockAddressKeyError::TokenSignature(other))
+                                        }
                                     }
                                 })
                         }

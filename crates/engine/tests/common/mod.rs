@@ -390,7 +390,7 @@ impl World {
         let key = split(path);
         let content = match &self.local[&key].kind {
             LocalKind::File { content, .. } => content.clone(),
-            _ => panic!("not a file"),
+            LocalKind::Folder(_) | LocalKind::Unsupported(_) => panic!("not a file"),
         };
         let signature = self.signature(&content);
         if let LocalKind::File {
@@ -455,7 +455,7 @@ impl World {
             .filter(|(candidate, _)| candidate.starts_with(&key))
             .filter_map(|(_, node)| match &node.kind {
                 LocalKind::File { content, .. } => Some(content.clone()),
-                _ => None,
+                LocalKind::Folder(_) | LocalKind::Unsupported(_) => None,
             })
             .collect();
         self.local
@@ -1183,7 +1183,18 @@ impl World {
         let (vacates, local) = match action {
             Action::CreateLocalFolder { vacates, .. } => (vacates, true),
             Action::CreateRemoteFolder { vacates, .. } => (vacates, false),
-            _ => return,
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::TrashLocal { .. }
+            | Action::TrashRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => return,
         };
         for id in vacates {
             let Some(row) = self.synced.get_mut(&id.0) else {
@@ -1604,7 +1615,7 @@ impl World {
                         let node = self.local.remove(&trashed).unwrap();
                         let content = match node.kind {
                             LocalKind::File { content, .. } => Some(content),
-                            _ => None,
+                            LocalKind::Folder(_) | LocalKind::Unsupported(_) => None,
                         };
                         self.local_trash.push((join(&trashed), content));
                     }
@@ -1710,7 +1721,7 @@ impl World {
                     join(path),
                     match &node.kind {
                         LocalKind::File { content, .. } => Some(content.clone()),
-                        _ => None,
+                        LocalKind::Folder(_) | LocalKind::Unsupported(_) => None,
                     },
                 )
             })
@@ -1749,7 +1760,7 @@ impl World {
             .values()
             .filter_map(|node| match &node.kind {
                 LocalKind::File { content, .. } => Some(content.clone()),
-                _ => None,
+                LocalKind::Folder(_) | LocalKind::Unsupported(_) => None,
             })
             .collect();
         present.extend(

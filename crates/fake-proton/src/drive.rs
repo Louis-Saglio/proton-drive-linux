@@ -1489,7 +1489,7 @@ impl DriveBuilder {
                 .chain((last > 0).then(|| usize::try_from(last).unwrap_or(0)))
                 .collect()
             }
-            _ => content
+            FileBody::Declared(_) | FileBody::Content(..) => content
                 .chunks(options.block_size.max(1))
                 .map(<[u8]>::len)
                 .collect(),
@@ -1510,7 +1510,7 @@ impl DriveBuilder {
                 }
                 blocks
             }
-            _ => content
+            FileBody::Declared(_) | FileBody::Content(..) => content
                 .chunks(options.block_size.max(1))
                 .zip(1_u64..)
                 .map(|(chunk, index)| {

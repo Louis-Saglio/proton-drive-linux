@@ -343,7 +343,7 @@ impl World for Memory {
         };
         match item.nodes.get(&key)? {
             MemoryNode::File { content, .. } => Some(content.clone()),
-            _ => None,
+            MemoryNode::Folder { .. } | MemoryNode::Symlink { .. } => None,
         }
     }
 
@@ -385,7 +385,7 @@ fn observed<W: World>(world: &mut W) -> BTreeMap<String, (LocalInode, Option<Loc
                 identity: entry.identity,
                 signature: file.signature,
             }),
-            _ => None,
+            LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_) => None,
         };
         found.insert(full.clone(), (entry.identity, state));
         paths.push(full);

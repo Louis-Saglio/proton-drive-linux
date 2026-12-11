@@ -214,7 +214,18 @@ pub fn hold_deletions(
         match &planned.action {
             Action::TrashLocal { forgets, .. } => counts.local += forgets.len().max(1),
             Action::TrashRemote { forgets, .. } => counts.remote += forgets.len().max(1),
-            _ => {}
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::CreateLocalFolder { .. }
+            | Action::CreateRemoteFolder { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => {}
         }
     }
     let mass = (is_mass(counts.local, synced.len()) || is_mass(counts.remote, synced.len()))
@@ -241,7 +252,18 @@ pub fn hold_deletions(
             let cause = trash_cause(&planned.action)?;
             let node = match &planned.action {
                 Action::TrashLocal { node, .. } | Action::TrashRemote { node, .. } => *node,
-                _ => return None,
+                Action::Adopt { .. }
+                | Action::Forget { .. }
+                | Action::Upload { .. }
+                | Action::UploadRevision { .. }
+                | Action::Download { .. }
+                | Action::DownloadRevision { .. }
+                | Action::CreateLocalFolder { .. }
+                | Action::CreateRemoteFolder { .. }
+                | Action::MoveLocal { .. }
+                | Action::MoveRemote { .. }
+                | Action::RenameLocalToConflictCopy { .. }
+                | Action::ReportUnsyncable { .. } => return None,
             };
             let local = matches!(planned.action, Action::TrashLocal { .. });
             Some(
@@ -251,7 +273,18 @@ pub fn hold_deletions(
                     .filter(move |candidate| match &candidate.action {
                         Action::MoveLocal { node: moved, .. } => local && *moved == node,
                         Action::MoveRemote { node: moved, .. } => !local && *moved == node,
-                        _ => false,
+                        Action::Adopt { .. }
+                        | Action::Forget { .. }
+                        | Action::Upload { .. }
+                        | Action::UploadRevision { .. }
+                        | Action::Download { .. }
+                        | Action::DownloadRevision { .. }
+                        | Action::CreateLocalFolder { .. }
+                        | Action::CreateRemoteFolder { .. }
+                        | Action::TrashLocal { .. }
+                        | Action::TrashRemote { .. }
+                        | Action::RenameLocalToConflictCopy { .. }
+                        | Action::ReportUnsyncable { .. } => false,
                     })
                     .map(move |parking| (parking.id, cause)),
             )

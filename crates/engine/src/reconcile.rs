@@ -689,7 +689,11 @@ impl<'a> Planner<'a> {
     fn synced_node(&self, ix: Ix) -> Option<&'a SyncedNode> {
         match self.item(ix)?.origin {
             Origin::Synced(position) => self.synced.nodes().get(position),
-            _ => None,
+            Origin::LocalNew
+            | Origin::RemoteNew
+            | Origin::Paired
+            | Origin::ConflictCopy(_)
+            | Origin::Merged => None,
         }
     }
 
@@ -699,7 +703,11 @@ impl<'a> Planner<'a> {
                 *self.pairing.local_delta.get(position)?,
                 *self.pairing.remote_delta.get(position)?,
             )),
-            _ => None,
+            Origin::LocalNew
+            | Origin::RemoteNew
+            | Origin::Paired
+            | Origin::ConflictCopy(_)
+            | Origin::Merged => None,
         }
     }
 
@@ -784,14 +792,27 @@ impl<'a> Planner<'a> {
         match self.fate(ix)? {
             Fate::Live(live) => Some(&live.target),
             Fate::Candidate { target, .. } => Some(target),
-            _ => None,
+            Fate::Undecided
+            | Fate::Merged
+            | Fate::Frozen
+            | Fate::Deferred
+            | Fate::Forgotten
+            | Fate::Gone { .. }
+            | Fate::Pending { .. } => None,
         }
     }
 
     fn live(&self, ix: Ix) -> Option<&Live> {
         match self.fate(ix)? {
             Fate::Live(live) => Some(live),
-            _ => None,
+            Fate::Undecided
+            | Fate::Merged
+            | Fate::Frozen
+            | Fate::Deferred
+            | Fate::Forgotten
+            | Fate::Candidate { .. }
+            | Fate::Gone { .. }
+            | Fate::Pending { .. } => None,
         }
     }
 
@@ -822,7 +843,7 @@ impl<'a> Planner<'a> {
     fn local_file(&self, ix: Ix) -> Option<&'a crate::model::LocalFile> {
         match &self.entry(ix)?.kind {
             LocalEntryKind::File(file) => Some(file),
-            _ => None,
+            LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_) => None,
         }
     }
 
@@ -1074,7 +1095,11 @@ impl<'a> Planner<'a> {
     fn partner(&self, ix: Ix) -> Option<Ix> {
         match self.item(ix)?.origin {
             Origin::ConflictCopy(original) => Some(original),
-            _ => self.copies.get(&ix).copied(),
+            Origin::Synced(_)
+            | Origin::LocalNew
+            | Origin::RemoteNew
+            | Origin::Paired
+            | Origin::Merged => self.copies.get(&ix).copied(),
         }
     }
 
@@ -2047,7 +2072,14 @@ impl<'a> Scheduler<'a> {
                         .or_default()
                         .insert(op.item);
                 }
-                _ => {}
+                OpKind::Adopt
+                | OpKind::Forget
+                | OpKind::CreateLocal
+                | OpKind::CreateRemote
+                | OpKind::DownloadRevision
+                | OpKind::UploadRevision
+                | OpKind::TrashLocal
+                | OpKind::TrashRemote => {}
             }
         }
         scheduler
@@ -2094,7 +2126,11 @@ impl<'a> Scheduler<'a> {
                             if *place != live.target {
                                 ops.push(op(match item.origin {
                                     Origin::Synced(_) => OpKind::MoveLocal,
-                                    _ => OpKind::ConflictRename,
+                                    Origin::LocalNew
+                                    | Origin::RemoteNew
+                                    | Origin::Paired
+                                    | Origin::ConflictCopy(_)
+                                    | Origin::Merged => OpKind::ConflictRename,
                                 }));
                             }
                             if file && live.content == ContentFrom::Remote && item.remote.is_some()
@@ -2386,7 +2422,7 @@ impl<'a> Scheduler<'a> {
     fn row_dependency(&self, parent: Option<Ix>) -> Option<ActionId> {
         match self.row_of(parent)? {
             SyncedParentRef::CreatedBy(id) => Some(id),
-            _ => None,
+            SyncedParentRef::Root | SyncedParentRef::Node(_) => None,
         }
     }
 
@@ -2435,7 +2471,12 @@ impl<'a> Scheduler<'a> {
                 let side = match op.kind {
                     OpKind::MoveLocal | OpKind::ConflictRename | OpKind::CreateLocal => Side::Local,
                     OpKind::MoveRemote | OpKind::CreateRemote => Side::Remote,
-                    _ => return None,
+                    OpKind::Adopt
+                    | OpKind::Forget
+                    | OpKind::DownloadRevision
+                    | OpKind::UploadRevision
+                    | OpKind::TrashLocal
+                    | OpKind::TrashRemote => return None,
                 };
                 Some((side, self.planner.target(op.item)?.clone()))
             })
@@ -2447,7 +2488,13 @@ impl<'a> Scheduler<'a> {
             .filter_map(|&(op, reason)| match op.kind {
                 OpKind::MoveLocal | OpKind::TrashLocal => Some((op, Side::Local, reason)),
                 OpKind::MoveRemote | OpKind::TrashRemote => Some((op, Side::Remote, reason)),
-                _ => None,
+                OpKind::Adopt
+                | OpKind::Forget
+                | OpKind::ConflictRename
+                | OpKind::CreateLocal
+                | OpKind::CreateRemote
+                | OpKind::DownloadRevision
+                | OpKind::UploadRevision => None,
             })
             .filter(|(op, _, _)| !self.parked.contains(&op.item))
             .collect();
@@ -2605,7 +2652,15 @@ impl<'a> Scheduler<'a> {
             | Action::Download { place, .. }
             | Action::CreateLocalFolder { place, .. }
             | Action::CreateRemoteFolder { place, .. } => Some(place),
-            _ => None,
+            Action::Forget { .. }
+            | Action::UploadRevision { .. }
+            | Action::DownloadRevision { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::TrashLocal { .. }
+            | Action::TrashRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => None,
         };
         depends_on.extend(
             recorded
@@ -2667,7 +2722,14 @@ impl<'a> Scheduler<'a> {
         let side = match op.kind {
             OpKind::MoveLocal | OpKind::ConflictRename => Side::Local,
             OpKind::MoveRemote => Side::Remote,
-            _ => return,
+            OpKind::Adopt
+            | OpKind::Forget
+            | OpKind::CreateLocal
+            | OpKind::CreateRemote
+            | OpKind::DownloadRevision
+            | OpKind::UploadRevision
+            | OpKind::TrashLocal
+            | OpKind::TrashRemote => return,
         };
         if let Some(moves) = self.pending_moves.get_mut(&side) {
             moves.remove(&op.item);
@@ -2860,7 +2922,15 @@ impl Scheduler<'_> {
                         expected: self.planner.local_expectation(ix).ok_or(Blocked::Waiting)?,
                         completes: completes.clone(),
                     },
-                    _ => Action::RenameLocalToConflictCopy {
+                    OpKind::Adopt
+                    | OpKind::Forget
+                    | OpKind::ConflictRename
+                    | OpKind::CreateLocal
+                    | OpKind::CreateRemote
+                    | OpKind::DownloadRevision
+                    | OpKind::UploadRevision
+                    | OpKind::TrashLocal
+                    | OpKind::TrashRemote => Action::RenameLocalToConflictCopy {
                         from: self.local.path(ix).ok_or(Blocked::Waiting)?,
                         to: self.local.path_of(&target).ok_or(Blocked::Waiting)?,
                         expected: self.planner.local_expectation(ix).ok_or(Blocked::Waiting)?,

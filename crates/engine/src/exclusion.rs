@@ -235,7 +235,12 @@ fn check_synced(
         Delta::Deleted(DeletionProof::Excluded) => {
             return Err(SyncedNotExcludable::AlreadyExcluded);
         }
-        _ => return not_synced(path, Pending::ChangedInProtonDrive),
+        Delta::Moved
+        | Delta::Edited
+        | Delta::MovedAndEdited
+        | Delta::Deleted(_)
+        | Delta::Vacant
+        | Delta::Unknown(_) => return not_synced(path, Pending::ChangedInProtonDrive),
     }
     let folder = match (local_delta, pairing.local_entry(row.id)) {
         (Delta::Unchanged, Some(folder)) => folder,

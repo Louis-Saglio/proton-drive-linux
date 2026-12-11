@@ -26,6 +26,10 @@ What changes for pdrive users, version by version. Nothing has been released yet
 
 ### Fixed
 
+- A one-shot command (`pdrive put`, `pdrive get`, …) whose session ends while blocks are sent or
+  fetched, or at the commit, now says "Signed out … Sign in again" like at any other step, instead
+  of a technical error.
+
 - Right after a download, `pdrive status` no longer says `Syncing` for a few seconds: the daemon's
   own writes no longer come back to it as changes.
 - After a reboot, sync no longer stops with "the local folder was replaced by another folder" when

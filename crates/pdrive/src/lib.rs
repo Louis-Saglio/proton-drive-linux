@@ -19,18 +19,15 @@ use pdrive_proton::account::{
 use pdrive_proton::api::{ApiBase, ApiClient, LoopbackBaseError, NetworkPolicy};
 use pdrive_proton::crypto::VerificationResult;
 use pdrive_proton::drive::{
-    BatchOutcome, ChangeTrashStateError, CheckSandboxError, CreateFolderError, CreateFolderInError,
-    CreateTestFolderError, DeclaredCheck, DisplayPath, DownloadError, DownloadSeenError,
-    DriveClient, KeyChain, ListFolderError, ListedNode, MAX_NODES_PER_BATCH, ModificationTime,
-    MoveNodeError, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, ReadLinksError,
-    RemoteNode, RenameError, ResolvePathError, Resolved, RevisionPageError, SignatureFault,
-    SignedPart, TrashError, UploadError, UploadRevisionError, UploadRevisionSeenError,
-    create_test_folder, list_folder, open_my_files, resolve_path,
+    BatchOutcome, CreateFolderError, CreateFolderInError, CreateTestFolderError, DeclaredCheck,
+    DisplayPath, DriveClient, KeyChain, ListFolderError, ListedNode, MAX_NODES_PER_BATCH,
+    ModificationTime, MyFiles, NewName, NodeKind, NodeState, OpenMyFilesError, RemoteNode,
+    ResolvePathError, Resolved, SignatureFault, SignedPart, UploadError, create_test_folder,
+    list_folder, open_my_files, resolve_path,
 };
 use pdrive_proton::sandbox::{Sandbox, TEST_FOLDER_NAME};
 use pdrive_proton::session::{
-    AuthenticatedClient, FileSessionStore, NewClientError, OpenSessionFileError, RequestError,
-    SessionStore,
+    AuthenticatedClient, FileSessionStore, NewClientError, OpenSessionFileError, SessionStore,
 };
 
 mod cli;
@@ -690,7 +687,12 @@ impl ConnectWithError {
         match self {
             // Already a sentence of its own, with what to do.
             Self::Keyring(OpenSecretServiceStoreError::NotSignedIn) => self.to_string(),
-            _ => format!("Error: {self}"),
+            Self::ApiBase(_)
+            | Self::StateFolder(_)
+            | Self::SessionFile(_)
+            | Self::SessionLock(_)
+            | Self::Keyring(_)
+            | Self::Client(_) => format!("Error: {self}"),
         }
     }
 }
@@ -771,15 +773,19 @@ fn account_keys(client: &AuthenticatedClient) -> Result<AccountKeys, AccountKeys
     unlock_account_keys(client, &user.keys).map_err(AccountKeysError::Unlock)
 }
 
-fn unlock_error_message(error: &UnlockAccountKeysError) -> String {
+fn unlock_error_message(client: &AuthenticatedClient, error: &UnlockAccountKeysError) -> String {
     match error {
-        UnlockAccountKeysError::Request(RequestError::SessionExpired) => SIGNED_OUT.to_owned(),
         UnlockAccountKeysError::KeyChain(UnlockKeyChainError::WrongKeyPassphrase) => {
             "Error: the key passphrase of this session does not unlock the account keys. \
              Sign in again."
                 .to_owned()
         }
-        error => format!("Error: {error}"),
+        UnlockAccountKeysError::Request(_)
+        | UnlockAccountKeysError::Unexpected(_)
+        | UnlockAccountKeysError::NoServerTime
+        | UnlockAccountKeysError::KeyChain(
+            UnlockKeyChainError::NoActiveUserKey | UnlockKeyChainError::PrimaryUserKeyUnusable(_),
+        ) => proton_message(client, error, None, ""),
     }
 }
 
@@ -820,25 +826,19 @@ fn ls(
                 ..
             } = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let resolved = match resolve_path(client, &account, &my_files, &path) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(client, &error, None, ""));
                 }
             };
             let entries: Vec<RemoteNode> = match resolved.folder() {
                 Some(folder) => match list_folder(client, &account, &my_files, folder) {
                     Ok(children) => children.into_iter().map(ListedNode::into_node).collect(),
                     Err(error) => {
-                        return fail(
-                            stderr,
-                            &proton_message(&ProtonFailure::List(&error), None, ""),
-                        );
+                        return fail(stderr, &proton_message(client, &error, None, ""));
                     }
                 },
                 None if resolved.node().kind == NodeKind::Folder => {
@@ -864,110 +864,19 @@ fn ls(
     )
 }
 
-/// A failed operation on Proton Drive, as the one-shot commands show it ([`proton_message`]).
-enum ProtonFailure<'a> {
-    Resolve(&'a ResolvePathError),
-    List(&'a ListFolderError),
-    CreateFolder(&'a CreateFolderError),
-    Rename(&'a RenameError),
-    Move(&'a MoveNodeError),
-    Trash(&'a TrashError),
-    Download(&'a DownloadError),
-    Upload(&'a UploadError),
-    Revision(&'a UploadRevisionError),
-}
-
 /// What the user reads of `failure`: `Error: <context>: <failure><after>`. A session that expired
-/// meanwhile reads the same whatever operation it cut ([`SIGNED_OUT`]).
+/// meanwhile reads the same whatever operation it cut ([`SIGNED_OUT`]): the client says so, as
+/// it does to the daemon, whichever error carried the refusal.
 fn proton_message(
-    failure: &ProtonFailure<'_>,
+    client: &AuthenticatedClient,
+    failure: &dyn fmt::Display,
     context: Option<&dyn fmt::Display>,
     after: &str,
 ) -> String {
-    let expired = |error: &RequestError| matches!(error, RequestError::SessionExpired);
-    let read =
-        |error: &ReadLinksError| matches!(error, ReadLinksError::Request(error) if expired(error));
-    let ancestry =
-        |error: &CheckSandboxError| matches!(error, CheckSandboxError::Read(error) if read(error));
-    let listing = |error: &ListFolderError| matches!(error, ListFolderError::Request(error) if expired(error));
-    let (lost, shown): (bool, &dyn fmt::Display) = match failure {
-        ProtonFailure::Resolve(error) => (
-            matches!(error, ResolvePathError::List(error) if listing(error)),
-            error,
-        ),
-        ProtonFailure::List(error) => (listing(error), error),
-        ProtonFailure::CreateFolder(error) => (
-            match error {
-                CreateFolderError::Ancestry(error) => ancestry(error),
-                CreateFolderError::Create(CreateFolderInError::Request(error)) => expired(error),
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Rename(error) => (
-            match error {
-                RenameError::Ancestry(error) => ancestry(error),
-                RenameError::Read(error) => read(error),
-                RenameError::Request(error) => expired(error),
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Move(error) => (
-            match error {
-                MoveNodeError::Ancestry(error) => ancestry(error),
-                MoveNodeError::Read(error) => read(error),
-                MoveNodeError::Request(error) => expired(error),
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Trash(error) => (
-            match &error.0 {
-                ChangeTrashStateError::Ancestry(error) => ancestry(error),
-                ChangeTrashStateError::Read(error) => read(error),
-                ChangeTrashStateError::Request(error) => expired(error),
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Download(error) => (
-            match error {
-                DownloadError::Seen(DownloadSeenError::Ancestry(error)) => ancestry(error),
-                DownloadError::Seen(DownloadSeenError::Read(error)) => read(error),
-                DownloadError::Seen(DownloadSeenError::Page(RevisionPageError::Request(error))) => {
-                    expired(error)
-                }
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Upload(error) => (
-            match error {
-                UploadError::DraftRefused(error) => expired(error),
-                UploadError::Ancestry(error) => ancestry(error),
-                _ => false,
-            },
-            error,
-        ),
-        ProtonFailure::Revision(error) => (
-            match error {
-                UploadRevisionError::Seen(UploadRevisionSeenError::DraftRefused {
-                    error, ..
-                }) => expired(error),
-                UploadRevisionError::Seen(UploadRevisionSeenError::Read(error)) => read(error),
-                UploadRevisionError::Seen(UploadRevisionSeenError::Ancestry(error)) => {
-                    ancestry(error)
-                }
-                _ => false,
-            },
-            error,
-        ),
-    };
-    match (lost, context) {
+    match (client.is_signed_out(), context) {
         (true, _) => SIGNED_OUT.to_owned(),
-        (false, Some(context)) => format!("Error: {context}: {shown}{after}"),
-        (false, None) => format!("Error: {shown}{after}"),
+        (false, Some(context)) => format!("Error: {context}: {failure}{after}"),
+        (false, None) => format!("Error: {failure}{after}"),
     }
 }
 
@@ -989,16 +898,14 @@ enum OpenRemoteError {
 
 impl OpenRemoteError {
     /// What a command prints.
-    fn message(&self) -> String {
+    fn message(&self, client: &AuthenticatedClient) -> String {
         match self {
-            Self::AccountKeys(AccountKeysError::Fetch(FetchUserInfoError::Request(
-                RequestError::SessionExpired,
-            )))
-            | Self::MyFiles(OpenMyFilesError::Request(RequestError::SessionExpired)) => {
-                SIGNED_OUT.to_owned()
+            Self::AccountKeys(AccountKeysError::Unlock(error)) => {
+                unlock_error_message(client, error)
             }
-            Self::AccountKeys(AccountKeysError::Unlock(error)) => unlock_error_message(error),
-            _ => format!("Error: {self}"),
+            Self::AccountKeys(AccountKeysError::Fetch(_)) | Self::MyFiles(_) => {
+                proton_message(client, self, None, "")
+            }
         }
     }
 }
@@ -1081,13 +988,13 @@ enum ReachError {
 impl ReachError {
     /// What a command prints; `missing` says what the missing test folder stops (writing,
     /// downloading).
-    fn message(&self, missing: &str) -> String {
+    fn message(&self, client: &AuthenticatedClient, missing: &str) -> String {
         match self {
             Self::TestFolderMissing => format!("Error: {missing}"),
-            Self::Find(FindTestFolderError::List(error)) => {
-                proton_message(&ProtonFailure::List(error), None, "")
-            }
-            Self::Find(error) => format!("Error: {error}"),
+            Self::Find(FindTestFolderError::List(error)) => proton_message(client, error, None, ""),
+            Self::Find(
+                error @ (FindTestFolderError::NotAFolder | FindTestFolderError::Ambiguous),
+            ) => format!("Error: {error}"),
         }
     }
 }
@@ -1128,9 +1035,9 @@ enum FolderAtError {
 
 impl FolderAtError {
     /// What a command prints.
-    fn message(&self) -> String {
+    fn message(&self, client: &AuthenticatedClient) -> String {
         match self {
-            Self::Resolve(error) => proton_message(&ProtonFailure::Resolve(error), None, ""),
+            Self::Resolve(error) => proton_message(client, error, None, ""),
             Self::Unreadable(_) | Self::NotAFolder(_) => format!("Error: {self}"),
         }
     }
@@ -1189,7 +1096,7 @@ fn mkdir(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let created = if remote.origin == Origin::Imported
                 && parent_path.is_root()
@@ -1205,17 +1112,22 @@ fn mkdir(
                             })
                     }
                     Err(error) => {
-                        return fail(stderr, &ReachError::Find(error).message(NO_TEST_FOLDER));
+                        return fail(
+                            stderr,
+                            &ReachError::Find(error).message(remote.client, NO_TEST_FOLDER),
+                        );
                     }
                 }
             } else {
                 let reach = match reach(&remote) {
                     Ok(reach) => reach,
-                    Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+                    Err(error) => {
+                        return fail(stderr, &error.message(remote.client, NO_TEST_FOLDER));
+                    }
                 };
                 let parent = match folder_at(&remote, &parent_path) {
                     Ok(parent) => parent,
-                    Err(error) => return fail(stderr, &error.message()),
+                    Err(error) => return fail(stderr, &error.message(remote.client)),
                 };
                 let Some(folder) = parent.folder() else {
                     return fail(stderr, &format!("Error: {parent_path}: not a folder"));
@@ -1232,7 +1144,7 @@ fn mkdir(
                 }
                 Err(error) => fail(
                     stderr,
-                    &proton_message(&ProtonFailure::CreateFolder(&error), Some(&path), ""),
+                    &proton_message(remote.client, &error, Some(&path), ""),
                 ),
             }
         },
@@ -1266,24 +1178,21 @@ fn mv(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let reach = match reach(&remote) {
                 Ok(reach) => reach,
-                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+                Err(error) => return fail(stderr, &error.message(remote.client, NO_TEST_FOLDER)),
             };
             let source_parent = match folder_at(&remote, &source_parent_path) {
                 Ok(parent) => parent,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(remote.client)),
             };
             let node = match resolve_path(remote.client, &remote.account, &remote.my_files, &source)
             {
                 Ok(resolved) => resolved.node().clone(),
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             // Like mv(1): into a folder that exists, keeping the name; otherwise to the new name.
@@ -1308,14 +1217,11 @@ fn mv(
                     };
                     match folder_at(&remote, &parent_path) {
                         Ok(parent) => (parent, last.to_owned(), destination.to_string()),
-                        Err(error) => return fail(stderr, &error.message()),
+                        Err(error) => return fail(stderr, &error.message(remote.client)),
                     }
                 }
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             let name = match NewName::new(target_name) {
@@ -1326,23 +1232,24 @@ fn mv(
                 return fail(stderr, "Error: a folder on the way cannot be opened");
             };
             let drive = drive(&remote, &reach);
-            let failed =
-                if from.link_id() == to.link_id() {
-                    if node
-                        .name
-                        .as_ref()
-                        .is_ok_and(|current| current.as_str() == name.as_str())
-                    {
-                        return fail(stderr, "Error: source and destination are the same");
-                    }
-                    drive.rename(&node, from, &name).err().map(|error| {
-                        proton_message(&ProtonFailure::Rename(&error), Some(&source), "")
-                    })
-                } else {
-                    drive.move_node(&node, from, to, &name).err().map(|error| {
-                        proton_message(&ProtonFailure::Move(&error), Some(&source), "")
-                    })
-                };
+            let failed = if from.link_id() == to.link_id() {
+                if node
+                    .name
+                    .as_ref()
+                    .is_ok_and(|current| current.as_str() == name.as_str())
+                {
+                    return fail(stderr, "Error: source and destination are the same");
+                }
+                drive
+                    .rename(&node, from, &name)
+                    .err()
+                    .map(|error| proton_message(remote.client, &error, Some(&source), ""))
+            } else {
+                drive
+                    .move_node(&node, from, to, &name)
+                    .err()
+                    .map(|error| proton_message(remote.client, &error, Some(&source), ""))
+            };
             match failed {
                 None => {
                     writeln!(stdout, "Moved {source} to {target_path}")
@@ -1395,15 +1302,20 @@ fn get(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let reach = match reach(&remote) {
                 Ok(reach) => reach,
-                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER_TO_READ)),
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &error.message(remote.client, NO_TEST_FOLDER_TO_READ),
+                    );
+                }
             };
             let parent = match folder_at(&remote, &parent_path) {
                 Ok(parent) => parent,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(remote.client)),
             };
             let file = match resolve_path(remote.client, &remote.account, &remote.my_files, &source)
             {
@@ -1412,10 +1324,7 @@ fn get(
                 }
                 Ok(resolved) => resolved.node().clone(),
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             let Some(folder) = parent.folder() else {
@@ -1432,7 +1341,8 @@ fn get(
                     return fail(
                         stderr,
                         &proton_message(
-                            &ProtonFailure::Download(&error),
+                            remote.client,
+                            &error,
                             Some(&source),
                             "; nothing was written",
                         ),
@@ -1557,11 +1467,16 @@ fn put(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let reach = match reach(&remote) {
                 Ok(reach) => reach,
-                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER_TO_WRITE)),
+                Err(error) => {
+                    return fail(
+                        stderr,
+                        &error.message(remote.client, NO_TEST_FOLDER_TO_WRITE),
+                    );
+                }
             };
             // Like cp(1): into a folder that exists, under the file's own name; otherwise to that
             // name.
@@ -1587,10 +1502,7 @@ fn put(
                     }
                 },
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             let target = if parent_path.is_root() {
@@ -1606,7 +1518,7 @@ fn put(
             }
             let parent = match folder_at(&remote, &parent_path) {
                 Ok(parent) => parent,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(remote.client)),
             };
             let Some(folder) = parent.folder() else {
                 return fail(stderr, "Error: the destination folder cannot be opened");
@@ -1645,7 +1557,7 @@ fn put(
                                     Err(error) => {
                                         return fail(
                                             stderr,
-                                            &proton_message(&ProtonFailure::List(&error), None, ""),
+                                            &proton_message(remote.client, &error, None, ""),
                                         );
                                     }
                                 }
@@ -1656,11 +1568,7 @@ fn put(
                             Err(error) => {
                                 return fail(
                                     stderr,
-                                    &proton_message(
-                                        &ProtonFailure::Upload(&error),
-                                        Some(&target),
-                                        "",
-                                    ),
+                                    &proton_message(remote.client, &error, Some(&target), ""),
                                 );
                             }
                         }
@@ -1697,7 +1605,7 @@ fn put(
                     Err(error) => {
                         return fail(
                             stderr,
-                            &proton_message(&ProtonFailure::Revision(&error), Some(&target), ""),
+                            &proton_message(remote.client, &error, Some(&target), ""),
                         );
                     }
                 }
@@ -1761,11 +1669,11 @@ fn rm(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let reach = match reach(&remote) {
                 Ok(reach) => reach,
-                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+                Err(error) => return fail(stderr, &error.message(remote.client, NO_TEST_FOLDER)),
             };
             // Every path is found before anything is trashed: one that is missing stops them all.
             let mut nodes: Vec<(DisplayPath, RemoteNode)> = Vec::with_capacity(parsed.len());
@@ -1776,10 +1684,7 @@ fn rm(
                         nodes.push((path, node));
                     }
                     Err(error) => {
-                        return fail(
-                            stderr,
-                            &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                        );
+                        return fail(stderr, &proton_message(remote.client, &error, None, ""));
                     }
                 }
             }
@@ -1787,10 +1692,7 @@ fn rm(
             let outcomes = match drive(&remote, &reach).trash(&targets) {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Trash(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             let mut exit = Exit::Success;
@@ -1799,7 +1701,10 @@ fn rm(
                     BatchOutcome::Done => {
                         writeln!(stdout, "Moved to trash: {path}").map_err(RunError::Output)?;
                     }
-                    other => {
+                    other @ (BatchOutcome::Vanished
+                    | BatchOutcome::Changed
+                    | BatchOutcome::Refused(_)
+                    | BatchOutcome::Unknown) => {
                         exit = Exit::Failure;
                         let reason = match other {
                             BatchOutcome::Vanished => "it no longer exists".to_owned(),
@@ -2047,7 +1952,7 @@ fn init(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             // An imported session only ever writes in the test folder: it only syncs below it.
             if remote.origin == Origin::Imported
@@ -2062,11 +1967,11 @@ fn init(
                 return Ok(Exit::Usage);
             }
             if let Err(error) = reach(&remote) {
-                return fail(stderr, &error.message(NO_TEST_FOLDER));
+                return fail(stderr, &error.message(remote.client, NO_TEST_FOLDER));
             }
             let folder = match folder_at(&remote, &remote_path) {
                 Ok(folder) => folder,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(remote.client)),
             };
             if let Err(error) = std::fs::create_dir_all(&local) {
                 return fail(stderr, &format!("Error: {}: {error}", local.display()));
@@ -2235,11 +2140,11 @@ fn sync(
         |connected, stdout, stderr| {
             let remote = match open_remote(connected) {
                 Ok(remote) => remote,
-                Err(error) => return fail(stderr, &error.message()),
+                Err(error) => return fail(stderr, &error.message(&connected.client)),
             };
             let reach = match reach(&remote) {
                 Ok(reach) => reach,
-                Err(error) => return fail(stderr, &error.message(NO_TEST_FOLDER)),
+                Err(error) => return fail(stderr, &error.message(remote.client, NO_TEST_FOLDER)),
             };
             let root = match resolve_path(
                 remote.client,
@@ -2253,10 +2158,7 @@ fn sync(
                     return fail(stderr, &stopped(RootProblem::RemoteRootMissing));
                 }
                 Err(error) => {
-                    return fail(
-                        stderr,
-                        &proton_message(&ProtonFailure::Resolve(&error), None, ""),
-                    );
+                    return fail(stderr, &proton_message(remote.client, &error, None, ""));
                 }
             };
             if root.node().link_id.as_str() != &*settings.remote_root.link.0 {
@@ -2623,10 +2525,7 @@ fn account_summary(
 ) -> Result<Exit, RunError> {
     let user = match fetch_user_info(client) {
         Ok(user) => user,
-        Err(FetchUserInfoError::Request(RequestError::SessionExpired)) => {
-            return fail(stderr, SIGNED_OUT);
-        }
-        Err(error) => return fail(stderr, &format!("Error: {error}")),
+        Err(error) => return fail(stderr, &proton_message(client, &error, None, "")),
     };
     writeln!(stdout, "Logged in as {}", user.name.as_str()).map_err(RunError::Output)?;
     writeln!(
@@ -2638,7 +2537,7 @@ fn account_summary(
     .map_err(RunError::Output)?;
     let keys = match unlock_account_keys(client, &user.keys) {
         Ok(keys) => keys,
-        Err(error) => return fail(stderr, &unlock_error_message(&error)),
+        Err(error) => return fail(stderr, &unlock_error_message(client, &error)),
     };
     writeln!(
         stdout,

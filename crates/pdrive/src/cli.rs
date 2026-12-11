@@ -606,7 +606,15 @@ impl ExcludeHereError {
         match self {
             // Already a sentence of its own, with what to do.
             Self::NotSetUp => self.to_string(),
-            _ => format!("Error: {self}"),
+            Self::Open(_)
+            | Self::Settings(_)
+            | Self::List(_)
+            | Self::Remove(_)
+            | Self::DataHome(_)
+            | Self::LocalRootMissing(_)
+            | Self::Local(_)
+            | Self::Resume(_)
+            | Self::Add(_) => format!("Error: {self}"),
         }
     }
 }

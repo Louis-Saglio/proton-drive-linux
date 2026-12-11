@@ -253,7 +253,12 @@ struct Run<'a> {
 fn failure_of(error: &RequestError) -> Option<&ApiFailure> {
     match error {
         RequestError::Send(SendError::Api { failure, .. }) => Some(failure),
-        _ => None,
+        RequestError::SessionExpired
+        | RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_) => None,
     }
 }
 

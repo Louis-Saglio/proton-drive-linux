@@ -388,7 +388,25 @@ fn a_cut_during_a_block_deletes_the_draft_and_leaves_nothing_visible() {
             );
             assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
-        other => panic!("{other:?}"),
+        other @ (UploadError::Sandbox(_)
+        | UploadError::Unauthenticated(_)
+        | UploadError::Ancestry(_)
+        | UploadError::ParentHashKey(_)
+        | UploadError::NoServerTime
+        | UploadError::NoSigningKey
+        | UploadError::FileKey(_)
+        | UploadError::Passphrase(_)
+        | UploadError::Name(_)
+        | UploadError::ContentKey(_)
+        | UploadError::Route(_)
+        | UploadError::AlreadyExists { .. }
+        | UploadError::DraftByOtherClient { .. }
+        | UploadError::OwnDraftNotCleared { .. }
+        | UploadError::ParentNotFound
+        | UploadError::DraftRefused(_)
+        | UploadError::DraftUnknown(_)
+        | UploadError::UnexpectedDraft { .. }
+        | UploadError::CommitUnconfirmed { .. }) => panic!("{other:?}"),
     }
     assert!(
         error.to_string().contains("nothing was left behind"),
@@ -517,7 +535,25 @@ fn a_commit_lost_before_it_happened_is_reported_as_not_committed() {
                 "{read_back:?}"
             );
         }
-        other => panic!("{other:?}"),
+        other @ (UploadError::Sandbox(_)
+        | UploadError::Unauthenticated(_)
+        | UploadError::Ancestry(_)
+        | UploadError::ParentHashKey(_)
+        | UploadError::NoServerTime
+        | UploadError::NoSigningKey
+        | UploadError::FileKey(_)
+        | UploadError::Passphrase(_)
+        | UploadError::Name(_)
+        | UploadError::ContentKey(_)
+        | UploadError::Route(_)
+        | UploadError::AlreadyExists { .. }
+        | UploadError::DraftByOtherClient { .. }
+        | UploadError::OwnDraftNotCleared { .. }
+        | UploadError::ParentNotFound
+        | UploadError::DraftRefused(_)
+        | UploadError::DraftUnknown(_)
+        | UploadError::UnexpectedDraft { .. }
+        | UploadError::Aborted { .. }) => panic!("{other:?}"),
     }
     assert!(
         error.to_string().contains("nothing was sent again"),
@@ -557,7 +593,25 @@ fn a_commit_lost_before_it_happened_is_not_committed_whatever_the_draft_state_sa
                 "{read_back:?}"
             );
         }
-        other => panic!("{other:?}"),
+        other @ (UploadError::Sandbox(_)
+        | UploadError::Unauthenticated(_)
+        | UploadError::Ancestry(_)
+        | UploadError::ParentHashKey(_)
+        | UploadError::NoServerTime
+        | UploadError::NoSigningKey
+        | UploadError::FileKey(_)
+        | UploadError::Passphrase(_)
+        | UploadError::Name(_)
+        | UploadError::ContentKey(_)
+        | UploadError::Route(_)
+        | UploadError::AlreadyExists { .. }
+        | UploadError::DraftByOtherClient { .. }
+        | UploadError::OwnDraftNotCleared { .. }
+        | UploadError::ParentNotFound
+        | UploadError::DraftRefused(_)
+        | UploadError::DraftUnknown(_)
+        | UploadError::UnexpectedDraft { .. }
+        | UploadError::Aborted { .. }) => panic!("{other:?}"),
     }
     assert_eq!(opened.count(is_draft_deletion), 0);
 }

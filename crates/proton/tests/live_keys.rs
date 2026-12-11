@@ -33,7 +33,13 @@ fn stop_on_request_error(step: &str, error: &RequestError, refreshes: u32) -> ! 
         {
             panic!("STOP ({step}): human verification required (9001): {failure}")
         }
-        other => panic!("STOP ({step}): unexpected answer (refreshes: {refreshes}): {other}"),
+        other @ (RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_)) => {
+            panic!("STOP ({step}): unexpected answer (refreshes: {refreshes}): {other}")
+        }
     }
 }
 

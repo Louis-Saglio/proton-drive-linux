@@ -466,7 +466,14 @@ impl DiskFs {
                 FileType::RegularFile if same_file_system => {
                     SnapshotEntry::File(facts.file_state()?)
                 }
-                _ => SnapshotEntry::Other(facts.identity.inode),
+                FileType::RegularFile
+                | FileType::Directory
+                | FileType::Symlink
+                | FileType::Fifo
+                | FileType::Socket
+                | FileType::CharacterDevice
+                | FileType::BlockDevice
+                | FileType::Unknown => SnapshotEntry::Other(facts.identity.inode),
             };
             into.insert(path, entry);
         }

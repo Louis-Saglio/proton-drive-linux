@@ -333,7 +333,7 @@ impl HashPolicy {
                     local: LocalFileBinding::Bound(state),
                     ..
                 }) => Some((state.identity, state.signature)),
-                _ => None,
+                SyncedKind::Folder { .. } | SyncedKind::File(_) => None,
             })
             .collect();
         Self {

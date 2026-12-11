@@ -198,7 +198,13 @@ fn failure(error: dbus_secret_service::Error) -> KeyringFailure {
             KeyringFailure::Locked
         }
         dbus_secret_service::Error::Unavailable => KeyringFailure::Unreachable(error.to_string()),
-        other => KeyringFailure::Failed(other.to_string()),
+        other @ (dbus_secret_service::Error::Crypto(_)
+        | dbus_secret_service::Error::Path(_)
+        | dbus_secret_service::Error::Parse
+        | dbus_secret_service::Error::Dbus(_)
+        | dbus_secret_service::Error::NoResult
+        | dbus_secret_service::Error::UnsupportedSecretFormat
+        | _) => KeyringFailure::Failed(other.to_string()),
     }
 }
 
@@ -360,7 +366,15 @@ fn write(
                 .get_default_collection()
                 .map_err(|error| match error {
                     dbus_secret_service::Error::NoResult => WriteSessionError::NoDefaultCollection,
-                    other => failed(other),
+                    other @ (dbus_secret_service::Error::Crypto(_)
+                    | dbus_secret_service::Error::Path(_)
+                    | dbus_secret_service::Error::Parse
+                    | dbus_secret_service::Error::Dbus(_)
+                    | dbus_secret_service::Error::Locked
+                    | dbus_secret_service::Error::Prompt
+                    | dbus_secret_service::Error::Unavailable
+                    | dbus_secret_service::Error::UnsupportedSecretFormat
+                    | _) => failed(other),
                 })?;
             if collection.is_locked().map_err(failed)? {
                 match prompting {

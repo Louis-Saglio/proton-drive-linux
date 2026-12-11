@@ -189,7 +189,12 @@ fn spec() -> FileSpec {
 fn api_code(error: &RequestError) -> Option<ApiCode> {
     match error {
         RequestError::Send(SendError::Api { failure, .. }) => failure.code,
-        _ => None,
+        RequestError::SessionExpired
+        | RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_) => None,
     }
 }
 

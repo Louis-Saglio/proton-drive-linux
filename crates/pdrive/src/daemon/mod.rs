@@ -123,7 +123,15 @@ impl Log {
 fn log_status(headline: &Headline) {
     let line = match headline {
         Headline::Offline(reason) => format!("Status: Offline ({reason})"),
-        headline => format!("Status: {headline}"),
+        headline @ (Headline::NotRunning
+        | Headline::Starting
+        | Headline::UpToDate
+        | Headline::Syncing(_)
+        | Headline::Paused
+        | Headline::WaitingForConfirmation(_)
+        | Headline::Incomplete(_)
+        | Headline::NeedsAttention(_)
+        | Headline::Error(_)) => format!("Status: {headline}"),
     };
     match headline {
         Headline::Error(_) => Log::error(&line),
@@ -145,7 +153,13 @@ fn headline_key(headline: &Headline) -> (StatusState, Option<String>) {
         Headline::Offline(reason) | Headline::NeedsAttention(reason) | Headline::Error(reason) => {
             Some(reason.clone())
         }
-        _ => None,
+        Headline::NotRunning
+        | Headline::Starting
+        | Headline::UpToDate
+        | Headline::Syncing(_)
+        | Headline::Paused
+        | Headline::WaitingForConfirmation(_)
+        | Headline::Incomplete(_) => None,
     };
     (StatusState::of(headline), reason)
 }
@@ -211,7 +225,12 @@ impl Interrupt for StopRequested {
             {
                 Proceed::Crash
             }
-            _ => Proceed::Continue,
+            Boundary::BeforeIntent
+            | Boundary::BeforeEffect
+            | Boundary::AfterEffect
+            | Boundary::AfterTransaction
+            | Boundary::BeforeMirrorWrite
+            | Boundary::AfterMirrorWrite => Proceed::Continue,
         }
     }
 }
@@ -287,7 +306,26 @@ fn open_target(connected: &Connected) -> Opened<'_> {
                 OpenRemoteError::MyFiles(
                     OpenMyFilesError::NoDriveVolume | OpenMyFilesError::DriveLocked,
                 ) => ConnectionEnd::Attention(error.to_string()),
-                _ => ConnectionEnd::Refused(error.to_string()),
+                OpenRemoteError::AccountKeys(
+                    AccountKeysError::Fetch(FetchUserInfoError::Read(_))
+                    | AccountKeysError::Unlock(
+                        UnlockAccountKeysError::Unexpected(_)
+                        | UnlockAccountKeysError::NoServerTime
+                        | UnlockAccountKeysError::KeyChain(
+                            UnlockKeyChainError::NoActiveUserKey
+                            | UnlockKeyChainError::PrimaryUserKeyUnusable(_),
+                        ),
+                    ),
+                )
+                | OpenRemoteError::MyFiles(
+                    OpenMyFilesError::Unexpected { .. }
+                    | OpenMyFilesError::NoServerTime
+                    | OpenMyFilesError::UnknownShareAddress
+                    | OpenMyFilesError::ShareKey(_)
+                    | OpenMyFilesError::RootNotAFolder
+                    | OpenMyFilesError::RootLink(_)
+                    | OpenMyFilesError::RootKey(_),
+                ) => ConnectionEnd::Refused(error.to_string()),
             });
         }
     };
@@ -1080,7 +1118,17 @@ impl Control {
         let retry_soon = problems.iter().find_map(|problem| match problem {
             Problem::LocalKeptChanging(_) => Some(self.schedule.timings().settle_limit),
             Problem::NotSettled => Some(self.schedule.timings().error_retry),
-            _ => None,
+            Problem::Unsyncable { .. }
+            | Problem::Failed { .. }
+            | Problem::KeptChanging { .. }
+            | Problem::Unreadable { .. }
+            | Problem::LeftInTemporaries { .. }
+            | Problem::UnchangedLeftInTemporaries { .. }
+            | Problem::NotDurable { .. }
+            | Problem::StuckLeftover { .. }
+            | Problem::RemoteStillChecking(_)
+            | Problem::NotExcluded { .. }
+            | Problem::Unverified { .. } => None,
         });
         let follow_up = match self.follow_up() {
             Ok(follow_up) => [follow_up, retry_soon.map(|delay| now.plus(delay))]

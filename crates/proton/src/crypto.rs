@@ -181,7 +181,11 @@ pub(crate) fn of_generated_secret(
 ) -> VerificationResult {
     match verification {
         VerificationResult::Valid if !shape(plaintext) => VerificationResult::UnexpectedContent,
-        other => other,
+        other @ (VerificationResult::Valid
+        | VerificationResult::Invalid
+        | VerificationResult::NotSigned
+        | VerificationResult::NoKey
+        | VerificationResult::UnexpectedContent) => other,
     }
 }
 
@@ -221,7 +225,23 @@ impl LockedPrivateKey {
                 proton_rpgp::Error::KeyOperation(KeyOperationError::ValidatePublicParts(_)) => {
                     UnlockKeyError::Inconsistent
                 }
-                other => UnlockKeyError::Other(other.to_string()),
+                other @ (proton_rpgp::Error::KeyOperation(_)
+                | proton_rpgp::Error::KeyGeneration(_)
+                | proton_rpgp::Error::KeyValidation(_)
+                | proton_rpgp::Error::KeyModification(_)
+                | proton_rpgp::Error::KeyCertification(_)
+                | proton_rpgp::Error::Signing(_)
+                | proton_rpgp::Error::Decryption(_)
+                | proton_rpgp::Error::Encryption(_)
+                | proton_rpgp::Error::Verification(_)
+                | proton_rpgp::Error::Armor(_)
+                | proton_rpgp::Error::EncryptedMessage(_)
+                | proton_rpgp::Error::VerificationResultUtility(_)
+                | proton_rpgp::Error::ForwardingTransform(_)
+                | proton_rpgp::Error::ForwardingInstance(_)
+                | proton_rpgp::Error::ForwardingKeyGeneration(_)) => {
+                    UnlockKeyError::Other(other.to_string())
+                }
             })?;
         let public = PublicKey(secret.as_public_key().clone());
         Ok(UnlockedPrivateKey { secret, public })
@@ -1039,7 +1059,24 @@ pub fn srp_proofs(
         proton_srp::SRPError::ModulusVerify(_) | proton_srp::SRPError::InvalidModulus(_) => {
             SrpProofsError::ModulusRejected(error.to_string())
         }
-        other => SrpProofsError::InvalidChallenge(other.to_string()),
+        other @ (proton_srp::SRPError::Base64Decode(_)
+        | proton_srp::SRPError::BcryptError(_)
+        | proton_srp::SRPError::MissingUsername(_)
+        | proton_srp::SRPError::PassordHashFailed(_)
+        | proton_srp::SRPError::InvalidMultiplier
+        | proton_srp::SRPError::InvalidScramblingParameter
+        | proton_srp::SRPError::InvalidSalt(_)
+        | proton_srp::SRPError::InvalidVerifier
+        | proton_srp::SRPError::InvalidGenerator
+        | proton_srp::SRPError::InvalidServerEphemeral
+        | proton_srp::SRPError::InvalidClientEphemeral
+        | proton_srp::SRPError::InvalidClientProof
+        | proton_srp::SRPError::InvalidServerState
+        | proton_srp::SRPError::CannotFindClientSecret
+        | proton_srp::SRPError::UnsupportedVersion
+        | proton_srp::SRPError::FailedToGenerateClientSecret) => {
+            SrpProofsError::InvalidChallenge(other.to_string())
+        }
     };
     // Versions 3 and 4 hash without the username (`pmhash.rs:189-207`).
     let auth = proton_srp::SRPAuth::with_pgp(

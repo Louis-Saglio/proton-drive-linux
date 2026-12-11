@@ -146,7 +146,9 @@ impl World {
             match outcome.unwrap_or_else(|error| panic!("{context}: {error}")) {
                 Outcome::UpToDate => return,
                 Outcome::Incomplete => {}
-                other => panic!("{context}: {other:?}"),
+                other @ (Outcome::WaitingForConfirmation(_) | Outcome::Stopped(_)) => {
+                    panic!("{context}: {other:?}")
+                }
             }
         }
         panic!(

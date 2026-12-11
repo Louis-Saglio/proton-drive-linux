@@ -382,7 +382,18 @@ impl Problem {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Unverified { .. } => "Warning",
-            _ => "Not synced",
+            Self::Unsyncable { .. }
+            | Self::Failed { .. }
+            | Self::KeptChanging { .. }
+            | Self::Unreadable { .. }
+            | Self::LeftInTemporaries { .. }
+            | Self::UnchangedLeftInTemporaries { .. }
+            | Self::NotDurable { .. }
+            | Self::StuckLeftover { .. }
+            | Self::LocalKeptChanging(_)
+            | Self::NotSettled
+            | Self::RemoteStillChecking(_)
+            | Self::NotExcluded { .. } => "Not synced",
         }
     }
 
@@ -1381,7 +1392,10 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 PublishNewError::Taken(_) | PublishNewError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (PublishNewError::Reserved(_)
+                                | PublishNewError::Io { .. }) => {
+                                    Effecting::Failed(error.to_string())
+                                }
                             },
                         )?;
                         Ok((local, sha1))
@@ -1454,7 +1468,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 ReplaceError::TargetChanged(_) | ReplaceError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (ReplaceError::Reserved(_) | ReplaceError::Io { .. }) => {
+                                    Effecting::Failed(error.to_string())
+                                }
                             })?;
                         Ok((replaced, sha1))
                     })?;
@@ -1563,7 +1579,10 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 CreateDirError::Taken(_) | CreateDirError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (CreateDirError::Reserved(_)
+                                | CreateDirError::Io { .. }) => {
+                                    Effecting::Failed(error.to_string())
+                                }
                             })
                     },
                 )?;
@@ -1703,7 +1722,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 | MoveError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (MoveError::Reserved(_) | MoveError::Io { .. }) => {
+                                    Effecting::Failed(error.to_string())
+                                }
                             })
                     })?;
                 let (intent, ()) = match attempt {
@@ -1820,7 +1841,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 TrashError::Changed(_) | TrashError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (TrashError::Reserved(_)
+                                | TrashError::NoTrash { .. }
+                                | TrashError::Io { .. }) => Effecting::Failed(error.to_string()),
                             })
                     })?;
                 let (intent, trashed) = match attempt {
@@ -1966,7 +1989,10 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                                 | RenameToConflictCopyError::ParentChanged(_) => {
                                     Effecting::Replan(error.to_string())
                                 }
-                                error => Effecting::Failed(error.to_string()),
+                                error @ (RenameToConflictCopyError::Reserved(_)
+                                | RenameToConflictCopyError::Io { .. }) => {
+                                    Effecting::Failed(error.to_string())
+                                }
                             })
                     })?;
                 let (intent, ()) = match attempt {
@@ -2039,7 +2065,9 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 OpenSourceError::SourceChanged(_) | OpenSourceError::ParentChanged(_) => {
                     Effecting::Replan(error.to_string())
                 }
-                error => Effecting::Failed(error.to_string()),
+                error @ (OpenSourceError::Reserved(_) | OpenSourceError::Io { .. }) => {
+                    Effecting::Failed(error.to_string())
+                }
             })?;
         let uploaded = send(self.remote, &mut reader)?;
         Ok((uploaded, *expected))
@@ -2217,7 +2245,18 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 Action::Upload { source, .. } | Action::UploadRevision { source, .. } => {
                     self.settling.contains(source)
                 }
-                _ => false,
+                Action::Adopt { .. }
+                | Action::Forget { .. }
+                | Action::Download { .. }
+                | Action::DownloadRevision { .. }
+                | Action::CreateLocalFolder { .. }
+                | Action::CreateRemoteFolder { .. }
+                | Action::MoveLocal { .. }
+                | Action::MoveRemote { .. }
+                | Action::TrashLocal { .. }
+                | Action::TrashRemote { .. }
+                | Action::RenameLocalToConflictCopy { .. }
+                | Action::ReportUnsyncable { .. } => false,
             };
             if settling
                 || planned
@@ -2612,7 +2651,17 @@ pub fn recover<L: LocalFs>(
         .iter()
         .filter_map(|recorded| match &recorded.intent.kind {
             IntentKind::RenameLocalToConflictCopy(copy) if copy.sets_aside.is_some() => Some(copy),
-            _ => None,
+            IntentKind::Upload
+            | IntentKind::UploadRevision
+            | IntentKind::Download
+            | IntentKind::DownloadRevision
+            | IntentKind::CreateLocalFolder
+            | IntentKind::CreateRemoteFolder
+            | IntentKind::MoveLocal
+            | IntentKind::MoveRemote
+            | IntentKind::TrashLocal
+            | IntentKind::TrashRemote
+            | IntentKind::RenameLocalToConflictCopy(_) => None,
         })
         .collect();
     // The row to set aside, the copy, and where the row's file was (the audit's subject).

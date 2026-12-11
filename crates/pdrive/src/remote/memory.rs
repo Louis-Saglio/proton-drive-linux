@@ -737,7 +737,9 @@ impl MemoryDrive {
                 parent: Some(self.my_files.clone()),
                 state: match self.root_status {
                     RemoteRootStatus::Trashed => PlacementState::Trashed,
-                    _ => PlacementState::Active,
+                    RemoteRootStatus::Active
+                    | RemoteRootStatus::OutsideMyFiles
+                    | RemoteRootStatus::Missing => PlacementState::Active,
                 },
             });
         }

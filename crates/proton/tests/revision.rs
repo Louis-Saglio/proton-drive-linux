@@ -536,7 +536,10 @@ fn a_verification_copy_of_another_content_key_stops_the_upload() {
             assert!(matches!(**cause, AbortCause::ContentKeyMismatch), "{cause}");
             assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
-        other => panic!("{other:?}"),
+        other @ (UploadRevisionError::Sandbox(_)
+        | UploadRevisionError::NotAFile
+        | UploadRevisionError::WrongParent
+        | UploadRevisionError::Seen(_)) => panic!("{other:?}"),
     }
     assert_eq!(opened.count(is_storage_upload), 0);
     assert_eq!(opened.count(is_commit), 0);
@@ -562,7 +565,10 @@ fn a_revision_committed_elsewhere_since_the_listing_stops_the_upload() {
         UploadRevisionError::Seen(UploadRevisionSeenError::RevisionChanged { current }) => {
             assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
         }
-        other => panic!("{other:?}"),
+        other @ (UploadRevisionError::Sandbox(_)
+        | UploadRevisionError::NotAFile
+        | UploadRevisionError::WrongParent
+        | UploadRevisionError::Seen(_)) => panic!("{other:?}"),
     }
     assert!(
         error.to_string().contains("nothing was uploaded"),
@@ -601,7 +607,10 @@ fn a_revision_committed_elsewhere_right_before_the_draft_is_refused_by_the_serve
         UploadRevisionError::Seen(UploadRevisionSeenError::RevisionChanged { current }) => {
             assert_eq!(current.as_ref().unwrap().as_str(), elsewhere);
         }
-        other => panic!("{other:?}"),
+        other @ (UploadRevisionError::Sandbox(_)
+        | UploadRevisionError::NotAFile
+        | UploadRevisionError::WrongParent
+        | UploadRevisionError::Seen(_)) => panic!("{other:?}"),
     }
     assert_eq!(opened.count(is_new_revision), 1);
     assert_eq!(opened.count(is_storage_upload), 0);
@@ -741,7 +750,10 @@ fn another_clients_revision_draft_is_a_typed_error_and_is_left_alone() {
             UploadRevisionError::Seen(UploadRevisionSeenError::DraftByOtherClient { draft }) => {
                 assert_eq!(draft.as_ref().unwrap().as_str(), theirs, "{client:?}");
             }
-            other => panic!("{client:?}: {other:?}"),
+            other @ (UploadRevisionError::Sandbox(_)
+            | UploadRevisionError::NotAFile
+            | UploadRevisionError::WrongParent
+            | UploadRevisionError::Seen(_)) => panic!("{client:?}: {other:?}"),
         }
         assert!(error.to_string().contains("try again later"), "{error}");
         assert_eq!(opened.count(is_revision_deletion), 0);
@@ -778,7 +790,10 @@ fn a_failure_halfway_deletes_our_revision_draft_and_keeps_the_file_as_it_was() {
             );
             assert!(matches!(draft, DraftCleanup::Deleted), "{draft:?}");
         }
-        other => panic!("{other:?}"),
+        other @ (UploadRevisionError::Sandbox(_)
+        | UploadRevisionError::NotAFile
+        | UploadRevisionError::WrongParent
+        | UploadRevisionError::Seen(_)) => panic!("{other:?}"),
     }
     // Read back as a draft before the deletion.
     let requests = opened.fake.requests();
@@ -837,7 +852,10 @@ fn a_commit_lost_before_it_happened_is_reported_and_its_draft_kept() {
                 "{read_back:?}"
             );
         }
-        other => panic!("{other:?}"),
+        other @ (UploadRevisionError::Sandbox(_)
+        | UploadRevisionError::NotAFile
+        | UploadRevisionError::WrongParent
+        | UploadRevisionError::Seen(_)) => panic!("{other:?}"),
     }
     assert_eq!(opened.count(is_commit), 1);
     // The caller decides: a commit that may still land is not pulled from under it.
@@ -1069,7 +1087,26 @@ fn our_draft_that_cannot_be_deleted_is_reported_and_nothing_else_happens() {
         UploadError::OwnDraftNotCleared {
             cleanup: DraftCleanup::Kept(_),
         } => {}
-        other => panic!("{other:?}"),
+        other @ (UploadError::Sandbox(_)
+        | UploadError::Unauthenticated(_)
+        | UploadError::Ancestry(_)
+        | UploadError::ParentHashKey(_)
+        | UploadError::NoServerTime
+        | UploadError::NoSigningKey
+        | UploadError::FileKey(_)
+        | UploadError::Passphrase(_)
+        | UploadError::Name(_)
+        | UploadError::ContentKey(_)
+        | UploadError::Route(_)
+        | UploadError::AlreadyExists { .. }
+        | UploadError::DraftByOtherClient { .. }
+        | UploadError::OwnDraftNotCleared { .. }
+        | UploadError::ParentNotFound
+        | UploadError::DraftRefused(_)
+        | UploadError::DraftUnknown(_)
+        | UploadError::UnexpectedDraft { .. }
+        | UploadError::Aborted { .. }
+        | UploadError::CommitUnconfirmed { .. }) => panic!("{other:?}"),
     }
     assert!(
         error

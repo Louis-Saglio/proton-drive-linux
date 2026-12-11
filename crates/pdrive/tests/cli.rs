@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 
 use fake_proton::{
     ContentOptions, Damage, Declared, DriveBuilder, FakeDrive, FakeProton, FakeUser, FileSpec,
-    IssuedTokens, RevisionSigner,
+    IssuedTokens, RecordedRequest, RevisionSigner,
 };
 
 fn pdrive() -> Command {
@@ -1087,6 +1087,89 @@ fn put_never_overwrites_and_never_writes_outside_the_test_folder() {
     assert_eq!(
         links, 8,
         "the 6 nodes made, the test folder, the one upload"
+    );
+}
+
+/// Whatever a command was doing when the session ended for good (its first request, blocks
+/// sent or fetched, a commit), it says the same thing: signed out, sign in again.
+#[test]
+fn a_session_that_ends_at_any_step_of_a_command_reads_signed_out() {
+    type Matcher = fn(&RecordedRequest) -> bool;
+    let first_request: Matcher = |request| request.path == "core/v4/users";
+    let block_sent: Matcher = |request| request.path == "storage/uploads";
+    let block_fetched: Matcher = |request| request.path == "storage/blocks";
+    let commit: Matcher = |request| request.method == "PUT" && request.path.contains("/revisions/");
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("notes.txt");
+    std::fs::write(&source, content(5_000, 4)).unwrap();
+    let source = source.to_str().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let downloads = downloads.path().to_str().unwrap();
+    let existing = "/proton-drive-linux-tests/existing.txt";
+    let cases: [(&str, Matcher, Vec<&str>); 6] = [
+        ("first request", first_request, vec!["ls", "/"]),
+        (
+            "blocks of a new file",
+            block_sent,
+            vec!["put", source, "/proton-drive-linux-tests"],
+        ),
+        (
+            "commit of a new file",
+            commit,
+            vec!["put", source, "/proton-drive-linux-tests"],
+        ),
+        (
+            "blocks of a new revision",
+            block_sent,
+            vec!["put", "--replace", source, existing],
+        ),
+        (
+            "commit of a new revision",
+            commit,
+            vec!["put", "--replace", source, existing],
+        ),
+        (
+            "blocks of a download",
+            block_fetched,
+            vec!["get", existing, downloads],
+        ),
+    ];
+    for (step, at, args) in cases {
+        let fake = fake_with_drive();
+        let tokens = fake.open_session();
+        let directory = tempfile::tempdir().unwrap();
+        let session = write_session_file(directory.path(), &tokens);
+        for setup in [
+            vec!["mkdir", "/proton-drive-linux-tests"],
+            vec!["put", source, existing],
+        ] {
+            let output = command(&fake, &session, &setup);
+            assert!(output.status.success(), "{step}: {}", text(&output.stderr));
+        }
+        let before = fake.requests().len();
+        // The request answers 401, and so does the refresh it triggers: the refresh token was
+        // revoked meanwhile.
+        fake.fail_matching(at, 401);
+        fake.fail_matching(|request| request.path == "auth/v4/refresh", 401);
+
+        let output = command(&fake, &session, &args);
+
+        assert!(
+            fake.requests()[before..].iter().any(at),
+            "{step}: the command never reached that step"
+        );
+        assert_eq!(output.status.code(), Some(1), "{step}");
+        assert_eq!(
+            text(&output.stderr),
+            "Signed out: the Proton session has expired or was revoked. Sign in again.\n",
+            "{step}"
+        );
+        assert_no_secret(&output, &tokens);
+    }
+    assert_eq!(
+        std::fs::read_dir(downloads).unwrap().count(),
+        0,
+        "a download cut by the end of the session writes nothing"
     );
 }
 

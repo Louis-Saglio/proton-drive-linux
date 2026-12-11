@@ -146,7 +146,7 @@ pub fn remove(
                 ));
                 continue;
             }
-            _ => {
+            Place::Root | Place::Reserved | Place::Excluded | Place::Unnameable(_) => {
                 refused.push(format!("{asked} is not excluded"));
                 continue;
             }
