@@ -1447,7 +1447,26 @@ impl ApiClient {
             // network failure: the server would send the same body again.
             return match ureq::Error::from(error) {
                 ureq::Error::BodyExceedsLimit(limit) => Outcome::TooLarge { status, limit },
-                other => Outcome::Transport(other),
+                other @ (ureq::Error::StatusCode(_)
+                | ureq::Error::Http(_)
+                | ureq::Error::BadUri(_)
+                | ureq::Error::Protocol(_)
+                | ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::RedirectFailed
+                | ureq::Error::InvalidProxyUrl
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::TooManyRedirects
+                | ureq::Error::Tls(_)
+                | ureq::Error::Pem(_)
+                | ureq::Error::Rustls(_)
+                | ureq::Error::RequireHttpsOnly(_)
+                | ureq::Error::LargeResponseHeader(..)
+                | ureq::Error::ConnectProxyFailed(_)
+                | ureq::Error::TlsRequired
+                | ureq::Error::Other(_)
+                | _) => Outcome::Transport(other),
             };
         }
         if let Request::Block { .. } = request {
@@ -1659,7 +1678,11 @@ fn retry_delay(
                     retry_after: Some(delay),
                     ..
                 } => *delay,
-                _ => policy.default_retry_after,
+                Outcome::Success(_)
+                | Outcome::Failure { .. }
+                | Outcome::Unreadable { .. }
+                | Outcome::TooLarge { .. }
+                | Outcome::Transport(_) => policy.default_retry_after,
             };
             Some(asked.min(policy.retry_after_cap))
         }

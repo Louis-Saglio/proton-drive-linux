@@ -203,7 +203,19 @@ fn edited_both_sides_differently_is_an_edit_conflict() {
         .iter()
         .find_map(|planned| match &planned.action {
             Action::RenameLocalToConflictCopy { sets_aside, .. } => Some(*sets_aside),
-            _ => None,
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::CreateLocalFolder { .. }
+            | Action::CreateRemoteFolder { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::TrashLocal { .. }
+            | Action::TrashRemote { .. }
+            | Action::ReportUnsyncable { .. } => None,
         })
         .unwrap();
     assert_eq!(
@@ -493,7 +505,18 @@ fn a_folder_put_back_marks_what_comes_back_with_it_as_vacant() {
                     .collect::<Vec<_>>(),
             ),
             Action::CreateLocalFolder { .. } => panic!("nothing is created locally"),
-            _ => None,
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::TrashLocal { .. }
+            | Action::TrashRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => None,
         })
         .map(sorted)
         .collect();
@@ -516,7 +539,19 @@ fn a_folder_put_back_marks_what_comes_back_with_it_as_vacant() {
         .iter()
         .filter_map(|planned| match &planned.action {
             Action::CreateRemoteFolder { vacates, .. } => Some(vacates.clone()),
-            _ => None,
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::CreateLocalFolder { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::TrashLocal { .. }
+            | Action::TrashRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => None,
         })
         .collect();
     assert_eq!(vacates, [vec![world.synced_id("docs")]]);

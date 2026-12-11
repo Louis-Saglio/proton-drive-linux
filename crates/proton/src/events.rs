@@ -128,7 +128,12 @@ struct RawEventLink {
 fn sent_failure(error: &RequestError) -> Option<&crate::api::ApiFailure> {
     match error {
         RequestError::Send(SendError::Api { failure, .. }) => Some(failure),
-        _ => None,
+        RequestError::SessionExpired
+        | RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_) => None,
     }
 }
 

@@ -244,7 +244,9 @@ fn every_kind_of_entry_is_classified_and_an_unreadable_folder_is_unknown_alone()
             LocalEntryKind::Folder(Completeness::Unknown(reason)) => {
                 assert!(!reason.0.is_empty());
             }
-            other => panic!("{path} is {other:?}"),
+            other @ (LocalEntryKind::Folder(_)
+            | LocalEntryKind::File(_)
+            | LocalEntryKind::Unsupported(_)) => panic!("{path} is {other:?}"),
         }
     }
     let unknown = scanned
@@ -323,7 +325,9 @@ fn a_file_is_hashed_only_when_its_signature_changed_or_the_plan_asked() {
 
     let sha1 = |path: &str| match &find(&scanned, path).kind {
         LocalEntryKind::File(file) => file.sha1,
-        other => panic!("{path} is {other:?}"),
+        other @ (LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_)) => {
+            panic!("{path} is {other:?}")
+        }
     };
     assert_eq!(sha1("unchanged"), None);
     assert_eq!(sha1("edited"), Some(sha1_of(b"new content")));
@@ -359,7 +363,7 @@ fn a_large_file_is_hashed_in_a_stream_and_an_unreadable_one_is_reported() {
 
     match &find(&scanned, "big.bin").kind {
         LocalEntryKind::File(file) => assert_eq!(file.sha1, Some(sha1_of(&content))),
-        other => panic!("{other:?}"),
+        other @ (LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_)) => panic!("{other:?}"),
     }
     let private = scanned
         .observation
@@ -371,7 +375,7 @@ fn a_large_file_is_hashed_in_a_stream_and_an_unreadable_one_is_reported() {
     assert_eq!(scanned.hash_failures[0].entry, LocalEntryId(private));
     match &find(&scanned, "private").kind {
         LocalEntryKind::File(file) => assert_eq!(file.sha1, None),
-        other => panic!("{other:?}"),
+        other @ (LocalEntryKind::Folder(_) | LocalEntryKind::Unsupported(_)) => panic!("{other:?}"),
     }
 }
 

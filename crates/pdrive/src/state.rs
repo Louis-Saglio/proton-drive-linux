@@ -2376,7 +2376,16 @@ impl StateTransaction<'_> {
     pub fn record_intent(&self, intent: &Intent) -> Result<IntentId, RecordIntentError> {
         let copy = match &intent.kind {
             IntentKind::RenameLocalToConflictCopy(copy) => Some(copy),
-            _ => None,
+            IntentKind::Upload
+            | IntentKind::UploadRevision
+            | IntentKind::Download
+            | IntentKind::DownloadRevision
+            | IntentKind::CreateLocalFolder
+            | IntentKind::CreateRemoteFolder
+            | IntentKind::MoveLocal
+            | IntentKind::MoveRemote
+            | IntentKind::TrashLocal
+            | IntentKind::TrashRemote => None,
         };
         let sets_aside = copy
             .and_then(|copy| copy.sets_aside)

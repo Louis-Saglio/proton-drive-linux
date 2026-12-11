@@ -800,6 +800,10 @@ lints and by `./conformity.sh`. What they do not say:
 - **Purity and confinement**: `pdrive-engine` performs no I/O and has no production dependency;
   only `crates/proton/src/crypto.rs` imports `proton_rpgp`/`proton_srp` (and `fake-proton`, which
   builds its accounts independently).
+- **No wildcard arm on an enum** (`clippy::wildcard_enum_match_arm`, denied for production code
+  and tests, never `#[allow]`ed): a variant added later must force a decision at every `match`,
+  so each arm names its variants, grouped with `|` when they share a decision. A foreign
+  `#[non_exhaustive]` enum keeps a `_` inside the or-pattern, after its known variants.
 - **Booleans on the wire are enums in Rust** (`DeletionAllowance`, `PauseState`), serialized as
   `true`/`false`.
 - **Test seams compile to nothing** outside `cfg(test)` (`local::DiskStep`), and test-only

@@ -545,7 +545,7 @@ fn a_file_moved_into_an_excluded_folder_elsewhere_leaves_the_disk_and_stays_in_p
         .iter()
         .filter_map(|report| match report {
             Report::Done(effect) => Some(effect.to_string()),
-            _ => None,
+            Report::Problem(_) | Report::Pending(_) => None,
         })
         .collect();
     assert_eq!(

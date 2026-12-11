@@ -485,12 +485,14 @@ pub fn pair(
                                     {
                                         Delta::from_changes(moved, false)
                                     }
-                                    _ => match file.sha1 {
-                                        Some(sha1) => {
-                                            Delta::from_changes(moved, sha1 != synced_file.sha1)
+                                    LocalFileBinding::Bound(_) | LocalFileBinding::SetAside => {
+                                        match file.sha1 {
+                                            Some(sha1) => {
+                                                Delta::from_changes(moved, sha1 != synced_file.sha1)
+                                            }
+                                            None => Delta::Unknown(UnknownCause::NeedsHash),
                                         }
-                                        None => Delta::Unknown(UnknownCause::NeedsHash),
-                                    },
+                                    }
                                 }
                             }
                             (SyncedKind::Folder { .. }, LocalEntryKind::Folder(_)) => {

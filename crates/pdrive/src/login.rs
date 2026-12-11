@@ -211,7 +211,7 @@ pub fn login(
                 Err(error) => return fail(stderr, &format!("Error: {error}")),
             }
         }
-        other => other,
+        other @ (Next::SecondPassword(_) | Next::SignedIn(_)) => other,
     };
     let signed_in: SignedIn = match next {
         Next::SignedIn(signed_in) => signed_in,

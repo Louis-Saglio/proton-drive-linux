@@ -73,7 +73,13 @@ pub fn stop_on_request_error(step: &str, error: &RequestError, refreshes: u32) -
         {
             panic!("STOP ({step}): human verification required (9001): {failure}")
         }
-        other => panic!("STOP ({step}): unexpected answer (refreshes: {refreshes}): {other}"),
+        other @ (RequestError::AccountUnavailable(_)
+        | RequestError::RefreshUnavailable(_)
+        | RequestError::RefreshResponseUnreadable
+        | RequestError::SaveSession(_)
+        | RequestError::Send(_)) => {
+            panic!("STOP ({step}): unexpected answer (refreshes: {refreshes}): {other}")
+        }
     }
 }
 
@@ -140,7 +146,10 @@ pub fn record_shape(value: &serde_json::Value, path: &str, shape: &mut Shape) {
                 record_shape(item, &format!("{path}[]"), shape);
             }
         }
-        _ => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
 }
 

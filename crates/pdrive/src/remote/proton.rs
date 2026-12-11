@@ -111,7 +111,22 @@ fn create_folder_failure(error: &proton_drive::CreateFolderError) -> FailureKind
             request,
         )) => request.kind(),
         proton_drive::CreateFolderError::Sandbox(_)
-        | proton_drive::CreateFolderError::Create(_) => FailureKind::Refused,
+        | proton_drive::CreateFolderError::Create(
+            proton_drive::CreateFolderInError::Unauthenticated(_)
+            | proton_drive::CreateFolderInError::ParentHashKey(_)
+            | proton_drive::CreateFolderInError::NoServerTime
+            | proton_drive::CreateFolderInError::NoSigningKey
+            | proton_drive::CreateFolderInError::NodeKey(_)
+            | proton_drive::CreateFolderInError::Randomness(_)
+            | proton_drive::CreateFolderInError::Passphrase(_)
+            | proton_drive::CreateFolderInError::Name(_)
+            | proton_drive::CreateFolderInError::HashKey(_)
+            | proton_drive::CreateFolderInError::Route(_)
+            | proton_drive::CreateFolderInError::AlreadyExists { .. }
+            | proton_drive::CreateFolderInError::ParentNotFound
+            | proton_drive::CreateFolderInError::Unexpected { .. }
+            | proton_drive::CreateFolderInError::CreatedButUnreadable { .. },
+        ) => FailureKind::Refused,
     }
 }
 
@@ -126,7 +141,30 @@ fn abort_failure(cause: &AbortCause) -> FailureKind {
                 ..
             }),
         ) => request.kind(),
-        _ => FailureKind::Refused,
+        AbortCause::Route(_)
+        | AbortCause::Unexpected { .. }
+        | AbortCause::VerificationCode
+        | AbortCause::ServerContentKeyNotBase64
+        | AbortCause::ServerContentKey(_)
+        | AbortCause::ContentKeyMismatch
+        | AbortCause::Read(_)
+        | AbortCause::SizeChanged { .. }
+        | AbortCause::Block(
+            proton_drive::UploadBlockError::Framing(_)
+            | proton_drive::UploadBlockError::Encrypt { .. }
+            | proton_drive::UploadBlockError::EncryptSignature { .. }
+            | proton_drive::UploadBlockError::BlockVerification { .. }
+            | proton_drive::UploadBlockError::Link(
+                proton_drive::UploadLinkError::Route(_)
+                | proton_drive::UploadLinkError::Unexpected { .. }
+                | proton_drive::UploadLinkError::MissingUploadLink { .. }
+                | proton_drive::UploadLinkError::BlockUrl { .. }
+                | proton_drive::UploadLinkError::StorageToken { .. },
+            )
+            | proton_drive::UploadBlockError::BlockExpired { .. },
+        )
+        | AbortCause::Manifest(_)
+        | AbortCause::Attributes(_) => FailureKind::Refused,
     }
 }
 
@@ -136,7 +174,22 @@ fn upload_failure(error: &proton_drive::UploadError) -> FailureKind {
         proton_drive::UploadError::DraftRefused(request)
         | proton_drive::UploadError::DraftUnknown(request) => request.kind(),
         proton_drive::UploadError::Aborted { cause, .. } => abort_failure(cause),
-        _ => FailureKind::Refused,
+        proton_drive::UploadError::Sandbox(_)
+        | proton_drive::UploadError::Unauthenticated(_)
+        | proton_drive::UploadError::ParentHashKey(_)
+        | proton_drive::UploadError::NoServerTime
+        | proton_drive::UploadError::NoSigningKey
+        | proton_drive::UploadError::FileKey(_)
+        | proton_drive::UploadError::Passphrase(_)
+        | proton_drive::UploadError::Name(_)
+        | proton_drive::UploadError::ContentKey(_)
+        | proton_drive::UploadError::Route(_)
+        | proton_drive::UploadError::AlreadyExists { .. }
+        | proton_drive::UploadError::DraftByOtherClient { .. }
+        | proton_drive::UploadError::OwnDraftNotCleared { .. }
+        | proton_drive::UploadError::ParentNotFound
+        | proton_drive::UploadError::UnexpectedDraft { .. }
+        | proton_drive::UploadError::CommitUnconfirmed { .. } => FailureKind::Refused,
     }
 }
 
@@ -147,7 +200,26 @@ fn upload_revision_failure(error: &proton_drive::UploadRevisionSeenError) -> Fai
         proton_drive::UploadRevisionSeenError::DraftRefused { error: request, .. }
         | proton_drive::UploadRevisionSeenError::DraftUnknown(request) => request.kind(),
         proton_drive::UploadRevisionSeenError::Aborted { cause, .. } => abort_failure(cause),
-        _ => FailureKind::Refused,
+        proton_drive::UploadRevisionSeenError::Sandbox(_)
+        | proton_drive::UploadRevisionSeenError::NotAFile
+        | proton_drive::UploadRevisionSeenError::WrongParent
+        | proton_drive::UploadRevisionSeenError::Vanished
+        | proton_drive::UploadRevisionSeenError::Changed
+        | proton_drive::UploadRevisionSeenError::RevisionChanged { .. }
+        | proton_drive::UploadRevisionSeenError::NoServerTime
+        | proton_drive::UploadRevisionSeenError::NoSigningKey
+        | proton_drive::UploadRevisionSeenError::Link(_)
+        | proton_drive::UploadRevisionSeenError::FileKey(_)
+        | proton_drive::UploadRevisionSeenError::Unauthenticated(_)
+        | proton_drive::UploadRevisionSeenError::NoContentKey
+        | proton_drive::UploadRevisionSeenError::ContentKeyNotBase64
+        | proton_drive::UploadRevisionSeenError::ContentKey(_)
+        | proton_drive::UploadRevisionSeenError::ContentKeySignature(_)
+        | proton_drive::UploadRevisionSeenError::Route(_)
+        | proton_drive::UploadRevisionSeenError::DraftByOtherClient { .. }
+        | proton_drive::UploadRevisionSeenError::OwnDraftNotCleared { .. }
+        | proton_drive::UploadRevisionSeenError::UnexpectedDraft { .. }
+        | proton_drive::UploadRevisionSeenError::CommitUnconfirmed { .. } => FailureKind::Refused,
     }
 }
 
@@ -159,7 +231,36 @@ fn download_failure(error: &proton_drive::DownloadSeenError) -> FailureKind {
             request,
         ))
         | proton_drive::DownloadSeenError::Storage { error: request, .. } => request.kind(),
-        _ => FailureKind::Refused,
+        proton_drive::DownloadSeenError::Sandbox(_)
+        | proton_drive::DownloadSeenError::NotAFile
+        | proton_drive::DownloadSeenError::WrongParent
+        | proton_drive::DownloadSeenError::Vanished
+        | proton_drive::DownloadSeenError::Changed
+        | proton_drive::DownloadSeenError::NoServerTime
+        | proton_drive::DownloadSeenError::Link(_)
+        | proton_drive::DownloadSeenError::FileKey(_)
+        | proton_drive::DownloadSeenError::Unauthenticated(_)
+        | proton_drive::DownloadSeenError::NoContentKey
+        | proton_drive::DownloadSeenError::ContentKeyNotBase64
+        | proton_drive::DownloadSeenError::ContentKey(_)
+        | proton_drive::DownloadSeenError::ContentKeySignature(_)
+        | proton_drive::DownloadSeenError::Page(
+            proton_drive::RevisionPageError::Route(_)
+            | proton_drive::RevisionPageError::Query(_)
+            | proton_drive::RevisionPageError::Unexpected { .. }
+            | proton_drive::RevisionPageError::OtherRevision,
+        )
+        | proton_drive::DownloadSeenError::Blocks(_)
+        | proton_drive::DownloadSeenError::TooManyBlocks
+        | proton_drive::DownloadSeenError::ThumbnailHashEncoding
+        | proton_drive::DownloadSeenError::Manifest(_)
+        | proton_drive::DownloadSeenError::BlockHash { .. }
+        | proton_drive::DownloadSeenError::BlockDecryption { .. }
+        | proton_drive::DownloadSeenError::BlockExpired { .. }
+        | proton_drive::DownloadSeenError::BlockRelisted { .. }
+        | proton_drive::DownloadSeenError::Write(_)
+        | proton_drive::DownloadSeenError::SizeMismatch { .. }
+        | proton_drive::DownloadSeenError::Sha1Mismatch { .. } => FailureKind::Refused,
     }
 }
 
@@ -168,7 +269,22 @@ fn rename_failure(error: &proton_drive::RenameError) -> FailureKind {
         proton_drive::RenameError::Ancestry(ancestry) => sandbox_failure(ancestry),
         proton_drive::RenameError::Read(read) => read_links_failure(read),
         proton_drive::RenameError::Request(request) => request.kind(),
-        _ => FailureKind::Refused,
+        proton_drive::RenameError::Sandbox(_)
+        | proton_drive::RenameError::Unauthenticated(_)
+        | proton_drive::RenameError::WrongParent
+        | proton_drive::RenameError::Root
+        | proton_drive::RenameError::ParentHashKey(_)
+        | proton_drive::RenameError::Vanished
+        | proton_drive::RenameError::Changed
+        | proton_drive::RenameError::NoServerTime
+        | proton_drive::RenameError::NoSigningKey
+        | proton_drive::RenameError::NameSessionKey(_)
+        | proton_drive::RenameError::Name(_)
+        | proton_drive::RenameError::Route(_)
+        | proton_drive::RenameError::AlreadyExists { .. }
+        | proton_drive::RenameError::OutOfSync
+        | proton_drive::RenameError::NotFound
+        | proton_drive::RenameError::RenamedButUnreadable { .. } => FailureKind::Refused,
     }
 }
 
@@ -177,7 +293,27 @@ fn move_failure(error: &proton_drive::MoveNodeError) -> FailureKind {
         proton_drive::MoveNodeError::Ancestry(ancestry) => sandbox_failure(ancestry),
         proton_drive::MoveNodeError::Read(read) => read_links_failure(read),
         proton_drive::MoveNodeError::Request(request) => request.kind(),
-        _ => FailureKind::Refused,
+        proton_drive::MoveNodeError::Sandbox(_)
+        | proton_drive::MoveNodeError::Unauthenticated(_)
+        | proton_drive::MoveNodeError::DestinationSandbox(_)
+        | proton_drive::MoveNodeError::WrongParent
+        | proton_drive::MoveNodeError::Root
+        | proton_drive::MoveNodeError::IntoItself
+        | proton_drive::MoveNodeError::DestinationHashKey(_)
+        | proton_drive::MoveNodeError::Vanished
+        | proton_drive::MoveNodeError::Changed
+        | proton_drive::MoveNodeError::NoServerTime
+        | proton_drive::MoveNodeError::NoSigningKey
+        | proton_drive::MoveNodeError::NameSessionKey(_)
+        | proton_drive::MoveNodeError::PassphraseSessionKey(_)
+        | proton_drive::MoveNodeError::PassphraseUndecryptable(_)
+        | proton_drive::MoveNodeError::Name(_)
+        | proton_drive::MoveNodeError::Passphrase(_)
+        | proton_drive::MoveNodeError::Route(_)
+        | proton_drive::MoveNodeError::AlreadyExists { .. }
+        | proton_drive::MoveNodeError::OutOfSync
+        | proton_drive::MoveNodeError::DestinationNotFound
+        | proton_drive::MoveNodeError::MovedButUnreadable { .. } => FailureKind::Refused,
     }
 }
 
@@ -186,7 +322,12 @@ fn trash_failure(error: &proton_drive::TrashError) -> FailureKind {
         proton_drive::ChangeTrashStateError::Ancestry(ancestry) => sandbox_failure(ancestry),
         proton_drive::ChangeTrashStateError::Read(read) => read_links_failure(read),
         proton_drive::ChangeTrashStateError::Request(request) => request.kind(),
-        _ => FailureKind::Refused,
+        proton_drive::ChangeTrashStateError::Sandbox(_)
+        | proton_drive::ChangeTrashStateError::TooMany(_)
+        | proton_drive::ChangeTrashStateError::Duplicate(_)
+        | proton_drive::ChangeTrashStateError::WrongState(_)
+        | proton_drive::ChangeTrashStateError::Route(_)
+        | proton_drive::ChangeTrashStateError::Unexpected { .. } => FailureKind::Refused,
     }
 }
 
@@ -263,7 +404,17 @@ fn source_changed(cause: &AbortCause) -> bool {
         AbortCause::Read(error) => error
             .get_ref()
             .is_some_and(<dyn std::error::Error + Send + Sync>::is::<TornRead>),
-        _ => false,
+        AbortCause::Route(_)
+        | AbortCause::Verification(_)
+        | AbortCause::Unexpected { .. }
+        | AbortCause::VerificationCode
+        | AbortCause::ServerContentKeyNotBase64
+        | AbortCause::ServerContentKey(_)
+        | AbortCause::ContentKeyMismatch
+        | AbortCause::Block(_)
+        | AbortCause::Manifest(_)
+        | AbortCause::Attributes(_)
+        | AbortCause::CommitRefused(_) => false,
     }
 }
 
@@ -545,7 +696,12 @@ impl RemoteDrive for ProtonDrive<'_> {
                     {
                         Err(LatestEventError::Unreachable(message))
                     }
-                    _ => Err(LatestEventError::Failed(message)),
+                    proton_events::LatestEventError::VolumeUnavailable
+                    | proton_events::LatestEventError::Request(_)
+                    | proton_events::LatestEventError::Route(_)
+                    | proton_events::LatestEventError::Unexpected { .. } => {
+                        Err(LatestEventError::Failed(message))
+                    }
                 }
             }
         }
@@ -572,7 +728,11 @@ impl RemoteDrive for ProtonDrive<'_> {
                     {
                         EventsError::Unreachable(message)
                     }
-                    _ => EventsError::Failed(message),
+                    EventsSinceError::CursorRefused
+                    | EventsSinceError::VolumeUnavailable
+                    | EventsSinceError::Request(_)
+                    | EventsSinceError::Route(_)
+                    | EventsSinceError::Unexpected { .. } => EventsError::Failed(message),
                 });
             }
         };
@@ -725,7 +885,14 @@ impl RemoteDrive for ProtonDrive<'_> {
                     {
                         Err(ListChildrenError::Unreachable(message))
                     }
-                    _ => Err(ListChildrenError::Failed(message)),
+                    proton_drive::ListChildrenError::Request(_)
+                    | proton_drive::ListChildrenError::Route(_)
+                    | proton_drive::ListChildrenError::Query(_)
+                    | proton_drive::ListChildrenError::Unexpected { .. }
+                    | proton_drive::ListChildrenError::PaginationLoop { .. }
+                    | proton_drive::ListChildrenError::PaginationWithoutAnchor { .. } => {
+                        Err(ListChildrenError::Failed(message))
+                    }
                 }
             }
         }
@@ -1003,7 +1170,21 @@ impl RemoteDrive for ProtonDrive<'_> {
                     | proton_drive::RenameError::OutOfSync
                     | proton_drive::RenameError::NotFound
                     | proton_drive::RenameError::WrongParent => MoveError::Changed,
-                    error => failed(rename_failure(&error), error.to_string(), false),
+                    error @ (proton_drive::RenameError::Sandbox(_)
+                    | proton_drive::RenameError::Unauthenticated(_)
+                    | proton_drive::RenameError::Ancestry(_)
+                    | proton_drive::RenameError::Root
+                    | proton_drive::RenameError::ParentHashKey(_)
+                    | proton_drive::RenameError::Read(_)
+                    | proton_drive::RenameError::NoServerTime
+                    | proton_drive::RenameError::NoSigningKey
+                    | proton_drive::RenameError::NameSessionKey(_)
+                    | proton_drive::RenameError::Name(_)
+                    | proton_drive::RenameError::Route(_)
+                    | proton_drive::RenameError::Request(_)
+                    | proton_drive::RenameError::RenamedButUnreadable { .. }) => {
+                        failed(rename_failure(&error), error.to_string(), false)
+                    }
                 })
         } else {
             self.drive
@@ -1020,7 +1201,26 @@ impl RemoteDrive for ProtonDrive<'_> {
                     | proton_drive::MoveNodeError::OutOfSync
                     | proton_drive::MoveNodeError::DestinationNotFound
                     | proton_drive::MoveNodeError::WrongParent => MoveError::Changed,
-                    error => failed(move_failure(&error), error.to_string(), false),
+                    error @ (proton_drive::MoveNodeError::Sandbox(_)
+                    | proton_drive::MoveNodeError::Unauthenticated(_)
+                    | proton_drive::MoveNodeError::DestinationSandbox(_)
+                    | proton_drive::MoveNodeError::Ancestry(_)
+                    | proton_drive::MoveNodeError::Root
+                    | proton_drive::MoveNodeError::IntoItself
+                    | proton_drive::MoveNodeError::DestinationHashKey(_)
+                    | proton_drive::MoveNodeError::Read(_)
+                    | proton_drive::MoveNodeError::NoServerTime
+                    | proton_drive::MoveNodeError::NoSigningKey
+                    | proton_drive::MoveNodeError::NameSessionKey(_)
+                    | proton_drive::MoveNodeError::PassphraseSessionKey(_)
+                    | proton_drive::MoveNodeError::PassphraseUndecryptable(_)
+                    | proton_drive::MoveNodeError::Name(_)
+                    | proton_drive::MoveNodeError::Passphrase(_)
+                    | proton_drive::MoveNodeError::Route(_)
+                    | proton_drive::MoveNodeError::Request(_)
+                    | proton_drive::MoveNodeError::MovedButUnreadable { .. }) => {
+                        failed(move_failure(&error), error.to_string(), false)
+                    }
                 })
         }?;
         // A folder as it is now, its key kept for what is written in it later.

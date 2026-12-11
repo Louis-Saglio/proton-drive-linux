@@ -1043,7 +1043,11 @@ impl Run {
                 Action::Upload { destination, .. }
                 | Action::CreateRemoteFolder { destination, .. } => into(&destination.parent),
                 Action::Adopt { record, .. } => touches(&record.remote),
-                _ => false,
+                Action::Forget { .. }
+                | Action::MoveLocal { .. }
+                | Action::TrashLocal { .. }
+                | Action::RenameLocalToConflictCopy { .. }
+                | Action::ReportUnsyncable { .. } => false,
             };
             assert!(
                 !wrong,
@@ -1099,7 +1103,9 @@ impl Run {
                     assert_eq!(node.identity, request.expected.identity, "{request:?}");
                     assert_eq!(*signature, request.expected.signature, "{request:?}");
                 }
-                other => panic!("hash request for {other:?}"),
+                other @ (LocalKind::Folder(_) | LocalKind::Unsupported(_)) => {
+                    panic!("hash request for {other:?}")
+                }
             }
             self.world.local_hash(&join(&key));
         }
@@ -1478,7 +1484,21 @@ impl Run {
             .iter()
             .map(|planned| match &planned.action {
                 Action::ReportUnsyncable { subject, reason } => (subject, *reason),
-                other => panic!("work left at rest: {other:?}"),
+                other @ (Action::Adopt { .. }
+                | Action::Forget { .. }
+                | Action::Upload { .. }
+                | Action::UploadRevision { .. }
+                | Action::Download { .. }
+                | Action::DownloadRevision { .. }
+                | Action::CreateLocalFolder { .. }
+                | Action::CreateRemoteFolder { .. }
+                | Action::MoveLocal { .. }
+                | Action::MoveRemote { .. }
+                | Action::TrashLocal { .. }
+                | Action::TrashRemote { .. }
+                | Action::RenameLocalToConflictCopy { .. }) => {
+                    panic!("work left at rest: {other:?}")
+                }
             })
             .collect();
         let reports: Vec<&Subject> = reported.iter().map(|(subject, _)| *subject).collect();
@@ -1792,7 +1812,18 @@ fn trashed(done: &[PlannedAction]) -> (usize, usize) {
         match &planned.action {
             Action::TrashLocal { forgets, .. } => local += forgets.len().max(1),
             Action::TrashRemote { forgets, .. } => remote += forgets.len().max(1),
-            _ => {}
+            Action::Adopt { .. }
+            | Action::Forget { .. }
+            | Action::Upload { .. }
+            | Action::UploadRevision { .. }
+            | Action::Download { .. }
+            | Action::DownloadRevision { .. }
+            | Action::CreateLocalFolder { .. }
+            | Action::CreateRemoteFolder { .. }
+            | Action::MoveLocal { .. }
+            | Action::MoveRemote { .. }
+            | Action::RenameLocalToConflictCopy { .. }
+            | Action::ReportUnsyncable { .. } => {}
         }
     }
     (local, remote)

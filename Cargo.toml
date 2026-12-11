@@ -34,6 +34,8 @@ indexing_slicing = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+# A variant added to an enum must force a decision at every `match` on it: no `_ =>` arm.
+wildcard_enum_match_arm = "deny"
 # Long, cohesive functions are preferred to cascades of small ones.
 too_many_lines = "allow"
 # Each fallible function has its own error type, defined right above it: its variants already
