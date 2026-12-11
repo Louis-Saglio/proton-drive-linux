@@ -73,3 +73,50 @@ same gate take several minutes.
   (checked once with a throwaway failing test, not committed).
 
 No live test: nothing here talks to Proton.
+
+## Implementation notes
+
+- `conformity.sh`: the indentation is computed inline from `trimmed`
+  (`indent=$((${#line} - ${#trimmed}))`); `indentation_of` is gone (it had no other caller).
+  Output and exit code are identical to the previous script on the repository (all three counters
+  at 0) and on a throwaway probe tree holding a `Result<…, String>`, uncovered `.unwrap()` and
+  `.expect(` (including after a covered statement, after a `#[cfg(test)] use …;` and in a
+  tab-indented function), `pub fn` and multi-line `pub(crate) fn` taking a `bool`, a
+  `#[cfg(test)]` module, a statement under `#[expect(clippy::unwrap_used, …)]` and a function under
+  a multi-line `#[expect(clippy::expect_used, …)]`, and a comment holding both patterns.
+- `gate.sh`: the two test steps run with `TMPDIR` set to a `mktemp` folder on the first usable
+  tmpfs among `$XDG_RUNTIME_DIR` and `/dev/shm`: a tmpfs (`stat --file-system`) with at least
+  1 GiB and 200,000 inodes free, not mounted `noexec` (`findmnt`). Review found that the file
+  system type alone is not enough: Docker's default `/dev/shm` (64 MiB, `noexec`) made
+  `scan_large` run out of space and `cli_status` unable to run the script it writes. The folder is
+  removed by an `EXIT` trap, which also runs when a step fails or the gate is interrupted, after
+  giving back the permissions a failing test may have taken away (`cli_status`, `daemon` and `cli`
+  have tests that set folders to 0o000 or 0o500). Without a usable tmpfs the steps run on the
+  default `TMPDIR` and the step title says so. The other steps keep the caller's `TMPDIR`: they
+  write nothing that a flush slows down. A `SIGKILL` of the gate still leaves its folder behind
+  (no trap runs); it goes at the next logout or reboot.
+- The tests' peak use of the tmpfs, measured during a full gate: about 200 MB and up to 50,000
+  files (`scan_large`); `$XDG_RUNTIME_DIR` is 10% of the RAM by default with logind.
+- `docs/DEVELOPER_GUIDE.md` § Building and testing says where the tests run and why.
+
+Results (one machine, 16 threads, warm build, gate run with `TMPDIR` on btrfs as before):
+
+| Step | Before | After |
+|---|---|---|
+| Formatting | 0.8 s | 0.7 s |
+| `conformity.sh` | 30.0 s (35 s alone) | 1.3 s |
+| Clippy | 23.1 s (first run after a build) | 0.2 s (warm) |
+| Build | 0.2 s | 0.2 s |
+| Tests | 225.5 s | 92.6 s |
+| Omarchy plugin in Quickshell | 8.8 s | 8.6 s |
+| **Whole gate** | **288 s** | **104 s** |
+
+Clippy's 23 s before is a first run after a build, not a cost of the old gate: like for like, the
+whole gate went from about 265 s to 104 s.
+
+The same 56 test binaries pass with the same counts per binary before and after (789 passed,
+14 ignored in total, the Omarchy step included). A throwaway failing test made the gate fail
+(exit 101) and left no folder behind; the fallback without a tmpfs was checked by running the
+selection with a disk folder as the only candidate. The selection was also checked in a mount
+namespace: a 64 MiB `/dev/shm`, a `noexec` one and one with 1,000 inodes are refused, a 4 GiB one
+is taken.
