@@ -29,12 +29,6 @@ string_errors=()
 uncovered_unwraps=()
 pub_bool_parameters=()
 
-indentation_of() {
-    local line=$1
-    local stripped=${line#"${line%%[![:space:]]*}"}
-    echo $((${#line} - ${#stripped}))
-}
-
 while IFS= read -r file; do
     number=0
     skip_indent=-1       # >= 0: inside a test item, until its end
@@ -46,8 +40,10 @@ while IFS= read -r file; do
     signature_line=0
     while IFS= read -r line; do
         number=$((number + 1))
-        indent=$(indentation_of "$line")
         trimmed=${line#"${line%%[![:space:]]*}"}
+        # Inline, not in a function called with `$(…)`: that forks a subshell for each of the
+        # ~55,000 lines, ~25 times slower.
+        indent=$((${#line} - ${#trimmed}))
 
         # Test items: skipped whole.
         if [[ $skip_indent -ge 0 ]]; then

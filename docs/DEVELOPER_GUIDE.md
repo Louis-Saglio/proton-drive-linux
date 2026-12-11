@@ -660,6 +660,17 @@ cargo build --release      # target/release/pdrive
 there. CI runs the same gate (`.github/workflows/gate.yml`). Nothing in the gate touches the
 network, the real keyring or the home folder: temporary folders, the fake server, in-memory stores.
 
+The gate runs the tests with `TMPDIR` pointing to a fresh folder on a tmpfs (`$XDG_RUNTIME_DIR`,
+otherwise `/dev/shm`, whichever first has 1 GiB and 200,000 inodes free and is not mounted
+`noexec`), removed when the gate ends, even on failure; without one it runs them on the default
+`TMPDIR` and says so. The tests open SQLite databases with `synchronous=FULL` in
+temporary folders: on a disk every flush is real and the test step takes minutes, on a tmpfs about
+one and a half. A tmpfs is a file system of the kernel, not a simulation: the same VFS and system
+calls (`renameat2` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`, `statx`, inotify, hard links),
+so the code under test runs unchanged. What differs is not what the gate tests: a flush costs
+nothing (no test can check durability without cutting the power) and inode numbers are allocated
+differently. Behaviour on a disk file system is left to the [live tests](#tests-on-a-real-account).
+
 The test layers, from the inside out:
 
 - **Engine scenarios** (`crates/engine/tests/`): an in-memory world with a strict executor that
