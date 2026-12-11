@@ -2755,35 +2755,6 @@ fn loaded_audit(stored: StoredAudit) -> Result<AuditEntry, InvalidAuditRow> {
     })
 }
 
-impl StateDb {
-    /// Every audit line, oldest first.
-    pub fn load_audit(&self) -> Result<Vec<AuditEntry>, LoadAuditError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, at, event, subject, destination, cause FROM audit ORDER BY id")
-            .map_err(LoadAuditError::Read)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    StoredAudit {
-                        at: row.get(1)?,
-                        event: row.get(2)?,
-                        subject: row.get(3)?,
-                        destination: row.get(4)?,
-                        cause: row.get(5)?,
-                    },
-                ))
-            })
-            .map_err(LoadAuditError::Read)?;
-        rows.map(|row| {
-            let (id, stored) = row.map_err(LoadAuditError::Read)?;
-            loaded_audit(stored).map_err(|problem| LoadAuditError::Row { id, problem })
-        })
-        .collect()
-    }
-}
-
 // =============================================================================================
 // The mirror as a whole
 // =============================================================================================
@@ -3281,9 +3252,11 @@ impl StateDb {
 // Reader
 // =============================================================================================
 
-/// A read-only connection to the state of a running daemon, for `pdrive filestatus`: the daemon's
-/// control thread stays the only writer; in WAL mode a reader sees the last committed
-/// transaction and never waits for, nor holds up, the writer.
+/// A read-only connection to the state database, for `pdrive filestatus` and `pdrive log`: the
+/// daemon's control thread stays the only writer; in WAL mode a reader sees the last committed
+/// transaction and never waits for, nor holds up, the writer. With no writer open, SQLite creates
+/// the WAL's side files (`state.db-wal`, `state.db-shm`) for the reader, so the state folder must
+/// be writable.
 pub struct StateReader {
     connection: Connection,
 }
@@ -3298,11 +3271,18 @@ pub enum OpenReaderError {
     },
     #[error("the state database {} is not this pdrive's", .0.display())]
     NotCurrent(PathBuf),
+    /// Nothing was ever set up here: a reader cannot create the database.
+    #[error("there is no state database {}", .0.display())]
+    Missing(PathBuf),
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot read the synced state: {0}")]
 pub struct IsSyncedError(#[source] rusqlite::Error);
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ReaderSettingsError(#[from] ReadSettingsError);
 
 impl StateReader {
     pub fn open(directory: &Path) -> Result<Self, OpenReaderError> {
@@ -3311,6 +3291,13 @@ impl StateReader {
             path: path.clone(),
             source,
         };
+        // Told apart before SQLite's "unable to open database file", which says the same of a
+        // file that exists but cannot be read.
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(OpenReaderError::Missing(path));
+        }
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -3354,6 +3341,39 @@ impl StateReader {
             }
         }
         Ok(true)
+    }
+
+    /// The settings; `None` before `pdrive init`.
+    pub fn load_settings(&self) -> Result<Option<Settings>, ReaderSettingsError> {
+        Ok(read_settings(&self.connection)?)
+    }
+
+    /// Every audit line, oldest first, as the last committed transaction left them (`pdrive
+    /// log`, whether or not the daemon runs).
+    pub fn load_audit(&self) -> Result<Vec<AuditEntry>, LoadAuditError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, at, event, subject, destination, cause FROM audit ORDER BY id")
+            .map_err(LoadAuditError::Read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    StoredAudit {
+                        at: row.get(1)?,
+                        event: row.get(2)?,
+                        subject: row.get(3)?,
+                        destination: row.get(4)?,
+                        cause: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(LoadAuditError::Read)?;
+        rows.map(|row| {
+            let (id, stored) = row.map_err(LoadAuditError::Read)?;
+            loaded_audit(stored).map_err(|problem| LoadAuditError::Row { id, problem })
+        })
+        .collect()
     }
 }
 

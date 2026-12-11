@@ -82,9 +82,9 @@ use crate::sync::{
 };
 use crate::{
     AccountKeysError, ConnectFailure, Connected, Environment, Exit, FindTestFolderError,
-    OpenRemoteError, Reach, ReachError, Remote, ResetStateError, SIGNED_OUT, SessionSource, Stats,
-    connect_with, drive, epoch, local_time, open_remote, open_state, peak_now, reach, root_problem,
-    stats_line, unix_now,
+    NOT_SET_UP, OpenRemoteError, Reach, ReachError, Remote, ResetStateError, SIGNED_OUT,
+    SessionSource, Stats, connect_with, drive, epoch, local_time, open_remote, open_state,
+    peak_now, reach, root_problem, stats_line, unix_now,
 };
 use echo::Seen;
 use schedule::{Elapsed, PollEnd, RunEnd, Schedule, Timings, Watching, Work};
@@ -1454,7 +1454,7 @@ pub(crate) fn run(session_file: Option<PathBuf>, stats: Stats, environment: &Env
     let settings = match db.load_settings() {
         Ok(Some(settings)) => settings,
         Ok(None) => {
-            Log::error("Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.");
+            Log::error(NOT_SET_UP);
             return Exit::Usage;
         }
         Err(error) => {

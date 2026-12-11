@@ -100,6 +100,9 @@ pub struct Environment {
 const THIRD_PARTY_NOTICE: &str =
     "This is a third-party application not officially supported by Proton.";
 
+/// What a command that needs the sync to be set up says without it.
+const NOT_SET_UP: &str = "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.";
+
 const SIGNED_OUT: &str =
     "Signed out: the Proton session has expired or was revoked. Sign in again.";
 
@@ -275,6 +278,10 @@ enum Command {
     /// Stop the daemon (`systemctl --user stop pdrive.service`).
     #[command(after_help = THIRD_PARTY_NOTICE)]
     Stop,
+    /// What pdrive moved to a trash (here or in Proton Drive) or set aside as a conflicted copy
+    /// in the last 90 days, oldest first: when, where it went, and why.
+    #[command(after_help = THIRD_PARTY_NOTICE)]
+    Log,
     /// Forget what was synced, then merge both sides again: nothing is deleted, files that
     /// differ are kept as conflicted copies. The way out of a held mass deletion, of an emptied
     /// folder, or of a state database that cannot be read (it is moved aside, never deleted).
@@ -524,6 +531,7 @@ pub fn run(
         Command::Start => cli::start(environment, stdout, stderr),
         Command::Stop => cli::stop(environment, stdout, stderr),
         Command::Reset => cli::reset(environment, stdout, stderr),
+        Command::Log => cli::log(environment, stdout, stderr),
         Command::Exclude { action } => {
             let command = match action.unwrap_or(ExcludeAction::List) {
                 ExcludeAction::List => cli::ExcludeCommand::List,
@@ -2117,10 +2125,7 @@ fn sync(
     let settings = match db.load_settings() {
         Ok(Some(settings)) => settings,
         Ok(None) => {
-            return fail(
-                stderr,
-                "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.",
-            );
+            return fail(stderr, NOT_SET_UP);
         }
         Err(error) => return fail(stderr, &format!("Error: {error}")),
     };

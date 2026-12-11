@@ -817,6 +817,15 @@ fn the_first_trial_runs_step_by_step_and_runs_every_documented_command() {
         world.ok(&["exclude", "remove", &excluded]),
         "No longer excluded:\ntrial\n"
     );
+    // Where the excluded folder's local copy went, and why.
+    let shown = world.ok(&["log"]);
+    assert!(
+        shown.lines().any(|line| {
+            line.contains("  Trashed here: trial, in the trash as ")
+                && line.ends_with(" (excluded from the sync; it stays in Proton Drive)")
+        }),
+        "{shown}"
+    );
     eventually("downloaded again", &log, || {
         [
             "journal.txt",

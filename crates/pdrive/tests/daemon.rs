@@ -508,6 +508,43 @@ fn local_and_remote_changes_converge_while_the_daemon_runs_and_it_stops_on_sigte
     );
 }
 
+/// `pdrive log` reads the database without its lock: the same lines while the daemon runs (which
+/// holds the lock and goes on syncing) and after it stopped.
+#[test]
+fn log_reads_the_same_lines_while_the_daemon_runs_and_after_it_stopped() {
+    let world = World::new();
+    world.write("gone.txt", b"deleted on another device");
+    let daemon = world.daemon(FAST, &[]);
+    daemon.wait_for("Uploaded gone.txt", 1);
+    world.elsewhere(&["rm", &format!("{REMOTE}/gone.txt")]);
+    daemon.wait_for("Moved to the trash: gone.txt (deleted in Proton Drive)", 1);
+    let log = || {
+        let output = world.command(&world.session, &[OsStr::new("log")]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stdout)
+    };
+
+    let while_running = log();
+
+    assert_eq!(while_running.lines().count(), 1, "{while_running}");
+    assert!(
+        while_running.contains("  Trashed here: gone.txt, in the trash as "),
+        "{while_running}"
+    );
+    // The lock is the daemon's all along, and it keeps syncing.
+    let output = world.command(&world.session, &[OsStr::new("sync"), OsStr::new("--once")]);
+    assert!(
+        text(&output.stderr).contains("another pdrive"),
+        "{}",
+        text(&output.stderr)
+    );
+    world.write("after.txt", b"written after the log was read");
+    daemon.wait_for("Uploaded after.txt", 1);
+    let (status, daemon_log) = daemon.terminate();
+    assert!(status.success(), "{status}\n{daemon_log}");
+    assert_eq!(log(), while_running);
+}
+
 /// What pdrive itself writes in the local folder — a folder created, a download, a new version,
 /// a local move, the XDG trash — comes back through inotify. Those events find the
 /// synced state as recorded: no run follows them (no request to Proton), and `Syncing` is never

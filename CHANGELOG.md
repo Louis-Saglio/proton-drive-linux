@@ -16,6 +16,8 @@ What changes for pdrive users, version by version. Nothing has been released yet
 - Status and daemon control CLI: `pdrive status` (also `--json` and `--follow`), `pdrive filestatus`,
   `pdrive pause`, `pdrive resume`, `pdrive start`, `pdrive stop`.
 - Selective sync: `pdrive exclude add`, `pdrive exclude remove`, `pdrive exclude list`.
+- `pdrive log`: what pdrive moved to a trash (here or in Proton Drive) or set aside as a
+  conflicted copy in the last 90 days, with where it went and why.
 - Account sign-in: `pdrive login` (SRP, TOTP, two passwords, human verification),
   `pdrive logout`, `pdrive whoami`; session stored in the system keyring.
 - Direct tools on Proton Drive: `pdrive ls`, `pdrive get`, `pdrive put`, `pdrive mkdir`,
