@@ -94,9 +94,8 @@ server.
     unfinished draft could not be deleted (", then "it cannot be read back: " for a read-back,
     then "Proton answered HTTP 503"), so the halt is the cleanup's request without an answer and
     not another one. Nothing on stdout, no `Not synced` line, no `retry` row, the draft still
-    there; once the server answers,
-    the next run prints `Uploaded a.txt` (or `Uploaded a new version of a.txt`) then `Up to date`,
-    both trees hold the new content and no draft is left.
+    there; once the server answers, the next run prints `Uploaded a.txt` (or `Uploaded a new
+    version of a.txt`) then `Up to date`, both trees hold the new content and no draft is left.
   - `an_own_draft_whose_cleanup_is_refused_is_a_failure_of_that_file`: the same four cases, the
     request answering 422 with Proton code 422: `Not synced: a.txt: …` with the cleanup's message
     and `HTTP 422`, `Synced, except what is listed above (1 problem)`, one `retry` row for `a.txt`
