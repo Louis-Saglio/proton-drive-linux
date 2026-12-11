@@ -28,6 +28,10 @@ What changes for pdrive users, version by version. Nothing has been released yet
 
 ### Fixed
 
+- A file whose earlier upload was left unfinished no longer waits up to an hour after a network
+  outage: when its leftover draft cannot be deleted because Proton does not answer, the sync goes
+  offline and resumes as soon as Proton answers again, instead of reporting a failure of that
+  file.
 - A one-shot command (`pdrive put`, `pdrive get`, …) whose session ends while blocks are sent or
   fetched, or at the commit, now says "Signed out … Sign in again" like at any other step, instead
   of a technical error.
