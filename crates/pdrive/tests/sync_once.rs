@@ -1225,6 +1225,16 @@ enum Step {
     Deletion,
 }
 
+impl Step {
+    /// What the cleanup's error says before the failed request.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ReadBack => "it cannot be read back: ",
+            Self::Deletion => "",
+        }
+    }
+}
+
 /// The own draft left on the fake server.
 struct Draft {
     link_id: String,
@@ -1390,6 +1400,17 @@ fn an_own_draft_that_cannot_be_deleted_for_lack_of_an_answer_stops_the_run_offli
             stderr.starts_with("Error: Proton Drive: "),
             "{case}: {stderr}"
         );
+        // `Remote` prints the same prefix: the halt must be the cleanup's request without an
+        // answer.
+        for cause in [
+            "an unfinished upload of this installation ",
+            &format!(
+                "its unfinished draft could not be deleted ({}Proton answered HTTP 503",
+                step.reason()
+            ),
+        ] {
+            assert!(stderr.contains(cause), "{case}: {stderr}");
+        }
         let reached = cleanup_step(leftover, step, &draft);
         assert!(world.fake.requests()[since..].iter().any(reached), "{case}");
         let db = pdrive::state::StateDb::open(&world.home.path().join("state/pdrive")).unwrap();
@@ -1408,37 +1429,54 @@ fn an_own_draft_that_cannot_be_deleted_for_lack_of_an_answer_stops_the_run_offli
     }
 }
 
-/// An own draft whose deletion Proton refuses for good (a 4xx with a Proton code) stays a
-/// failure of that file: reported, tried again after its delay, while the run goes on.
+/// An own draft that Proton refuses for good to read back or to delete (a 4xx with a Proton
+/// code) stays a failure of that file: reported, tried again after its delay, while the run goes
+/// on.
 #[test]
-fn an_own_draft_whose_deletion_is_refused_is_a_failure_of_that_file() {
-    for leftover in [Leftover::NewFile, Leftover::NewRevision] {
+fn an_own_draft_whose_cleanup_is_refused_is_a_failure_of_that_file() {
+    for (leftover, step) in [
+        (Leftover::NewFile, Step::Deletion),
+        (Leftover::NewFile, Step::ReadBack),
+        (Leftover::NewRevision, Step::Deletion),
+        (Leftover::NewRevision, Step::ReadBack),
+    ] {
+        let case = format!("{leftover:?}, {step:?}");
         let (world, draft) = own_draft_left(leftover, b"second");
         world.write("b.txt", b"bravo");
         world
             .fake
-            .fail_matching(cleanup_step(leftover, Step::Deletion, &draft), 422);
+            .fail_matching(cleanup_step(leftover, step, &draft), 422);
+        let since = world.fake.requests().len();
 
         let output = world.sync();
 
         let stderr = text(&output.stderr);
-        assert!(!output.status.success(), "{leftover:?}: {stderr}");
-        assert_eq!(text(&output.stdout), "Uploaded b.txt\n", "{leftover:?}");
+        assert!(!output.status.success(), "{case}: {stderr}");
+        assert_eq!(text(&output.stdout), "Uploaded b.txt\n", "{case}");
         let lines: Vec<&str> = stderr.lines().collect();
-        assert_eq!(lines.len(), 2, "{leftover:?}: {stderr}");
+        assert_eq!(lines.len(), 2, "{case}: {stderr}");
         assert!(
-            lines[0].starts_with("Not synced: a.txt: "),
-            "{leftover:?}: {stderr}"
+            lines[0].starts_with("Not synced: a.txt: an unfinished upload of this installation "),
+            "{case}: {stderr}"
+        );
+        assert!(
+            lines[0].contains(&format!(
+                "its unfinished draft could not be deleted ({}Proton answered HTTP 422",
+                step.reason()
+            )),
+            "{case}: {stderr}"
         );
         assert_eq!(
             lines[1], "Synced, except what is listed above (1 problem)",
-            "{leftover:?}"
+            "{case}"
         );
+        let reached = cleanup_step(leftover, step, &draft);
+        assert!(world.fake.requests()[since..].iter().any(reached), "{case}");
         let db = pdrive::state::StateDb::open(&world.home.path().join("state/pdrive")).unwrap();
         let failures = db.load_failures().unwrap();
-        assert_eq!(failures.len(), 1, "{leftover:?}: {failures:?}");
-        assert_eq!(failures[0].path, "a.txt", "{leftover:?}");
-        assert_eq!(failures[0].attempts, 1, "{leftover:?}");
-        assert!(a_draft_is_left(&world), "{leftover:?}");
+        assert_eq!(failures.len(), 1, "{case}: {failures:?}");
+        assert_eq!(failures[0].path, "a.txt", "{case}");
+        assert_eq!(failures[0].attempts, 1, "{case}");
+        assert!(a_draft_is_left(&world), "{case}");
     }
 }

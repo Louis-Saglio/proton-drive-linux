@@ -88,14 +88,19 @@ server.
     cases, a draft file of a new `a.txt` and a draft revision of an edited `a.txt`, each with its
     deletion (`delete_multiple`, `DELETE …/revisions/{id}`) or its read-back (the node by ID, the
     revision) answering 503. `pdrive sync --once` fails with the single line `Error: Proton
-    Drive: …` (the run stopped as `Offline`, as `SyncError::Unreachable` prints), nothing on
-    stdout, no `Not synced` line, no `retry` row, the draft still there; once the server answers,
+    Drive: …`, which shows the run halted (`SyncError::Unreachable` and `SyncError::Remote` print
+    the same line; on this path only an upload error classified `NoAnswer` halts it), and the line
+    must carry the cleanup's own message ("an unfinished upload of this installation …: its
+    unfinished draft could not be deleted (", then "it cannot be read back: " for a read-back,
+    then "Proton answered HTTP 503"), so the halt is the cleanup's request without an answer and
+    not another one. Nothing on stdout, no `Not synced` line, no `retry` row, the draft still
+    there; once the server answers,
     the next run prints `Uploaded a.txt` (or `Uploaded a new version of a.txt`) then `Up to date`,
     both trees hold the new content and no draft is left.
-  - `an_own_draft_whose_deletion_is_refused_is_a_failure_of_that_file`: the same two drafts, the
-    deletion answering 422 with Proton code 422: `Not synced: a.txt: …`, `Synced, except what is
-    listed above (1 problem)`, one `retry` row for `a.txt` with one attempt, and the run goes on
-    (`b.txt` uploaded).
+  - `an_own_draft_whose_cleanup_is_refused_is_a_failure_of_that_file`: the same four cases, the
+    request answering 422 with Proton code 422: `Not synced: a.txt: …` with the cleanup's message
+    and `HTTP 422`, `Synced, except what is listed above (1 problem)`, one `retry` row for `a.txt`
+    with one attempt, the draft still there, and the run goes on (`b.txt` uploaded).
   - The draft is made as the ticket says, with this installation's `ClientUID` (read from the
     session file, where pdrive writes it on first use): for a new file, a file uploaded with
     `pdrive put` and turned on the fake into what `DriveBuilder::draft` makes (state 0, no active
@@ -107,13 +112,14 @@ server.
     `Retry-After: 0` so the test does not wait. The new-file read-back is the links batch naming
     the draft sent after the `POST …/files` it blocks, since the mirror may read that link by ID
     earlier.
-- Beyond the ticket's test list: the read-back cases, so that each of the three arms that can be
-  `NoAnswer` is covered.
+- Beyond the ticket's test list: the read-back cases, without an answer and refused, so that each
+  of the three arms that depend on the request is pinned in both directions.
 - Mutations, each run once against these tests (not committed): the previous `proton.rs` made the
   offline test fail at its first case, and only it (`cargo test -p pdrive`: 320 passed, 1
   failed); `OwnDraftNotCleared` back to `Refused` in `upload_failure` only, or in
   `upload_revision_failure` only, and each of `Request`, `RevisionUnreadable`, `Unreadable` alone
-  back to `Refused`, each made the offline test fail; `Request | RevisionUnreadable` always
-  `NoAnswer` made the refused test fail.
+  back to `Refused`, each made the offline test fail (at its own case); each of `Request`,
+  `RevisionUnreadable`, `Unreadable` alone always `NoAnswer` made the refused test fail (at
+  `NewFile, Deletion`, `NewRevision, ReadBack`, `NewFile, ReadBack` respectively).
 
 No live test: no request changes (the ticket says so).
