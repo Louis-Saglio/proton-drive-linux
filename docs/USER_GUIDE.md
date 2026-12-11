@@ -19,7 +19,7 @@ pdrive is a third-party application, not supported by Proton.
   `name (conflicted copy <machine> <date>).ext`, which is uploaded too.
 - **Deletions go to the trash.** A file deleted here goes to the Proton Drive trash; a file
   deleted elsewhere goes to your desktop trash (the one in Nautilus). pdrive never permanently
-  deletes anything.
+  deletes anything, and `pdrive log` says what it put in a trash, where, and why.
 - **The guards.** If the local folder disappears, is emptied (disk not mounted) or is replaced, or
   if the remote folder is moved or put in the trash, pdrive stops without doing anything
   (`Needs attention`). More than 50 deletions at once (or more than 10% of the files, above 10)
@@ -160,6 +160,31 @@ $ pdrive filestatus ~/ProtonDrive/notes.txt ~/ProtonDrive/Photos
 
 Folders are given by their local path, even once excluded. An exclusion follows the folder if it is
 moved elsewhere. An exclusion never deletes anything in Proton Drive.
+
+### What went to a trash
+
+| Command | Effect |
+| --- | --- |
+| `pdrive log` | What pdrive moved to a trash or set aside as a conflicted copy in the last 90 days, oldest first: when (local time), the path in the synced folder, where it went, and why. Works whether the daemon runs or not. |
+
+```console
+$ pdrive log
+2026-12-11 09:14:02  Trashed here: notes.txt, in the trash as /home/alice/.local/share/Trash/files/notes.txt (deleted in Proton Drive)
+2026-12-11 09:20:45  Trashed in Proton Drive: Photos/old.jpg (deleted here)
+2026-12-11 10:02:13  Set aside as a conflicted copy: report.odt, now report (conflicted copy linux 2026-12-11 100213).odt (changed on both sides)
+```
+
+- **Trashed here**: in the desktop trash, at the path shown; restore it from the file manager's
+  trash, and pdrive syncs it again. Two causes are different: for "excluded from the sync", the
+  folder is still in Proton Drive and `pdrive exclude remove` brings it back; for "left by an
+  interrupted download", it is an incomplete download, with nothing to restore.
+- **Trashed in Proton Drive**: in the Proton Drive trash; restore it from the web application.
+- **Set aside as a conflicted copy**: still in the synced folder, under the new name shown.
+
+Names are shown as they are, except the characters a terminal would act on (control characters,
+line breaks, Unicode line and paragraph separators, bidirectional formatting) and bytes that are
+not UTF-8, which are escaped (`\n`,
+`\u{1b}`, `\xff`); a backslash is shown doubled. Lines older than 90 days are removed.
 
 ### Without the daemon
 

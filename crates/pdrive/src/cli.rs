@@ -1,8 +1,10 @@
 //! The commands that talk to the daemon: `status`, `filestatus`, `pause`, `resume`, `start`,
-//! `stop`, `reset`, `exclude`. A daemon that does not run is `Not running`, exit code 3.
+//! `stop`, `reset`, `exclude`. A daemon that does not run is `Not running`, exit code 3. And
+//! `log`, which reads the state database whether or not the daemon runs.
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -15,10 +17,14 @@ use crate::ipc::{
 };
 use crate::local::fs::{DiskFs, OpenDiskFsError};
 use crate::local::trash::NoDataHome;
-use crate::state::{LoadSettingsError, OpenStateError, StateDb};
+use crate::state::{
+    AuditCause, AuditEntry, AuditEvent, LoadSettingsError, OpenReaderError, OpenStateError,
+    StateDb, StateReader,
+};
 use crate::sync::exclusion::ResumeError;
 use crate::{
-    Environment, Exit, OpenStateDbError, RESET_DONE, RunError, fail, local_time, reset_state,
+    Environment, Exit, NOT_SET_UP, OpenStateDbError, RESET_DONE, RunError, fail, local_time,
+    reset_state,
 };
 
 /// The unit `pdrive start` and `stop` drive (`packaging/pdrive.service`).
@@ -579,7 +585,7 @@ fn render_exclusions(command: &ExcludeCommand, view: &ExclusionsView) -> String 
 enum ExcludeHereError {
     #[error(transparent)]
     Open(OpenStateDbError),
-    #[error("Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.")]
+    #[error("{NOT_SET_UP}")]
     NotSetUp,
     #[error(transparent)]
     Settings(LoadSettingsError),
@@ -732,6 +738,122 @@ pub fn exclude(
     })
 }
 
+/// `bytes` (a name from the disk or from another device) as text a terminal shows as it is, on
+/// one line: control characters (escape sequences start with one, line breaks forge lines), the
+/// Unicode line and paragraph separators, bidirectional formatting characters (they make a terminal show text in another order) and
+/// bytes that are not UTF-8 are escaped, and so is a backslash, so that no escape can be forged.
+fn printable(bytes: &[u8]) -> String {
+    let mut shown = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '\\' => shown.push_str("\\\\"),
+                // Bidirectional formatting, then the line and paragraph separators (not controls,
+                // but some viewers break lines there).
+                '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}' => shown.extend(character.escape_unicode()),
+                control if control.is_control() => shown.extend(control.escape_debug()),
+                other => shown.push(other),
+            }
+        }
+        // Only bytes from 0x80 up are ever invalid, which this writes `\xNN`.
+        shown.extend(
+            chunk
+                .invalid()
+                .iter()
+                .flat_map(|byte| std::ascii::escape_default(*byte))
+                .map(char::from),
+        );
+    }
+    shown
+}
+
+/// One line of `pdrive log`: when (local time), what happened to which path (relative to the
+/// synced folder), where it went, and why.
+fn audit_line(entry: &AuditEntry, zone: &local_time::Zone) -> String {
+    let when = zone.local_time(entry.at.0).map_or_else(
+        || format!("unix time {}", entry.at.0),
+        |time| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                time.year(),
+                time.month(),
+                time.day(),
+                time.hour(),
+                time.minute(),
+                time.second()
+            )
+        },
+    );
+    let subject = printable(entry.subject.as_os_str().as_bytes());
+    let what = match &entry.event {
+        AuditEvent::TrashedLocally { trashed_as } => format!(
+            "Trashed here: {subject}, in the trash as {}",
+            printable(trashed_as.as_os_str().as_bytes())
+        ),
+        AuditEvent::TrashedRemotely => format!("Trashed in Proton Drive: {subject}"),
+        AuditEvent::ConflictCopy { copy } => format!(
+            "Set aside as a conflicted copy: {subject}, now {}",
+            printable(copy.to_string().as_bytes())
+        ),
+    };
+    let cause = match entry.cause {
+        AuditCause::DeletedRemotely => "deleted in Proton Drive",
+        AuditCause::DeletedLocally => "deleted here",
+        AuditCause::EditConflict => "changed on both sides",
+        AuditCause::EditedDuringDownload => "edited here while its new version downloaded",
+        AuditCause::LeftByInterruptedReplacement => "left by an interrupted download",
+        AuditCause::Excluded => "excluded from the sync; it stays in Proton Drive",
+    };
+    format!("{when}  {what} ({cause})")
+}
+
+/// `pdrive log`: what pdrive trashed or set aside, oldest first. Read-only, without the
+/// database's lock: the same whether or not the daemon runs, and it never holds the daemon up.
+pub fn log(
+    environment: &Environment,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Exit, RunError> {
+    let folder = match crate::state_folder(environment) {
+        Ok(folder) => folder,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    let reader = match StateReader::open(&folder) {
+        Ok(reader) => reader,
+        Err(OpenReaderError::Missing(_)) => return fail(stderr, NOT_SET_UP),
+        Err(error @ (OpenReaderError::Open { .. } | OpenReaderError::NotCurrent(_))) => {
+            return fail(stderr, &format!("Error: {error}"));
+        }
+    };
+    match reader.load_settings() {
+        Ok(Some(_)) => {}
+        Ok(None) => return fail(stderr, NOT_SET_UP),
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    }
+    let entries = match reader.load_audit() {
+        Ok(entries) => entries,
+        Err(error) => return fail(stderr, &format!("Error: {error}")),
+    };
+    if entries.is_empty() {
+        out(
+            stdout,
+            "Nothing was trashed or set aside in the last 90 days.",
+        )?;
+    } else {
+        let zone = crate::system_zone();
+        for entry in &entries {
+            out(stdout, &audit_line(entry, &zone))?;
+        }
+    }
+    Ok(Exit::Success)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,6 +995,109 @@ mod tests {
         assert!(!line.contains('\n'), "{line}");
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["error"], "a \"quoted\" reason\non two lines");
+    }
+
+    #[test]
+    fn a_name_is_printed_on_one_line_with_nothing_a_terminal_would_obey() {
+        assert_eq!(printable("notes été.txt".as_bytes()), "notes été.txt");
+        assert_eq!(
+            printable(b"a\x1b[2J\nforged line\r\tb"),
+            r"a\u{1b}[2J\nforged line\r\tb"
+        );
+        assert_eq!(printable("gpj\u{202E}.exe".as_bytes()), r"gpj\u{202e}.exe");
+        assert_eq!(printable(b"not \xff utf-8"), r"not \xff utf-8");
+        assert_eq!(
+            printable("a\u{2028}b\u{2029}c".as_bytes()),
+            r"a\u{2028}b\u{2029}c"
+        );
+        // A name that spells an escape is not mistaken for one.
+        assert_eq!(printable(br"a\u{1b}"), r"a\\u{1b}");
+    }
+
+    #[test]
+    fn an_audit_line_says_when_what_where_and_why() {
+        let zone = local_time::Zone::utc();
+        let path = |text: &str| {
+            pdrive_engine::LocalPath::new(
+                text.split('/')
+                    .map(|name| pdrive_engine::NodeName::new(name.to_owned()).unwrap())
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let line = |event: AuditEvent, cause: AuditCause| {
+            audit_line(
+                &AuditEntry {
+                    at: crate::state::UnixSeconds(1_764_299_700),
+                    subject: PathBuf::from("docs/notes.txt"),
+                    event,
+                    cause,
+                },
+                &zone,
+            )
+        };
+        assert_eq!(
+            line(
+                AuditEvent::TrashedLocally {
+                    trashed_as: PathBuf::from("/home/u/.local/share/Trash/files/notes.txt"),
+                },
+                AuditCause::DeletedRemotely
+            ),
+            "2025-11-28 03:15:00  Trashed here: docs/notes.txt, in the trash as \
+             /home/u/.local/share/Trash/files/notes.txt (deleted in Proton Drive)"
+        );
+        assert_eq!(
+            line(AuditEvent::TrashedRemotely, AuditCause::DeletedLocally),
+            "2025-11-28 03:15:00  Trashed in Proton Drive: docs/notes.txt (deleted here)"
+        );
+        assert_eq!(
+            line(
+                AuditEvent::ConflictCopy {
+                    copy: path("docs/notes (conflicted copy).txt"),
+                },
+                AuditCause::EditConflict
+            ),
+            "2025-11-28 03:15:00  Set aside as a conflicted copy: docs/notes.txt, now \
+             docs/notes (conflicted copy).txt (changed on both sides)"
+        );
+        // Every name on the line is escaped, the destinations too.
+        assert_eq!(
+            line(
+                AuditEvent::TrashedLocally {
+                    trashed_as: PathBuf::from("/trash/files/a\x1b[2J\nb"),
+                },
+                AuditCause::DeletedRemotely
+            ),
+            r"2025-11-28 03:15:00  Trashed here: docs/notes.txt, in the trash as /trash/files/a\u{1b}[2J\nb (deleted in Proton Drive)"
+        );
+        assert_eq!(
+            line(
+                AuditEvent::ConflictCopy {
+                    copy: path("docs/a\x1b[2J\nb"),
+                },
+                AuditCause::EditConflict
+            ),
+            r"2025-11-28 03:15:00  Set aside as a conflicted copy: docs/notes.txt, now docs/a\u{1b}[2J\nb (changed on both sides)"
+        );
+        for (cause, why) in [
+            (
+                AuditCause::EditedDuringDownload,
+                "edited here while its new version downloaded",
+            ),
+            (
+                AuditCause::LeftByInterruptedReplacement,
+                "left by an interrupted download",
+            ),
+            (
+                AuditCause::Excluded,
+                "excluded from the sync; it stays in Proton Drive",
+            ),
+        ] {
+            assert!(
+                line(AuditEvent::TrashedRemotely, cause).ends_with(&format!("({why})")),
+                "{cause:?}"
+            );
+        }
     }
 
     #[test]

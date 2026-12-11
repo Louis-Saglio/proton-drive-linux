@@ -14,7 +14,8 @@ use pdrive::state::{
     AUDIT_RETENTION_SECONDS, AuditCause, AuditEntry, AuditEvent, Authenticity, ConflictCopyIntent,
     DATABASE_FILE, EventCursor, Generation, Intent, IntentKind, MirrorFile, MirrorKind, MirrorName,
     MirrorNode, MirrorPresence, OpenStateError, RecordAuditError, RecordedLocal, RetrySubject,
-    SCHEMA_VERSION, Settings, StateDb, UnixSeconds, VacantSide, VolumeState, remote_observation,
+    SCHEMA_VERSION, Settings, StateDb, StateReader, UnixSeconds, VacantSide, VolumeState,
+    remote_observation,
 };
 use pdrive_engine::guards::{LocalRootRecord, RemoteMode, RemoteRootRecord, RootMarker};
 use pdrive_engine::remote_decision::{DirtyLine, DirtyReason, ScanDepth};
@@ -1083,7 +1084,13 @@ fn audit_lines_round_trip_in_order_and_are_pruned_after_their_retention() {
     transaction.commit().unwrap();
     drop(state);
     let mut state = StateDb::open(home.path()).unwrap();
-    assert_eq!(state.load_audit().unwrap(), audit_entries());
+    let audit = || {
+        StateReader::open(home.path())
+            .unwrap()
+            .load_audit()
+            .unwrap()
+    };
+    assert_eq!(audit(), audit_entries());
 
     let transaction = state.begin().unwrap();
     assert_eq!(
@@ -1091,7 +1098,7 @@ fn audit_lines_round_trip_in_order_and_are_pruned_after_their_retention() {
         2
     );
     transaction.commit().unwrap();
-    assert_eq!(state.load_audit().unwrap(), audit_entries()[2..].to_vec());
+    assert_eq!(audit(), audit_entries()[2..].to_vec());
     assert_eq!(AUDIT_RETENTION_SECONDS, 90 * 86_400);
 
     let transaction = state.begin().unwrap();

@@ -100,8 +100,9 @@ the plan. It holds:
 Decisions about the database:
 
 - **One writer**: the daemon's control thread, under an exclusive `flock` that also prevents two
-  instances from syncing the same folder. `filestatus` reads through its own read-only connection
-  (WAL: it sees the last committed transaction and never blocks the writer).
+  instances from syncing the same folder. `filestatus` and `log` read through their own read-only
+  connection, without the lock (WAL: they see the last committed transaction and never block the
+  writer).
 - **Durable**: WAL with `synchronous=FULL`; `NORMAL` can lose the last transactions on a power cut,
   which would make pdrive forget what it already did.
 - **Never repaired in silence**: a database of another schema version, of another application, or
@@ -272,7 +273,8 @@ merge deletes nothing.** That makes `pdrive reset` the non-destructive way out o
   `.trashinfo` is written before the rename, so a crash leaves at worst an info file without a
   file; nothing in the trash is ever replaced. No usable trash: the node stays in place.
 - A folder sent to the XDG trash is re-checked **contents included** just before the effect.
-- Every trash, on either side, and every conflicted copy writes an `audit` line with its cause.
+- Every trash, on either side, and every conflicted copy writes an `audit` line with its cause;
+  `pdrive log` shows them, names escaped.
 - **What pdrive deletes** — only its own files: a download not published, the version moved out by
   a replacement when it is exactly the synced one (Proton keeps it in the file's history), the
   `.trashinfo` it has just reserved, the part file of `pdrive get`, the daemon's socket.

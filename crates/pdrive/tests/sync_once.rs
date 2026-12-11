@@ -753,6 +753,98 @@ fn sync_needs_init_and_init_refuses_outside_the_test_folder() {
     assert_eq!(without_once.status.code(), Some(2));
 }
 
+/// `pdrive log`'s lines without their date and time, which are checked to be one, in the
+/// machine's zone (the test cannot choose it: pdrive reads `/etc/localtime`).
+fn logged(world: &World) -> Vec<String> {
+    let shown = world.ok(&["log"]);
+    shown
+        .lines()
+        .map(|line| {
+            let (when, what) = line.split_once("  ").unwrap();
+            let shape: String = when
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_digit() {
+                        '0'
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            assert_eq!(shape, "0000-00-00 00:00:00", "{line}");
+            what.to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn log_shows_what_went_to_a_trash_or_was_set_aside_where_and_why() {
+    let world = World::new();
+    let output = world.run(&["log"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        text(&output.stderr),
+        "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.\n"
+    );
+    assert_eq!(world.run(&["log", "extra"]).status.code(), Some(2));
+    // A database a command made before `init` (here `exclude list`) is not a set-up either.
+    world.run(&["exclude", "list"]);
+    let output = world.run(&["log"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        text(&output.stderr),
+        "Not set up: run `pdrive init --local <FOLDER> --remote <PATH>` first.\n"
+    );
+    world.write("deleted-there.txt", b"there");
+    world.write("deleted-here.txt", b"here");
+    world.write("report.txt", b"original");
+    let hostile = "evil\x1b[2J\nUp to date\u{202E}.txt";
+    world.write(hostile, b"hostile");
+    world.init();
+    world.synced();
+    assert_eq!(
+        world.ok(&["log"]),
+        "Nothing was trashed or set aside in the last 90 days.\n"
+    );
+
+    world.remote_rm("deleted-there.txt");
+    world.synced();
+    std::fs::remove_file(world.local().join("deleted-here.txt")).unwrap();
+    world.synced();
+    world.write("report.txt", b"edited here");
+    world.put("report.txt", b"edited elsewhere", true);
+    world.synced();
+    // Deleted elsewhere: its name is in the subject and in the path in the trash.
+    world.remote_rm(hostile);
+    world.synced();
+
+    let copies = conflict_copies(&world.local_tree())
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1);
+    let trashed_as = world.trash().join("files/deleted-there.txt");
+    assert!(trashed_as.exists());
+    assert_eq!(
+        logged(&world),
+        [
+            format!(
+                "Trashed here: deleted-there.txt, in the trash as {} (deleted in Proton Drive)",
+                trashed_as.display()
+            ),
+            "Trashed in Proton Drive: deleted-here.txt (deleted here)".to_owned(),
+            format!(
+                "Set aside as a conflicted copy: report.txt, now {} (changed on both sides)",
+                copies[0]
+            ),
+            format!(
+                r"Trashed here: evil\u{{1b}}[2J\nUp to date\u{{202e}}.txt, in the trash as {}/files/evil\u{{1b}}[2J\nUp to date\u{{202e}}.txt (deleted in Proton Drive)",
+                world.trash().display()
+            ),
+        ]
+    );
+}
+
 // =============================================================================================
 // The remote side through the event stream, on the real adapter
 // =============================================================================================

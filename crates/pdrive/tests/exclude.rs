@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use pdrive::local::memory::{MemoryFs, MemoryNode};
 use pdrive::remote::memory::{MEMORY_VOLUME, MemoryDrive, RemoteContent};
-use pdrive::state::{AuditCause, AuditEvent, ExclusionStage, Settings, StateDb, UnixSeconds};
+use pdrive::state::{
+    AuditCause, AuditEntry, AuditEvent, ExclusionStage, Settings, StateDb, StateReader, UnixSeconds,
+};
 use pdrive::sync::exclusion::{self, AddError, Added};
 use pdrive::sync::{
     Boundary, Clock, Effect, Interrupt, Now, Outcome, Problem, Proceed, Report, SyncOptions,
@@ -102,6 +104,13 @@ impl World {
 
     fn db(&self) -> StateDb {
         StateDb::open(self.state.path()).unwrap()
+    }
+
+    fn audit(&self) -> Vec<AuditEntry> {
+        StateReader::open(self.state.path())
+            .unwrap()
+            .load_audit()
+            .unwrap()
     }
 
     /// One process: open the database, recover, sync.
@@ -270,7 +279,7 @@ fn add_list_remove() {
     assert_eq!(trashed.trashed_as, trashed_as);
     assert_eq!(trashed.nodes.len(), 4);
     let db = world.db();
-    let audit = db.load_audit().unwrap();
+    let audit = world.audit();
     assert!(audit.iter().any(|entry| entry.cause == AuditCause::Excluded
         && entry.event
             == AuditEvent::TrashedLocally {
@@ -555,7 +564,7 @@ fn a_file_moved_into_an_excluded_folder_elsewhere_leaves_the_disk_and_stays_in_p
           sync, where it stays)"
         ]
     );
-    let audit = world.db().load_audit().unwrap();
+    let audit = world.audit();
     assert_eq!(audit.last().unwrap().cause, AuditCause::Excluded);
     world.settle();
     assert!(world.local_tree().is_empty());

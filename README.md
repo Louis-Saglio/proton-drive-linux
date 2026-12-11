@@ -23,8 +23,9 @@ logos and trademarks and requires them to say they are unofficial
 - No data loss: conflicts keep both versions, deletions go to the trash of the other side
   (Proton Drive's or the desktop's), local writes are atomic, and guards stop everything if the
   local folder disappears or if too many deletions arrive at once.
-- A status CLI (`pdrive status`, `pdrive filestatus`), selective sync (`pdrive exclude`) and
-  daemon control (`pdrive start`, `pdrive stop`, `pdrive pause`, `pdrive resume`).
+- A status CLI (`pdrive status`, `pdrive filestatus`), what went to a trash and why
+  (`pdrive log`), selective sync (`pdrive exclude`) and daemon control (`pdrive start`,
+  `pdrive stop`, `pdrive pause`, `pdrive resume`).
 - Sign-in with password (SRP), TOTP code and two-password accounts; the session is kept in the
   system keyring.
 - A plugin for the Omarchy bar, which shows the status and offers pause, resume and opening the
