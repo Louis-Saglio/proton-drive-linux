@@ -22,8 +22,8 @@ pdrive is a third-party application, not supported by Proton.
   deletes anything, and `pdrive log` says what it put in a trash, where, and why.
 - **The guards.** If the local folder disappears, is emptied (disk not mounted) or is replaced, or
   if the remote folder is moved or put in the trash, pdrive stops without doing anything
-  (`Needs attention`). More than 50 deletions at once (or more than 10% of the files, above 10)
-  wait for your confirmation; everything else continues.
+  (`Needs attention`). More than 1000 deletions at once wait for your confirmation; everything else
+  continues.
 - **What is not synchronized**: symbolic links and special files, names that are not valid UTF-8,
   Proton Drive names that are impossible on Linux, the `.pdrive/` folder at the root (pdrive's
   own). `pdrive status` lists them as problems, with the reason.

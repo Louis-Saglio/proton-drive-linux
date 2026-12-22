@@ -40,7 +40,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use pdrive_engine::guards::{
-    DeletionAllowance, LocalRootState, MassDeletion, RootProblem, check_roots, hold_deletions,
+    DeletionAllowance, LocalRootState, MASS_DELETION_LIMIT, MassDeletion, RootProblem, check_roots,
+    hold_deletions,
 };
 use pdrive_engine::{
     Action, ActionId, Completeness, Completion, ConflictLabel, ConflictTime, Exclusions,
@@ -2431,7 +2432,7 @@ impl<L: LocalFs, R: RemoteDrive> Runner<'_, L, R> {
                 });
             }
             requests.clone_from(&plan.hash_requests);
-            let guarded = hold_deletions(plan, &synced, refreshed.mode, deletions);
+            let guarded = hold_deletions(plan, refreshed.mode, deletions, MASS_DELETION_LIMIT);
             // From here on, the rows follow each action's transaction; the tree the plan was
             // made from is not needed any more.
             self.rows = synced

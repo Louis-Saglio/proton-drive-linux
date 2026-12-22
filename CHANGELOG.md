@@ -28,6 +28,10 @@ What changes for pdrive users, version by version. Nothing has been released yet
 
 ### Fixed
 
+- Deletions wait for a confirmation only beyond 1000 at once, instead of 50, or 10% of the synced
+  files from 11 deletions: in a small folder, everyday changes (a git repository tidying its own
+  files) kept asking for `pdrive resume --allow-deletions`. Held deletions are also no longer
+  carried out without confirmation because files were added meanwhile.
 - A file whose earlier upload was left unfinished no longer waits up to an hour after a network
   outage: when its leftover draft cannot be deleted because Proton does not answer, the sync goes
   offline and resumes as soon as Proton answers again, instead of reporting a failure of that

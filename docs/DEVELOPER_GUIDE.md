@@ -290,11 +290,10 @@ when the inputs look like an accident rather than the user's intent:
   empty while `synced` is not (an unmounted disk looks exactly like that); the remote folder with
   another ID or volume, in the trash, or out of "My files" → stop, nothing done, `Needs attention`.
   The root's identity is its inode plus the marker, never its device (not stable across boots).
-- **Mass deletions**: more than 50 deletions on one side in a cycle, or more than 10 % of the synced
-  items once there are more than 10 → nothing is trashed, everything else proceeds, and the daemon
-  waits for `pdrive resume --allow-deletions` or for the cause to go away. What is counted is the
-  rows a trash takes with it; whatever depends on a held action (including the parking of a held
-  trash) is held too.
+- **Mass deletions**: more than `MASS_DELETION_LIMIT` deletions on one side in a cycle → nothing is
+  trashed, everything else proceeds, and the daemon waits for `pdrive resume --allow-deletions` or
+  for the cause to go away. What is counted is the rows a trash takes with it; whatever depends on
+  a held action (including the parking of a held trash) is held too.
 - **Mirror not settled**: no local deletion while the remote mode is not `Steady`.
 
 Every stop has a non-destructive way out (`reset`, `resume --allow-deletions`, fixing the mount).
@@ -682,7 +681,7 @@ The test layers, from the inside out:
 - **Seeded properties** (`crates/engine/tests/properties.rs`, CanopyCheck-style, see
   [Design sources](#design-sources)): random synced trees perturbed on both sides, run to rest under
   failures and crashes; checked: termination, convergence, no loss, determinism and idempotence,
-  nothing deleted that an incomplete observation hides, the mass-deletion thresholds, and that an
+  nothing deleted that an incomplete observation hides, the mass-deletion threshold, and that an
   exclusion deletes nothing. The gate fixes the seed and the case count; `PROPTEST_CASES` and
   `PROPTEST_RNG_SEED` (passed with `cargo --config 'env.…'`) set a longer campaign. A failure found
   by a campaign becomes a named test in `found_by_properties.rs`.

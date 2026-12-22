@@ -262,6 +262,20 @@ impl World {
         Daemon { child, lines }
     }
 
+    /// `bulk/`: 1001 nodes with itself, one more than what may be deleted without confirmation.
+    /// Mostly folders, quicker to sync than files.
+    fn write_bulk(&self) {
+        for index in 0..11 {
+            self.write(
+                &format!("bulk/{index}.txt"),
+                format!("file {index}").as_bytes(),
+            );
+        }
+        for index in 0..989 {
+            std::fs::create_dir(self.local().join(format!("bulk/folder {index}"))).unwrap();
+        }
+    }
+
     fn write(&self, path: &str, content: &[u8]) {
         let path = self.local().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -380,6 +394,28 @@ impl World {
 
     fn remote_has(&self, path: &str, content: &[u8]) -> bool {
         self.remote_tree().get(path) == Some(&Some(content.to_vec()))
+    }
+
+    /// The names of the nodes in Proton Drive's trash. Decrypts only them, where `remote_tree`
+    /// decrypts everything: too slow in a tree large enough for the mass-deletion guard.
+    fn remote_trash(&self) -> Vec<String> {
+        let drive = self.fake.drive().unwrap();
+        drive
+            .links
+            .iter()
+            .filter(|link| link.state == 2)
+            .map(|link| {
+                fake_proton::inspect_node(&drive, &self.address_key, &link.link_id)
+                    .unwrap()
+                    .name
+            })
+            .collect()
+    }
+
+    /// How many nodes of Proton Drive are neither drafts nor in its trash.
+    fn remote_active(&self) -> usize {
+        let drive = self.fake.drive().unwrap();
+        drive.links.iter().filter(|link| link.state == 1).count()
     }
 
     fn local_has(&self, path: &str, content: &[u8]) -> bool {
@@ -712,51 +748,46 @@ fn a_pause_during_a_transfer_answers_at_once_and_holds_after_it() {
 fn a_held_mass_deletion_waits_for_resume_allow_deletions() {
     let world = World::new();
     world.write("kept.txt", b"stays");
-    for index in 0..11 {
-        world.write(
-            &format!("bulk/{index}.txt"),
-            format!("file {index}").as_bytes(),
-        );
-    }
+    world.write_bulk();
     let daemon = world.daemon(FAST);
     world.wait_state(&daemon, "up_to_date");
-    assert!(world.remote_has("bulk/10.txt", b"file 10"));
 
-    // 12 of 13 synced nodes deleted at once: held.
+    // More than 1000 synced nodes deleted at once: held.
     std::fs::remove_dir_all(world.local().join("bulk")).unwrap();
     let json = world.wait_state(&daemon, "waiting");
-    assert_eq!(json["held_deletions"], 12);
+    assert_eq!(json["held_deletions"], 1001);
     assert_eq!(
         world.status(),
         (
             Some(0),
-            "Waiting: 12 deletions need confirmation (pdrive resume --allow-deletions)\n"
+            "Waiting: 1001 deletions need confirmation (pdrive resume --allow-deletions)\n"
                 .to_owned()
         )
     );
     std::thread::sleep(Duration::from_secs(1));
-    assert!(world.remote_has("bulk/10.txt", b"file 10"));
+    assert_eq!(world.remote_trash(), Vec::<String>::new());
 
     // `resume` alone confirms nothing.
     let output = world.pdrive(&["resume"]);
     assert_eq!(text(&output.stdout), "Not paused.\n");
     std::thread::sleep(Duration::from_secs(1));
-    assert!(world.remote_has("bulk/10.txt", b"file 10"));
+    assert_eq!(world.remote_trash(), Vec::<String>::new());
     world.wait_state(&daemon, "waiting");
 
     let output = world.pdrive(&["resume", "--allow-deletions"]);
     assert_eq!(
         text(&output.stdout),
-        "Not paused.\nThe 12 deletions held are confirmed: they go to the trash on the other \
+        "Not paused.\nThe 1001 deletions held are confirmed: they go to the trash on the other \
          side.\n"
     );
     assert!(
-        eventually(PATIENCE, || !world.remote_tree().contains_key("bulk")),
+        eventually(PATIENCE, || world.remote_trash() == ["bulk"]),
         "{}",
         daemon.log()
     );
     world.wait_state(&daemon, "up_to_date");
-    assert!(world.remote_has("kept.txt", b"stays"));
+    // `bulk` alone, not `kept.txt`.
+    assert_eq!(world.remote_trash(), ["bulk"]);
     // Nothing else to confirm now.
     let output = world.pdrive(&["resume", "--allow-deletions"]);
     assert_eq!(
@@ -769,15 +800,11 @@ fn a_held_mass_deletion_waits_for_resume_allow_deletions() {
 #[test]
 fn reset_while_running_merges_back_what_a_held_deletion_would_have_trashed() {
     let world = World::new();
-    for index in 0..11 {
-        world.write(
-            &format!("bulk/{index}.txt"),
-            format!("file {index}").as_bytes(),
-        );
-    }
+    world.write_bulk();
     world.write("kept.txt", b"stays");
     let daemon = world.daemon(FAST);
     world.wait_state(&daemon, "up_to_date");
+    let active = world.remote_active();
     std::fs::remove_dir_all(world.local().join("bulk")).unwrap();
     world.wait_state(&daemon, "waiting");
 
@@ -794,7 +821,8 @@ fn reset_while_running_merges_back_what_a_held_deletion_would_have_trashed() {
         daemon.log()
     );
     world.wait_state(&daemon, "up_to_date");
-    assert_eq!(world.remote_tree().len(), 13);
+    assert_eq!(world.remote_trash(), Vec::<String>::new());
+    assert_eq!(world.remote_active(), active);
     assert!(!world.home.path().join("data/Trash/files").exists());
     daemon.terminate();
 }

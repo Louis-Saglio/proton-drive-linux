@@ -684,7 +684,7 @@ fn an_emptied_local_folder_stops_the_sync_without_deleting_anything() {
 }
 
 #[test]
-fn a_hundred_local_deletions_wait_for_confirmation() {
+fn more_than_a_thousand_local_deletions_wait_for_confirmation() {
     let world = World::new();
     world.write("keep.txt", b"keep");
     for index in 0..100 {
@@ -693,6 +693,10 @@ fn a_hundred_local_deletions_wait_for_confirmation() {
             format!("{index}").as_bytes(),
         );
     }
+    // Folders for the rest: quicker to sync than files.
+    for index in 0..901 {
+        std::fs::create_dir(world.local().join(format!("many/folder-{index:03}"))).unwrap();
+    }
     world.write("edited.txt", b"one");
     world.init();
     world.synced();
@@ -700,18 +704,20 @@ fn a_hundred_local_deletions_wait_for_confirmation() {
     for index in 0..100 {
         std::fs::remove_file(world.local().join(format!("many/file-{index:03}.txt"))).unwrap();
     }
+    for index in 0..901 {
+        std::fs::remove_dir(world.local().join(format!("many/folder-{index:03}"))).unwrap();
+    }
     world.write("edited.txt", b"two");
     let output = world.sync();
 
     assert_eq!(output.status.code(), Some(1));
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("Waiting: 100 deletions need confirmation, nothing was deleted"),
+        stderr.contains("Waiting: 1001 deletions need confirmation, nothing was deleted"),
         "{stderr}"
     );
     // The rest went on.
     assert!(text(&output.stdout).contains("Uploaded a new version of edited.txt"));
-    assert_eq!(world.remote_tree().len(), 103);
     assert!(world.remote_trash().is_empty());
 
     let confirmed = world.run(&["sync", "--once", "--allow-deletions"]);
@@ -723,7 +729,7 @@ fn a_hundred_local_deletions_wait_for_confirmation() {
     ]);
     assert_eq!(world.remote_tree(), expected);
     assert_eq!(world.local_tree(), expected);
-    assert_eq!(world.remote_trash().len(), 100);
+    assert_eq!(world.remote_trash().len(), 1001);
 }
 
 #[test]

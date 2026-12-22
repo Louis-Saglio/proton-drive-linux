@@ -8,7 +8,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{LocalKind, Mishap, World, lines, sorted, tree};
-use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
+use pdrive_engine::guards::{DeletionAllowance, DeletionLimit, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, ContentSignature, FileSize, LinkId, LocalFileBinding, LocalFileState,
     LocalFolderBinding, LocalInode, ModificationTime, NodeName, Plan, RemoteBinding, RevisionId,
@@ -339,9 +339,9 @@ fn a_salvaged_folder_s_files_stay_proved_gone_while_their_deletion_waits() {
     for _ in 0..10 {
         let guarded = hold_deletions(
             world.plan(),
-            &world.synced_tree(),
             RemoteMode::Steady,
             DeletionAllowance::AskFirst,
+            DeletionLimit(10),
         );
         assert!(guarded.mass_deletion.is_some());
         if !guarded

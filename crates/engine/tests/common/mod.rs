@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use pdrive_engine::Exclusions;
 use pdrive_engine::LocalPath;
 use pdrive_engine::exclusion::{Excludable, NotExcludable, excludable};
-use pdrive_engine::guards::{DeletionAllowance, RemoteMode, hold_deletions};
+use pdrive_engine::guards::{DeletionAllowance, MASS_DELETION_LIMIT, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, Completeness, ConflictLabel, ConflictTime, ContentSignature, DeviceName,
     FileSize, HardLinks, LinkId, LocalEntry, LocalEntryId, LocalEntryKind, LocalExpectation,
@@ -1679,9 +1679,9 @@ impl World {
             let plan = self.plan();
             let guarded = hold_deletions(
                 plan,
-                &self.synced_tree(),
                 RemoteMode::Steady,
                 DeletionAllowance::Confirmed,
+                MASS_DELETION_LIMIT,
             );
             let plan = guarded.plan;
             self.reports = self

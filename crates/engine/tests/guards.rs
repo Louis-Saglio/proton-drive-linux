@@ -6,9 +6,9 @@ mod common;
 
 use common::{World, lines, sorted};
 use pdrive_engine::guards::{
-    DeletionAllowance, HoldCause, LocalRootRecord, LocalRootState, MassDeletion, RemoteMode,
-    RemoteRootObservation, RemoteRootRecord, RemoteRootStatus, RootMarker, RootProblem,
-    check_roots, hold_deletions,
+    DeletionAllowance, HoldCause, LocalRootRecord, LocalRootState, MASS_DELETION_LIMIT,
+    MassDeletion, RemoteMode, RemoteRootObservation, RemoteRootRecord, RemoteRootStatus,
+    RootMarker, RootProblem, check_roots, hold_deletions,
 };
 use pdrive_engine::{ActionId, LinkId, LocalInode, LocalObservation, SyncedTree, VolumeId};
 
@@ -295,87 +295,78 @@ fn guarded(
     mode: RemoteMode,
     allowance: DeletionAllowance,
 ) -> (Vec<String>, Vec<HoldCause>, Option<MassDeletion>) {
-    let guarded = hold_deletions(world.plan(), &world.synced_tree(), mode, allowance);
+    let guarded = hold_deletions(world.plan(), mode, allowance, MASS_DELETION_LIMIT);
     let kept = sorted(world.describe(&guarded.plan));
     let causes = guarded.held.iter().map(|held| held.cause).collect();
     (kept, causes, guarded.mass_deletion)
 }
 
 #[test]
-fn more_than_fifty_deletions_wait_for_confirmation_while_the_rest_goes_on() {
-    let mut world = many_files(1000);
-    for index in 0..51 {
+fn more_than_a_thousand_deletions_wait_for_confirmation_while_the_rest_goes_on() {
+    let mut world = many_files(5000);
+    for index in 0..1001 {
         world.local_remove(&format!("f{index:03}"));
     }
     world.local_write("new.txt", "n");
     let (kept, causes, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
     assert_eq!(kept, lines(&["upload new.txt"]));
-    assert_eq!(causes.len(), 51);
+    assert_eq!(causes.len(), 1001);
     assert!(causes.iter().all(|cause| *cause == HoldCause::MassDeletion));
     assert_eq!(
         mass,
         Some(MassDeletion {
             local: 0,
-            remote: 51
+            remote: 1001
         })
     );
 
     let (kept, causes, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::Confirmed);
-    assert_eq!(kept.len(), 52);
+    assert_eq!(kept.len(), 1002);
     assert!(causes.is_empty());
     assert_eq!(mass, None);
 }
 
 #[test]
-fn fifty_deletions_out_of_a_thousand_go_through() {
-    let mut world = many_files(1000);
-    for index in 0..50 {
+fn a_thousand_deletions_go_through_even_if_they_are_almost_the_whole_tree() {
+    let mut world = many_files(1001);
+    for index in 0..1000 {
         world.local_remove(&format!("f{index:03}"));
     }
     let (kept, causes, _) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
-    assert_eq!(kept.len(), 50);
+    assert_eq!(kept.len(), 1000);
     assert!(causes.is_empty());
 }
 
+/// What is held stays held however much the tree grows meanwhile: the additions of the same cycle
+/// go on, and must not release it.
 #[test]
-fn more_than_ten_percent_is_a_mass_deletion() {
-    let mut world = many_files(100);
-    for index in 0..11 {
+fn a_held_deletion_is_not_released_by_a_growing_tree() {
+    let mut world = many_files(1001);
+    for index in 0..1001 {
         world.remote_trash(&format!("f{index:03}"));
     }
-    let (kept, causes, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
-    assert!(kept.is_empty());
-    assert_eq!(causes.len(), 11);
-    assert_eq!(
-        mass,
-        Some(MassDeletion {
-            local: 11,
-            remote: 0
-        })
-    );
-}
-
-#[test]
-fn a_few_deletions_in_a_small_tree_are_not_a_mass_deletion() {
-    let mut world = many_files(20);
-    for index in 0..10 {
-        world.local_remove(&format!("f{index:03}"));
+    let expected = Some(MassDeletion {
+        local: 1001,
+        remote: 0,
+    });
+    let (_, _, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
+    assert_eq!(mass, expected);
+    for index in 0..12_000 {
+        world.synced_file(&format!("new{index}"), &format!("n{index}"));
     }
-    let (kept, causes, _) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
-    assert_eq!(kept.len(), 10);
-    assert!(causes.is_empty());
+    let (kept, _, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
+    assert!(kept.is_empty());
+    assert_eq!(mass, expected);
 }
 
 #[test]
 fn one_trashed_folder_counts_everything_in_it() {
     let mut world = World::new();
     world.synced_folder("big");
-    for index in 0..60 {
-        world.synced_file(&format!("big/f{index:02}"), &format!("c{index}"));
+    for index in 0..1000 {
+        world.synced_file(&format!("big/f{index:03}"), &format!("c{index}"));
     }
-    for index in 0..500 {
-        world.synced_file(&format!("other{index:03}"), &format!("o{index}"));
-    }
+    world.synced_file("other", "o");
     world.local_remove("big");
     let (kept, causes, mass) = guarded(&world, RemoteMode::Steady, DeletionAllowance::AskFirst);
     assert!(kept.is_empty());
@@ -384,7 +375,7 @@ fn one_trashed_folder_counts_everything_in_it() {
         mass,
         Some(MassDeletion {
             local: 0,
-            remote: 61
+            remote: 1001
         })
     );
 }
@@ -403,17 +394,17 @@ fn no_local_deletion_until_the_remote_mirror_is_steady() {
 
 #[test]
 fn what_needs_a_held_deletion_is_held_too() {
-    let mut world = many_files(1000);
-    for index in 0..60 {
+    let mut world = many_files(1001);
+    for index in 0..1001 {
         world.local_remove(&format!("f{index:03}"));
     }
     // A folder takes the name of a file whose trash is held.
     world.local_mkdir("f000");
     let guarded = hold_deletions(
         world.plan(),
-        &world.synced_tree(),
         RemoteMode::Steady,
         DeletionAllowance::AskFirst,
+        MASS_DELETION_LIMIT,
     );
     assert!(guarded.plan.actions.is_empty());
     assert!(

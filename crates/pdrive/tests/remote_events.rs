@@ -981,16 +981,16 @@ fn a_folder_updated_without_events_for_its_children_is_examined() {
     assert_eq!(world.locally_trashed(), vec!["docs/a.txt".to_owned()]);
 }
 
-/// 200 disappearances in one cycle: the run waits for confirmation (mass-deletion guard); once
-/// confirmed, all 200 go to the local trash.
+/// 1001 disappearances in one cycle: the run waits for confirmation (mass-deletion guard); once
+/// confirmed, all of them go to the local trash.
 #[test]
-fn two_hundred_disappearances_in_one_cycle_wait_for_confirmation() {
+fn a_thousand_and_one_disappearances_in_one_cycle_wait_for_confirmation() {
     let mut world = base();
-    for index in 0..200 {
+    for index in 0..1001 {
         world.remote_write(&format!("many/m{index:03}"), &format!("m{index}"));
     }
     world.settle("many");
-    for index in 0..200 {
+    for index in 0..1001 {
         let link = world.link(&format!("many/m{index:03}"));
         assert!(world.drive().trash_link(&link));
     }
@@ -1003,7 +1003,7 @@ fn two_hundred_disappearances_in_one_cycle_wait_for_confirmation() {
     assert!(world.locally_trashed().is_empty());
     let run = world.run();
     assert!(run.up_to_date());
-    assert_eq!(world.locally_trashed().len(), 200);
+    assert_eq!(world.locally_trashed().len(), 1001);
 }
 
 /// A volume or root that differs from the recorded one stops the run before the mirror is touched.

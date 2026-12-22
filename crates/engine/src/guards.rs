@@ -12,15 +12,16 @@ use std::fmt;
 use crate::model::{LinkId, LocalInode, LocalObservation, SyncedTree, VolumeId};
 use crate::reconcile::{Action, ActionId, Plan, PlannedAction};
 
-/// More deletions than this on one side in one cycle is a mass deletion.
-pub const MASS_DELETION_COUNT: usize = 50;
+/// How many deletions one side may take in one cycle without the user's confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletionLimit(pub usize);
 
-/// More than this share of the synced nodes (in percent) is a mass deletion too…
-pub const MASS_DELETION_PERCENT: usize = 10;
-
-/// …but never for this many deletions or fewer: deleting 2 files out of 5 is daily life, and
-/// both trashes keep them anyway.
-pub const MASS_DELETION_FLOOR: usize = 10;
+/// The limit pdrive syncs with. High, because both trashes keep what is deleted, and a guard that
+/// stops daily life (a git repository repacking itself deletes dozens of files at once) teaches
+/// the user to confirm without looking. A number rather than a share of the synced nodes: a
+/// handful of deletions would reach a share of a small tree, and a tree that grows would release
+/// what was held.
+pub const MASS_DELETION_LIMIT: DeletionLimit = DeletionLimit(1000);
 
 /// The random identifier written in `.pdrive/root-id` at `pdrive init`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,20 +192,15 @@ pub struct GuardedPlan {
     pub mass_deletion: Option<MassDeletion>,
 }
 
-fn is_mass(count: usize, synced: usize) -> bool {
-    count > MASS_DELETION_COUNT
-        || (count > MASS_DELETION_FLOOR && count * 100 > synced * MASS_DELETION_PERCENT)
-}
-
 /// Holds the trashes a cycle must not carry out on its own: all of them on both sides when one
-/// side would lose too many nodes (unless confirmed), local ones while the remote mirror is not
-/// settled; and whatever depends on a held action.
+/// side would lose more nodes than `limit` (unless confirmed), local ones while the remote mirror
+/// is not settled; and whatever depends on a held action.
 #[must_use]
 pub fn hold_deletions(
     plan: Plan,
-    synced: &SyncedTree,
     mode: RemoteMode,
     allowance: DeletionAllowance,
+    limit: DeletionLimit,
 ) -> GuardedPlan {
     let mut counts = MassDeletion {
         local: 0,
@@ -228,7 +224,7 @@ pub fn hold_deletions(
             | Action::ReportUnsyncable { .. } => {}
         }
     }
-    let mass = (is_mass(counts.local, synced.len()) || is_mass(counts.remote, synced.len()))
+    let mass = (counts.local > limit.0 || counts.remote > limit.0)
         && allowance == DeletionAllowance::AskFirst;
     let trash_cause = |action: &Action| {
         let trash_local = matches!(action, Action::TrashLocal { .. });

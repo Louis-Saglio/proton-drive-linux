@@ -40,10 +40,7 @@ use std::fmt::Debug;
 use std::panic::{self, AssertUnwindSafe};
 
 use common::{LocalKind, Mishap, ROOT, RemoteContent, RemoteNameState, World};
-use pdrive_engine::guards::{
-    DeletionAllowance, MASS_DELETION_COUNT, MASS_DELETION_FLOOR, MASS_DELETION_PERCENT, RemoteMode,
-    hold_deletions,
-};
+use pdrive_engine::guards::{DeletionAllowance, DeletionLimit, RemoteMode, hold_deletions};
 use pdrive_engine::{
     Action, ActionId, Completeness, LinkId, LocalFileBinding, LocalFolderBinding, LocalInode, Plan,
     PlannedAction, RemoteFolderRef, Subject, SyncedId, SyncedKind, UnsyncableReason, pair,
@@ -51,6 +48,10 @@ use pdrive_engine::{
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::{Config, RngSeed, TestError, TestRunner};
+
+/// Low enough for the small trees of [`guard_case`] to go beyond it often: trees around
+/// `MASS_DELETION_LIMIT` nodes would make each case hundreds of times slower.
+const LIMIT: DeletionLimit = DeletionLimit(50);
 
 /// The gate's seed. Any other one is as good; this one is fixed so that the gate is
 /// reproducible.
@@ -1070,7 +1071,6 @@ impl Run {
         mode: RemoteMode,
         allowance: DeletionAllowance,
     ) -> (bool, Vec<PlannedAction>) {
-        let synced = self.world.synced_tree();
         let plan = self.world.plan();
         for planned in &plan.actions {
             if let Action::ReportUnsyncable { reason, .. } = &planned.action {
@@ -1083,7 +1083,7 @@ impl Run {
                 );
             }
         }
-        let plan = hold_deletions(plan, &synced, mode, allowance).plan;
+        let plan = hold_deletions(plan, mode, allowance, LIMIT).plan;
         self.assert_leaves_excluded_alone(&plan);
         let excluded_before = self.visible_excluded();
         for request in &plan.hash_requests {
@@ -1800,11 +1800,6 @@ where
     }
 }
 
-fn mass(count: usize, synced: usize) -> bool {
-    count > MASS_DELETION_COUNT
-        || (count > MASS_DELETION_FLOOR && count * 100 > synced * MASS_DELETION_PERCENT)
-}
-
 fn trashed(done: &[PlannedAction]) -> (usize, usize) {
     let mut local = 0;
     let mut remote = 0;
@@ -1954,7 +1949,7 @@ fn guard_case() -> impl Strategy<Value = GuardCase> {
 }
 
 #[test]
-fn guards_hold_deletions_beyond_the_thresholds_until_confirmed() {
+fn guards_hold_deletions_beyond_the_threshold_until_confirmed() {
     check(guard_case(), |case, run| {
         for (folder, files) in case.folders.iter().enumerate() {
             run.world.synced_folder(&format!("d{folder}"));
@@ -1968,7 +1963,6 @@ fn guards_hold_deletions_beyond_the_thresholds_until_confirmed() {
             let content = run.content();
             run.world.synced_file(&format!("r{file}"), &content);
         }
-        let initial = run.world.synced.len();
         for wipe in &case.wipes {
             match wipe {
                 Wipe::Local(folder) => {
@@ -1994,12 +1988,11 @@ fn guards_hold_deletions_beyond_the_thresholds_until_confirmed() {
         let mut total = (0, 0);
         let mut rested = false;
         for _ in 0..=10 {
-            let synced = run.world.synced.len();
             let (work, done) = run.cycle(&Fault::Clean, case.mode, DeletionAllowance::AskFirst);
             let (local, remote) = trashed(&done);
             assert!(
-                !mass(local, synced) && !mass(remote, synced),
-                "a cycle trashed {local} local and {remote} remote nodes out of {synced}"
+                local <= LIMIT.0 && remote <= LIMIT.0,
+                "a cycle trashed {local} local and {remote} remote nodes"
             );
             if case.mode != RemoteMode::Steady {
                 assert_eq!(local, 0, "local trash while the mirror is {:?}", case.mode);
@@ -2013,8 +2006,8 @@ fn guards_hold_deletions_beyond_the_thresholds_until_confirmed() {
         }
         assert!(rested, "no rest after 10 working cycles");
         assert!(
-            !mass(total.0, initial) && !mass(total.1, initial),
-            "{} local and {} remote nodes trashed out of {initial} without confirmation",
+            total.0 <= LIMIT.0 && total.1 <= LIMIT.0,
+            "{} local and {} remote nodes trashed without confirmation",
             total.0,
             total.1
         );
